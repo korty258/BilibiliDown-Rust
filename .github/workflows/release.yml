@@ -7,16 +7,56 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.2.0)"
+        description: "Release tag name (e.g. v0.2.2)"
         required: true
-        default: "v0.2.0"
+        default: "v0.2.2"
 
 permissions:
   contents: write
 
 jobs:
+  prepare-notes:
+    name: Extract Release Notes
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      notes: ${{ steps.meta.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract changelog section for tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          SECTION=$(awk -v tag="$TAG" '
+            $0 ~ "^## \\[" tag "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md)
+
+          if [ -z "$SECTION" ]; then
+            SECTION="本次版本更新请查看提交记录与 [CHANGELOG.md](https://github.com/korty258/BilibiliDown-Rust/blob/main/CHANGELOG.md)。"
+          fi
+
+          {
+            echo "notes<<EOF"
+            echo "## BilibiliDown Rust ${TAG}"
+            echo ""
+            echo "${SECTION}"
+            echo ""
+            echo "### 安装说明"
+            echo "- **Windows**：下载 \`*_x64-setup.exe\` 安装运行（已内置 \`ffmpeg.exe\`，开箱即用）"
+            echo "- **macOS**：下载 \`.dmg\` 拖入应用程序（需系统已安装 \`ffmpeg\`，如 \`brew install ffmpeg\`）"
+            echo "- **Linux**：下载 \`.AppImage\` 或 \`.deb\`（需系统已安装 \`ffmpeg\`）"
+            echo "- **CLI 命令行**：同步提供三端独立 \`bili\` 可执行文件"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
   publish-desktop:
     name: Build Desktop (${{ matrix.platform }})
+    needs: prepare-notes
     strategy:
       fail-fast: false
       matrix:
@@ -57,25 +97,16 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ github.event.inputs.tag || github.ref_name }}
-          releaseName: "BilibiliDown Rust ${{ github.event.inputs.tag || github.ref_name }}"
-          releaseBody: |
-            ## BilibiliDown Rust ${{ github.event.inputs.tag || github.ref_name }}
-
-            基于 **Rust + Tokio + Tauri 2** 重构的跨平台 B 站视频下载器（桌面端 + CLI）。
-
-            ### 安装说明
-            - **Windows**: 下载 `*_x64-setup.exe` 安装运行（已内置 `ffmpeg.exe`，开箱即用）
-            - **macOS**: 下载 `.dmg` 拖入应用程序（需系统已安装 `ffmpeg`，如 `brew install ffmpeg`）
-            - **Linux**: 下载 `.AppImage` 或 `.deb`（需系统已安装 `ffmpeg`）
-            - **CLI 命令行**: 同步提供三端独立 `bili` 可执行文件
+          tagName: ${{ needs.prepare-notes.outputs.tag }}
+          releaseName: "BilibiliDown Rust ${{ needs.prepare-notes.outputs.tag }}"
+          releaseBody: ${{ needs.prepare-notes.outputs.notes }}
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
 
   publish-cli:
     name: Build CLI (${{ matrix.artifact }})
-    needs: publish-desktop
+    needs: [prepare-notes, publish-desktop]
     strategy:
       fail-fast: false
       matrix:
@@ -102,7 +133,7 @@ jobs:
       - name: Upload CLI binary to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.prepare-notes.outputs.tag }}
           files: ${{ matrix.artifact }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
