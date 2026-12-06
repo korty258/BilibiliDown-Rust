@@ -345,7 +345,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bili-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bili-core",
  "clap",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "bili-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "bili-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bili-core",
  "rfd",
