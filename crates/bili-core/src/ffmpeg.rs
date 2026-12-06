@@ -59,10 +59,20 @@ pub fn resolve_ffmpeg_path(configured: &str) -> PathBuf {
     PathBuf::from(if trimmed.is_empty() { "ffmpeg" } else { trimmed })
 }
 
+fn ffmpeg_command(resolved: &Path) -> Command {
+    let mut cmd = Command::new(resolved);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Check whether the configured FFmpeg binary is callable and return its version banner.
 pub async fn check_ffmpeg(ffmpeg_path: &str) -> Result<String> {
     let resolved = resolve_ffmpeg_path(ffmpeg_path);
-    let output = Command::new(&resolved)
+    let output = ffmpeg_command(&resolved)
         .arg("-version")
         .output()
         .await
@@ -100,7 +110,7 @@ pub async fn mux_video_audio(
     }
 
     let resolved = resolve_ffmpeg_path(ffmpeg_path);
-    let output = Command::new(&resolved)
+    let output = ffmpeg_command(&resolved)
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(video_path)
         .arg("-i")
@@ -140,7 +150,7 @@ pub async fn remux_single(
     }
 
     let resolved = resolve_ffmpeg_path(ffmpeg_path);
-    let mut cmd = Command::new(&resolved);
+    let mut cmd = ffmpeg_command(&resolved);
     cmd.args(["-y", "-loglevel", "error", "-i"]).arg(input_path);
     if audio_only {
         cmd.args(["-vn", "-c:a", "copy"]);
@@ -182,7 +192,7 @@ pub async fn concat_segments(
     tokio::fs::write(&list_path, list_content).await?;
 
     let resolved = resolve_ffmpeg_path(ffmpeg_path);
-    let output = Command::new(&resolved)
+    let output = ffmpeg_command(&resolved)
         .args(["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"])
         .arg(&list_path)
         .args(["-c", "copy"])
