@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 pub fn extract_collection_ids(input: &str) -> Option<(String, String)> {
     static RE_OLD: OnceLock<Regex> = OnceLock::new();
     static RE_NEW: OnceLock<Regex> = OnceLock::new();
+    static RE_BARE: OnceLock<Regex> = OnceLock::new();
 
     if let Some(c) = RE_OLD
         .get_or_init(|| {
@@ -30,6 +31,14 @@ pub fn extract_collection_ids(input: &str) -> Option<(String, String)> {
         .captures(input)
     {
         return Some((c[1].to_string(), c[2].to_string()));
+    }
+    if !input.contains("type=series") {
+        if let Some(c) = RE_BARE
+            .get_or_init(|| Regex::new(r"space\.bilibili\.com/([0-9]+)/lists/([0-9]+)").unwrap())
+            .captures(input)
+        {
+            return Some((c[1].to_string(), c[2].to_string()));
+        }
     }
     None
 }
@@ -72,11 +81,11 @@ pub async fn parse_channel_collection(
     sid: &str,
     page: u32,
 ) -> Result<VideoInfo> {
-    let ps = client.config_snapshot().await.page_size.clamp(1, 20);
+    let ps = client.config_snapshot().await.page_size.clamp(1, 30);
     let url = format!(
-        "https://api.bilibili.com/x/polymer/space/seasons_archives_list?mid={uid}&season_id={sid}&sort_reverse=false&page_num={page}&page_size={ps}"
+        "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?mid={uid}&season_id={sid}&sort_reverse=false&page_num={page}&page_size={ps}"
     );
-    let referer = format!("https://space.bilibili.com/{uid}/channel/collectiondetail?sid={sid}");
+    let referer = format!("https://space.bilibili.com/{uid}/lists/{sid}?type=season");
     let json = client.get_json(&url, &referer).await?;
     check_api_code(&json)?;
 
