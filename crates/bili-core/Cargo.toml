@@ -1,0 +1,30 @@
+[package]
+name = "bili-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core async Bilibili parser, downloader, auth, and post-processing engine"
+
+[dependencies]
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+md-5.workspace = true
+sha2.workspace = true
+rsa.workspace = true
+hex.workspace = true
+base64.workspace = true
+chrono.workspace = true
+urlencoding.workspace = true
+flate2.workspace = true
+rand.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+futures-util.workspace = true
+qrcode.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

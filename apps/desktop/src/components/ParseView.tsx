@@ -1,0 +1,385 @@
+import { useState } from "react";
+import { api } from "../api";
+import type {
+  ClipInfo,
+  DownloadRequest,
+  QualityOption,
+  QualityRequirement,
+  UserInfo,
+  VideoInfo,
+} from "../types";
+
+interface Props {
+  defaultQn: number;
+  user: UserInfo | null;
+  onOpenLogin: () => void;
+  onTasksEnqueued: () => void;
+}
+
+const EXTRA_QUALITIES: QualityOption[] = [
+  { qn: 127, label: "超高清 8K", requirement: "vip" },
+  { qn: 126, label: "杜比视界", requirement: "vip" },
+  { qn: 125, label: "真彩 HDR", requirement: "vip" },
+  { qn: 120, label: "超清 4K", requirement: "vip" },
+  { qn: 116, label: "高清 1080P60", requirement: "vip" },
+  { qn: 112, label: "高清 1080P+", requirement: "vip" },
+  { qn: 80, label: "高清 1080P", requirement: "login" },
+  { qn: 74, label: "高清 720P60", requirement: "login" },
+  { qn: 64, label: "高清 720P", requirement: "login" },
+  { qn: 32, label: "清晰 480P", requirement: "guest" },
+  { qn: 16, label: "流畅 360P", requirement: "guest" },
+];
+
+export function ParseView({ defaultQn, user, onOpenLogin, onTasksEnqueued }: Props) {
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [videoInfo, setVideoInfo] = useState<VideoInfo | null>(null);
+  const [selectedCids, setSelectedCids] = useState<Set<number>>(new Set());
+  const [qn, setQn] = useState<number>(defaultQn);
+  const [downloadDanmaku, setDownloadDanmaku] = useState(false);
+  const [downloadSubtitle, setDownloadSubtitle] = useState(false);
+  const [downloadCover, setDownloadCover] = useState(false);
+
+  const handleParse = async (targetPage = 1) => {
+    if (!query.trim()) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const info = await api.parseInput(query.trim(), targetPage);
+      setVideoInfo(info);
+      setPage(targetPage);
+      setSelectedCids(new Set(info.clips.map((c) => c.cid)));
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const toggleClip = (cid: number) => {
+    setSelectedCids((prev) => {
+      const next = new Set(prev);
+      if (next.has(cid)) next.delete(cid);
+      else next.add(cid);
+      return next;
+    });
+  };
+
+  const toggleAll = () => {
+    if (!videoInfo) return;
+    if (selectedCids.size === videoInfo.clips.length) {
+      setSelectedCids(new Set());
+    } else {
+      setSelectedCids(new Set(videoInfo.clips.map((c) => c.cid)));
+    }
+  };
+
+  const enqueueClips = async (clips: ClipInfo[]) => {
+    if (clips.length === 0) return;
+    const requests: DownloadRequest[] = clips.map((clip) => ({
+      clip,
+      qn,
+      downloadDanmaku,
+      downloadSubtitle,
+      downloadCover,
+    }));
+    await api.enqueueBatch(requests);
+    onTasksEnqueued();
+  };
+
+  const qualityList: QualityOption[] =
+    videoInfo?.clips[0]?.availableQualities?.length
+      ? videoInfo.clips[0].availableQualities
+      : EXTRA_QUALITIES;
+
+  const selectedOption = qualityList.find((o) => o.qn === qn);
+  const highestAvailable = qualityList.find((o) => o.availableNow === true);
+  const qualityWarning = getQualityPermissionWarning(
+    qn,
+    selectedOption,
+    highestAvailable,
+    user,
+    downloadSubtitle
+  );
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">解析与下载</h1>
+          <p className="page-desc">
+            支持 BV / AV / b23 短链 / 番剧 (ep/ss/md) / 课程 (cheese) / 收藏夹 (ml) / UP 主空间·合集·系列 / 稍后再看 / 音频 (au/am) / 图文专栏 (opus/cv) / 互动视频
+          </p>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="search-bar">
+          <input
+            className="input"
+            placeholder="粘贴 B 站链接、BV 号、番剧 ss/ep、收藏夹 ml 或 UP 主主页链接..."
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void handleParse(1);
+            }}
+          />
+          <button
+            className="btn btn-primary"
+            disabled={loading || !query.trim()}
+            onClick={() => void handleParse(1)}
+          >
+            {loading ? "解析中..." : "解析"}
+          </button>
+        </div>
+      </div>
+
+      {error && <div className="alert alert-error">{error}</div>}
+
+      {videoInfo ? (
+        <div className="card">
+          <div className="video-hero">
+            {videoInfo.videoPreview && (
+              <img
+                className="video-cover"
+                src={videoInfo.videoPreview}
+                alt={videoInfo.videoName}
+                referrerPolicy="no-referrer"
+              />
+            )}
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <h2 style={{ margin: "0 0 6px", fontSize: 18 }}>{videoInfo.videoName}</h2>
+              <div className="user-meta" style={{ marginBottom: 8 }}>
+                {videoInfo.author} · {videoInfo.videoId} · {videoInfo.parserName} · 共{" "}
+                {videoInfo.clips.length} 项
+              </div>
+              {videoInfo.brief && (
+                <p
+                  style={{
+                    margin: 0,
+                    fontSize: 13,
+                    color: "var(--text-secondary)",
+                    lineHeight: 1.5,
+                    maxHeight: 62,
+                    overflow: "hidden",
+                  }}
+                >
+                  {videoInfo.brief}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="toolbar">
+            <div className="toolbar-group">
+              <button className="btn btn-sm" onClick={toggleAll}>
+                {selectedCids.size === videoInfo.clips.length ? "取消全选" : "全选"}
+              </button>
+              <select
+                className="select"
+                style={{ width: "auto" }}
+                value={qn}
+                onChange={(e) => setQn(Number(e.target.value))}
+              >
+                {qualityList.map((opt) => (
+                  <option key={opt.qn} value={opt.qn}>
+                    {formatQualityOptionLabel(opt, user)}
+                  </option>
+                ))}
+                <option value={801}>仅弹幕 ASS (801)</option>
+                <option value={800}>仅 CC 字幕 SRT (800) · 需登录</option>
+              </select>
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={downloadDanmaku}
+                  onChange={(e) => setDownloadDanmaku(e.target.checked)}
+                />
+                附带弹幕
+              </label>
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={downloadSubtitle}
+                  onChange={(e) => setDownloadSubtitle(e.target.checked)}
+                />
+                附带字幕
+              </label>
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={downloadCover}
+                  onChange={(e) => setDownloadCover(e.target.checked)}
+                />
+                附带封面
+              </label>
+            </div>
+
+            <div className="toolbar-group">
+              {videoInfo.page > 1 && (
+                <button
+                  className="btn btn-sm"
+                  disabled={loading}
+                  onClick={() => void handleParse(page - 1)}
+                >
+                  上一页
+                </button>
+              )}
+              {videoInfo.hasMore && (
+                <button
+                  className="btn btn-sm"
+                  disabled={loading}
+                  onClick={() => void handleParse(page + 1)}
+                >
+                  下一页
+                </button>
+              )}
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={selectedCids.size === 0}
+                onClick={() =>
+                  void enqueueClips(
+                    videoInfo.clips.filter((c) => selectedCids.has(c.cid))
+                  )
+                }
+              >
+                下载选中 ({selectedCids.size})
+              </button>
+            </div>
+          </div>
+
+          {qualityWarning && (
+            <div className="alert alert-warn">
+              <span>{qualityWarning}</span>
+              {!user && (
+                <button className="btn btn-sm btn-primary" onClick={onOpenLogin}>
+                  立即登录
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="clip-list">
+            {videoInfo.clips.map((clip) => {
+              const checked = selectedCids.has(clip.cid);
+              return (
+                <div
+                  key={`${clip.avId}-${clip.cid}`}
+                  className={`clip-row ${checked ? "selected" : ""}`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => toggleClip(clip.cid)}
+                  />
+                  <span className="clip-page">P{clip.page}</span>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="clip-title">{clip.title}</div>
+                    <div className="clip-sub">
+                      {clip.avId} · cid {clip.cid}
+                      {clip.durationSec ? ` · ${formatDuration(clip.durationSec)}` : ""}
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => void enqueueClips([clip])}
+                  >
+                    下载
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        <div className="card empty-state">
+          在上方输入任意 B 站链接或 BV/AV/SS/EP/ML 编号开始解析。
+        </div>
+      )}
+    </div>
+  );
+}
+
+function formatDuration(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function inferRequirement(qn: number): QualityRequirement {
+  if ([112, 116, 120, 125, 126, 127, 3].includes(qn)) return "vip";
+  if ([64, 74, 80, 800].includes(qn)) return "login";
+  return "guest";
+}
+
+function formatQualityOptionLabel(opt: QualityOption, user: UserInfo | null): string {
+  const req = opt.requirement ?? inferRequirement(opt.qn);
+  const base = `${opt.label} (${opt.qn})`;
+  const tierTag = req === "vip" ? " · 需大会员" : req === "login" ? " · 需登录" : "";
+
+  if (opt.availableNow === false) {
+    return `${base}${tierTag} [当前无权限]`;
+  }
+  if (opt.availableNow === true && !user && req === "login") {
+    return `${base} · 游客可试看`;
+  }
+  return `${base}${tierTag}`;
+}
+
+function getQualityPermissionWarning(
+  qn: number,
+  selectedOpt: QualityOption | undefined,
+  highestAvailable: QualityOption | undefined,
+  user: UserInfo | null,
+  downloadSubtitle: boolean
+): string | null {
+  const subtitleHint =
+    !user && (qn === 800 || downloadSubtitle)
+      ? "CC 字幕接口通常需要登录 B 站账号，未登录可能无法获取字幕。"
+      : null;
+
+  if (qn === 801) return null;
+  if (qn === 800) return subtitleHint;
+
+  const req = selectedOpt?.requirement ?? inferRequirement(qn);
+  const label = selectedOpt ? `${selectedOpt.label} (${selectedOpt.qn})` : `QN ${qn}`;
+  const fallbackText = highestAvailable
+    ? `将自动降级为当前最高可用画质「${highestAvailable.label} (${highestAvailable.qn})」`
+    : "将自动降级为当前账号可用的最高画质";
+
+  let videoHint: string | null = null;
+
+  // Authoritative server-side probe says this qn is locked right now
+  if (selectedOpt?.availableNow === false) {
+    if (req === "vip") {
+      videoHint = !user
+        ? `当前未登录，「${label}」按 B 站规则需登录大会员账号，提交下载${fallbackText}。`
+        : `当前账号无权获取「${label}」（按 B 站规则需大会员权限），提交下载${fallbackText}。`;
+    } else if (req === "login" && !user) {
+      videoHint = `当前未登录，「${label}」按 B 站规则需登录账号，提交下载${fallbackText}。`;
+    } else {
+      videoHint = `当前会话无权获取「${label}」，提交下载${fallbackText}。`;
+    }
+  } else if (req === "vip") {
+    if (!user) {
+      videoHint = `当前未登录，「${label}」（1080P+高码率 / 1080P60 / 4K / HDR / 杜比视界 / 8K / FLAC）按 B 站规则均需大会员权限，提交下载${fallbackText}。`;
+    } else if (!user.isVip) {
+      videoHint = `当前账号非大会员，「${label}」按 B 站规则需大会员权限，提交下载${fallbackText}。`;
+    }
+  } else if (req === "login" && !user) {
+    if (qn === 74) {
+      videoHint = `当前未登录，「${label}」(720P60) 按 B 站规则必须登录后才可获取，提交下载${fallbackText}。`;
+    } else if (selectedOpt?.availableNow === true) {
+      videoHint = `当前未登录，「${label}」在官方规则中通常需要登录，当前视频通过试看机制可临时获取（部分番剧/视频仍可能降级至 480P）。`;
+    } else {
+      videoHint = `当前未登录，「${label}」(720P / 1080P) 按 B 站规则通常需要登录，部分视频未登录将自动降级为 480P / 360P。`;
+    }
+  }
+
+  if (videoHint && subtitleHint) {
+    return `${videoHint} 另外，${subtitleHint}`;
+  }
+  return videoHint ?? subtitleHint;
+}

@@ -1,0 +1,11 @@
+BilibiliDown-Rust
+Copyright 2026 korty258 and contributors
+
+This project is a Rust + Tauri 2 rewrite inspired by and referencing the Bilibili API
+conventions of INeedBiliAV / BilibiliDown (Copyright 2019-2024 NiceLee, Apache-2.0):
+  https://github.com/nICEnnnnnnnLee/BilibiliDown
+
+Third-party acknowledgements:
+- AV <-> BV conversion algorithm: Colerar/abv (MIT License)
+- Bilibili API documentation: SocialSisterYi/bilibili-API-collect (CC BY-NC 4.0)
+- Bundled Windows FFmpeg binary: nICEnnnnnnnLee/FFmpeg-Builds (see upstream FFmpeg license)

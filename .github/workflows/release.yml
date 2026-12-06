@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.2.0)"
+        required: true
+        default: "v0.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  publish-desktop:
+    name: Build Desktop (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: "--bundles nsis"
+          - platform: macos-latest
+            args: "--bundles dmg"
+          - platform: ubuntu-22.04
+            args: "--bundles deb,appimage"
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Build & Upload Tauri Desktop Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.event.inputs.tag || github.ref_name }}
+          releaseName: "BilibiliDown Rust ${{ github.event.inputs.tag || github.ref_name }}"
+          releaseBody: |
+            ## BilibiliDown Rust ${{ github.event.inputs.tag || github.ref_name }}
+
+            基于 **Rust + Tokio + Tauri 2** 重构的跨平台 B 站视频下载器（桌面端 + CLI）。
+
+            ### 安装说明
+            - **Windows**: 下载 `*_x64-setup.exe` 安装运行（已内置 `ffmpeg.exe`，开箱即用）
+            - **macOS**: 下载 `.dmg` 拖入应用程序（需系统已安装 `ffmpeg`，如 `brew install ffmpeg`）
+            - **Linux**: 下载 `.AppImage` 或 `.deb`（需系统已安装 `ffmpeg`）
+            - **CLI 命令行**: 同步提供三端独立 `bili` 可执行文件
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
+
+  publish-cli:
+    name: Build CLI (${{ matrix.artifact }})
+    needs: publish-desktop
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bin: target/release/bili.exe
+            artifact: bili-windows-x86_64.exe
+          - os: macos-latest
+            bin: target/release/bili
+            artifact: bili-macos-aarch64
+          - os: ubuntu-22.04
+            bin: target/release/bili
+            artifact: bili-linux-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build bili-cli release binary
+        run: cargo build --release -p bili-cli
+      - name: Prepare artifact
+        shell: bash
+        run: cp "${{ matrix.bin }}" "${{ matrix.artifact }}"
+      - name: Upload CLI binary to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: ${{ matrix.artifact }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

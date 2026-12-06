@@ -1,0 +1,450 @@
+use bili_core::batch::BatchRunReport;
+use bili_core::config::AppConfig;
+use bili_core::history::DownloadHistoryEntry;
+use bili_core::model::{
+    ClipInfo, CookieRefreshResult, DownloadRequest, DownloadTaskSnapshot, QrLoginSession,
+    QrPollStatus, UserInfo, VideoInfo,
+};
+use bili_core::naming::format_clip_name;
+use bili_core::BiliEngine;
+use std::path::{Path, PathBuf};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
+
+struct AppState {
+    engine: BiliEngine,
+}
+
+fn err_str(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+#[tauri::command]
+async fn parse_input(
+    state: State<'_, AppState>,
+    input: String,
+    page: Option<u32>,
+) -> Result<VideoInfo, String> {
+    state
+        .engine
+        .parse(&input, page.unwrap_or(1))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn enqueue_download(
+    state: State<'_, AppState>,
+    request: DownloadRequest,
+) -> Result<DownloadTaskSnapshot, String> {
+    Ok(state.engine.enqueue_download(request).await)
+}
+
+#[tauri::command]
+async fn enqueue_batch(
+    state: State<'_, AppState>,
+    requests: Vec<DownloadRequest>,
+) -> Result<Vec<DownloadTaskSnapshot>, String> {
+    let mut out = Vec::with_capacity(requests.len());
+    for req in requests {
+        out.push(state.engine.enqueue_download(req).await);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn list_tasks(state: State<'_, AppState>) -> Result<Vec<DownloadTaskSnapshot>, String> {
+    Ok(state.engine.list_tasks().await)
+}
+
+#[tauri::command]
+async fn pause_task(state: State<'_, AppState>, task_id: String) -> Result<bool, String> {
+    Ok(state.engine.pause_task(&task_id).await)
+}
+
+#[tauri::command]
+async fn resume_or_retry_task(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<bool, String> {
+    Ok(state.engine.resume_or_retry_task(&task_id).await)
+}
+
+#[tauri::command]
+async fn cancel_task(state: State<'_, AppState>, task_id: String) -> Result<bool, String> {
+    Ok(state.engine.cancel_task(&task_id).await)
+}
+
+#[tauri::command]
+async fn clear_finished_tasks(state: State<'_, AppState>) -> Result<(), String> {
+    state.engine.clear_finished_tasks().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
+    Ok(state.engine.get_config().await)
+}
+
+#[tauri::command]
+async fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, String> {
+    state.engine.update_config(config).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_user_info(state: State<'_, AppState>) -> Result<Option<UserInfo>, String> {
+    state.engine.get_user_info().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn generate_qr_login(state: State<'_, AppState>) -> Result<QrLoginSession, String> {
+    state.engine.generate_qr_login().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn poll_qr_login(
+    state: State<'_, AppState>,
+    qrcode_key: String,
+) -> Result<QrPollStatus, String> {
+    state
+        .engine
+        .poll_qr_login(&qrcode_key)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn set_cookies(
+    state: State<'_, AppState>,
+    cookie_str: String,
+) -> Result<Option<UserInfo>, String> {
+    state.engine.set_cookies(&cookie_str).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn check_and_refresh_cookie(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<CookieRefreshResult, String> {
+    state
+        .engine
+        .check_and_refresh_cookie(force.unwrap_or(false))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn list_history(
+    state: State<'_, AppState>,
+    keyword: Option<String>,
+) -> Result<Vec<DownloadHistoryEntry>, String> {
+    Ok(state.engine.list_history(keyword.as_deref()).await)
+}
+
+#[tauri::command]
+async fn delete_history_entry(
+    state: State<'_, AppState>,
+    id: String,
+    also_remove_repo: Option<bool>,
+) -> Result<bool, String> {
+    state
+        .engine
+        .delete_history_entry(&id, also_remove_repo.unwrap_or(false))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn clear_history(
+    state: State<'_, AppState>,
+    also_clear_repo: Option<bool>,
+) -> Result<(), String> {
+    state
+        .engine
+        .clear_history(also_clear_repo.unwrap_or(false))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn logout(state: State<'_, AppState>) -> Result<(), String> {
+    state.engine.logout().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn check_ffmpeg(state: State<'_, AppState>) -> Result<String, String> {
+    state.engine.check_ffmpeg().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn get_repo_count(state: State<'_, AppState>) -> Result<usize, String> {
+    Ok(state.engine.repo_count().await)
+}
+
+#[tauri::command]
+async fn load_batch_config(state: State<'_, AppState>) -> Result<String, String> {
+    state.engine.load_batch_config_text().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn save_batch_config(state: State<'_, AppState>, content: String) -> Result<(), String> {
+    state
+        .engine
+        .save_batch_config_text(&content)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn run_batch_config(
+    state: State<'_, AppState>,
+    content: String,
+    default_qn: Option<u32>,
+) -> Result<BatchRunReport, String> {
+    state
+        .engine
+        .run_batch(&content, default_qn)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn test_webhook(state: State<'_, AppState>, webhook_url: String) -> Result<(), String> {
+    state.engine.test_webhook(&webhook_url).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pick_directory() -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await
+        .map_err(err_str)?;
+    Ok(picked.map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+async fn pick_ffmpeg_file() -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("FFmpeg", &["exe", "bin"])
+            .pick_file()
+    })
+    .await
+    .map_err(err_str)?;
+    Ok(picked.map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+async fn open_in_folder(path: String) -> Result<(), String> {
+    let target = Path::new(&path);
+    if !target.exists() {
+        return Err(format!("文件或目录不存在: {path}"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let canonical = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let cleaned = canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        if target.is_file() {
+            std::process::Command::new("explorer.exe")
+                .args(["/select,", &cleaned])
+                .spawn()
+                .map_err(err_str)?;
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(&cleaned)
+                .spawn()
+                .map_err(err_str)?;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", &path])
+            .spawn()
+            .map_err(err_str)?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = target.parent().unwrap_or(target);
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(err_str)?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn preview_name(state: State<'_, AppState>, name_format: String) -> Result<String, String> {
+    let mut cfg = state.engine.get_config().await;
+    cfg.name_format = name_format;
+    let sample = ClipInfo {
+        av_id: "BV1Yx411w777".into(),
+        cid: 123456,
+        av_title: "Rust 异步引擎实战".into(),
+        title: "第1集 架构设计".into(),
+        page: 1,
+        remark: 1,
+        pic_preview: String::new(),
+        up_name: "UP示例".into(),
+        up_id: "10086".into(),
+        list_name: Some("技术收藏夹".into()),
+        list_owner_name: Some("我".into()),
+        list_owner_id: Some("1".into()),
+        fav_time_ms: Some(1_730_000_000_000),
+        ctime_ms: Some(1_729_000_000_000),
+        duration_sec: Some(360),
+        available_qualities: vec![],
+        links: Default::default(),
+    };
+    Ok(format!("{}.mp4", format_clip_name(&sample, 80, &cfg)))
+}
+
+fn resolve_config_dir() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(6) {
+            let cfg_dir = ancestor.join("config");
+            if cfg_dir.join("bili-rust.json").exists() || cfg_dir.join("app.config").exists() {
+                return cfg_dir;
+            }
+        }
+    }
+    PathBuf::from("./config")
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let config_dir = resolve_config_dir();
+            let engine = tauri::async_runtime::block_on(BiliEngine::init(&config_dir))
+                .expect("Failed to initialize BiliEngine");
+
+            // Emit real-time download progress updates to the frontend
+            let mut rx = engine.subscribe_downloads();
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(snapshot) => {
+                            let _ = app_handle.emit("download-progress", &snapshot);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            // Auto-check Cookie freshness in the background when enabled
+            let startup_engine = engine.clone();
+            let startup_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let cfg = startup_engine.get_config().await;
+                if cfg.auto_refresh_cookie_on_startup {
+                    if let Ok(CookieRefreshResult::Refreshed { user }) =
+                        startup_engine.check_and_refresh_cookie(false).await
+                    {
+                        let _ = startup_handle.emit("cookie-refreshed", &user);
+                    }
+                }
+            });
+
+            // Build system tray icon & menu
+            let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("BilibiliDown Rust")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _ = tray_builder.build(app);
+
+            app.manage(AppState { engine });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if let Some(state) = window.try_state::<AppState>() {
+                    let close_to_tray = tauri::async_runtime::block_on(async {
+                        state.engine.get_config().await.close_to_tray
+                    });
+                    if close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            parse_input,
+            enqueue_download,
+            enqueue_batch,
+            list_tasks,
+            pause_task,
+            resume_or_retry_task,
+            cancel_task,
+            clear_finished_tasks,
+            get_config,
+            save_config,
+            get_user_info,
+            generate_qr_login,
+            poll_qr_login,
+            set_cookies,
+            check_and_refresh_cookie,
+            list_history,
+            delete_history_entry,
+            clear_history,
+            logout,
+            check_ffmpeg,
+            get_repo_count,
+            load_batch_config,
+            save_batch_config,
+            run_batch_config,
+            test_webhook,
+            pick_directory,
+            pick_ffmpeg_file,
+            open_in_folder,
+            preview_name,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running BilibiliDown Rust Tauri application");
+}

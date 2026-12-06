@@ -1,0 +1,270 @@
+import { useEffect, useState } from "react";
+import { api } from "./api";
+import { BatchView } from "./components/BatchView";
+import { HistoryView } from "./components/HistoryView";
+import { LoginModal } from "./components/LoginModal";
+import { ParseView } from "./components/ParseView";
+import { QueueView } from "./components/QueueView";
+import { SettingsView } from "./components/SettingsView";
+import type {
+  AppConfig,
+  DownloadTaskSnapshot,
+  ThemeMode,
+  UserInfo,
+} from "./types";
+
+type TabKey = "parse" | "queue" | "history" | "batch" | "settings";
+
+export default function App() {
+  const [tab, setTab] = useState<TabKey>("parse");
+  const [user, setUser] = useState<UserInfo | null>(null);
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [themeMode, setThemeMode] = useState<ThemeMode>("system");
+  const [tasks, setTasks] = useState<DownloadTaskSnapshot[]>([]);
+  const [showLogin, setShowLogin] = useState(false);
+
+  // Apply light/dark/system theme and react live to OS color scheme changes
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const resolved =
+        themeMode === "system" ? (mq.matches ? "dark" : "light") : themeMode;
+      document.documentElement.dataset.theme = resolved;
+    };
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [themeMode]);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [cfg, existingTasks, userInfo] = await Promise.all([
+          api.getConfig(),
+          api.listTasks(),
+          api.getUserInfo().catch(() => null),
+        ]);
+        setConfig(cfg);
+        if (cfg.theme === "light" || cfg.theme === "dark" || cfg.theme === "system") {
+          setThemeMode(cfg.theme);
+        }
+        setTasks(existingTasks);
+        setUser(userInfo);
+      } catch (err) {
+        console.error("Failed to bootstrap app:", err);
+      }
+    })();
+
+    let disposed = false;
+    let unlistenProgress: (() => void) | undefined;
+    let unlistenCookie: (() => void) | undefined;
+
+    void api
+      .onDownloadProgress((snap) => {
+        setTasks((prev) => {
+          const idx = prev.findIndex((t) => t.id === snap.id);
+          if (idx === -1) return [snap, ...prev];
+          const next = [...prev];
+          next[idx] = snap;
+          return next;
+        });
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenProgress = fn;
+      })
+      .catch(() => {});
+
+    void api
+      .onCookieRefreshed((refreshedUser) => {
+        setUser(refreshedUser);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenCookie = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      if (unlistenProgress) unlistenProgress();
+      if (unlistenCookie) unlistenCookie();
+    };
+  }, []);
+
+  const activeCount = tasks.filter((t) =>
+    ["queued", "resolving", "downloading", "muxing"].includes(t.status)
+  ).length;
+
+  useEffect(() => {
+    if (tab !== "queue") return;
+    void api.listTasks().then(setTasks).catch(() => {});
+    if (activeCount === 0) return;
+    const timer = window.setInterval(() => {
+      void api.listTasks().then(setTasks).catch(() => {});
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [tab, activeCount]);
+
+  const handleLogout = async () => {
+    await api.logout();
+    setUser(null);
+  };
+
+  const cycleTheme = async () => {
+    const next: ThemeMode =
+      themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system";
+    setThemeMode(next);
+    if (config) {
+      const updated = { ...config, theme: next };
+      setConfig(updated);
+      try {
+        await api.saveConfig(updated);
+      } catch {
+        // ignore save error on quick toggle
+      }
+    }
+  };
+
+  const themeLabel =
+    themeMode === "system"
+      ? "主题：跟随系统"
+      : themeMode === "light"
+        ? "主题：浅色模式"
+        : "主题：深色模式";
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-badge">B</div>
+          <div>
+            <div className="brand-title">BilibiliDown</div>
+            <div className="brand-sub">Rust + Tauri 2 Engine</div>
+          </div>
+        </div>
+
+        <nav className="nav-list">
+          <button
+            className={`nav-btn ${tab === "parse" ? "active" : ""}`}
+            onClick={() => setTab("parse")}
+          >
+            <span>解析下载</span>
+          </button>
+          <button
+            className={`nav-btn ${tab === "queue" ? "active" : ""}`}
+            onClick={() => setTab("queue")}
+          >
+            <span>下载队列</span>
+            <span className="badge">{activeCount > 0 ? activeCount : tasks.length}</span>
+          </button>
+          <button
+            className={`nav-btn ${tab === "history" ? "active" : ""}`}
+            onClick={() => setTab("history")}
+          >
+            <span>下载历史</span>
+          </button>
+          <button
+            className={`nav-btn ${tab === "batch" ? "active" : ""}`}
+            onClick={() => setTab("batch")}
+          >
+            <span>批量任务</span>
+          </button>
+          <button
+            className={`nav-btn ${tab === "settings" ? "active" : ""}`}
+            onClick={() => setTab("settings")}
+          >
+            <span>引擎设置</span>
+          </button>
+        </nav>
+
+        <button className="btn btn-sm" onClick={() => void cycleTheme()}>
+          {themeLabel}
+        </button>
+
+        <div className="user-box">
+          {user ? (
+            <>
+              <div className="user-row">
+                {user.face ? (
+                  <img
+                    className="avatar"
+                    src={user.face}
+                    alt={user.name}
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <div className="avatar">{user.name.slice(0, 1)}</div>
+                )}
+                <div style={{ minWidth: 0 }}>
+                  <div className="user-name">{user.name}</div>
+                  <div className="user-meta">
+                    UID {user.uid} {user.isVip ? `· ${user.vipLabel || "大会员"}` : ""}
+                  </div>
+                </div>
+              </div>
+              <button className="btn btn-sm btn-ghost" onClick={handleLogout}>
+                退出登录
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="user-meta">未登录（部分高画质 / 字幕需登录）</div>
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() => setShowLogin(true)}
+              >
+                扫码 / Cookie 登录
+              </button>
+            </>
+          )}
+        </div>
+      </aside>
+
+      <main className="main-area">
+        {tab === "parse" && (
+          <ParseView
+            defaultQn={config?.defaultQn ?? 80}
+            user={user}
+            onOpenLogin={() => setShowLogin(true)}
+            onTasksEnqueued={() => setTab("queue")}
+          />
+        )}
+        {tab === "queue" && (
+          <QueueView
+            tasks={tasks}
+            onRefresh={async () => setTasks(await api.listTasks())}
+          />
+        )}
+        {tab === "history" && <HistoryView />}
+        {tab === "batch" && (
+          <BatchView
+            defaultQn={config?.defaultQn ?? 80}
+            onGoQueue={() => setTab("queue")}
+          />
+        )}
+        {tab === "settings" && (
+          <SettingsView
+            config={config}
+            onConfigSaved={(saved) => {
+              setConfig(saved);
+              setThemeMode(saved.theme);
+            }}
+            onThemePreview={setThemeMode}
+            onUserRefreshed={setUser}
+          />
+        )}
+      </main>
+
+      {showLogin && (
+        <LoginModal
+          onClose={() => setShowLogin(false)}
+          onSuccess={(u) => {
+            setUser(u);
+            setShowLogin(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}

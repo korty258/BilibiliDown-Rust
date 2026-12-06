@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+apps/desktop/src-tauri/gen/
+
+# Node / Frontend
+apps/desktop/node_modules/
+apps/desktop/dist/
+
+# Runtime user config, credentials & downloads (NEVER commit secrets!)
+config/
+**/config/
+download/
+**/download/
+*.config
+cookies.config
+fingerprint.config
+user.config
+history.json
+repo.config
+bili-rust.json
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

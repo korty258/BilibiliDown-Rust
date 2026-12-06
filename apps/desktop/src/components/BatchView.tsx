@@ -1,0 +1,148 @@
+import { useEffect, useState } from "react";
+import { api } from "../api";
+import type { BatchRunReport } from "../types";
+
+interface Props {
+  defaultQn: number;
+  onGoQueue: () => void;
+}
+
+export function BatchView({ defaultQn, onGoQueue }: Props) {
+  const [content, setContent] = useState("");
+  const [qn, setQn] = useState(defaultQn);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [report, setReport] = useState<BatchRunReport | null>(null);
+
+  useEffect(() => {
+    void api
+      .loadBatchConfig()
+      .then(setContent)
+      .catch((e) => setError(String(e)));
+  }, []);
+
+  const handleSave = async () => {
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.saveBatchConfig(content);
+      setNotice("批量规则已保存至 config/batchDownload.config");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRun = async () => {
+    setLoading(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.saveBatchConfig(content);
+      const res = await api.runBatchConfig(content, qn);
+      setReport(res);
+      setNotice(
+        `批量扫描完成：共 ${res.totalRules} 条规则，扫描 ${res.pagesScanned} 页，已将 ${res.tasksEnqueued} 个任务加入队列`
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">批量规则任务</h1>
+          <p className="page-desc">
+            兼容原版 batchDownload.config 语法：支持按 UP 主/收藏夹/合集增量追更、已下载自动停止与标题正则过滤
+          </p>
+        </div>
+        <div className="toolbar-group">
+          <select
+            className="select"
+            style={{ width: "auto" }}
+            value={qn}
+            onChange={(e) => setQn(Number(e.target.value))}
+          >
+            <option value={120}>超清 4K (120)</option>
+            <option value={116}>1080P60 (116)</option>
+            <option value={112}>1080P+ (112)</option>
+            <option value={80}>1080P (80)</option>
+            <option value={64}>720P (64)</option>
+            <option value={32}>480P (32)</option>
+          </select>
+          <button
+            className="btn"
+            disabled={saving || loading}
+            onClick={() => void handleSave()}
+          >
+            {saving ? "保存中..." : "保存规则"}
+          </button>
+          <button
+            className="btn btn-primary"
+            disabled={loading || !content.trim()}
+            onClick={() => void handleRun()}
+          >
+            {loading ? "扫描执行中..." : "立即执行批量规则"}
+          </button>
+        </div>
+      </div>
+
+      {notice && (
+        <div className="alert alert-ok" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <span>{notice}</span>
+          {report && report.tasksEnqueued > 0 && (
+            <button className="btn btn-sm btn-primary" onClick={onGoQueue}>
+              查看下载队列
+            </button>
+          )}
+        </div>
+      )}
+      {error && <div className="alert alert-error">{error}</div>}
+
+      <div className="card">
+        <div className="guide-box" style={{ marginBottom: 12 }}>
+          <div className="guide-title">规则语法速查</div>
+          <div>
+            每个任务以 <span className="guide-code">[url:链接]</span> 开头，可配置{" "}
+            <span className="guide-code">start.page = 1</span>、
+            <span className="guide-code">max.pages = 5</span>、
+            <span className="guide-code">qn = 80</span>、
+            <span className="guide-code">stop.condition = _:downloaded</span>（或{" "}
+            <span className="guide-code">page&gt;2</span> /{" "}
+            <span className="guide-code">bv:BV...</span>）、
+            <span className="guide-code">download.condition = avTitle:正则, cTime&gt;2025-01-01</span>
+            。同一行逗号分隔表示 AND，多行表示 OR。
+          </div>
+        </div>
+
+        <textarea
+          className="textarea"
+          rows={12}
+          style={{ fontFamily: "Consolas, monospace", fontSize: 13, lineHeight: 1.5 }}
+          value={content}
+          onChange={(e) => setContent(e.target.value)}
+        />
+      </div>
+
+      {report && (
+        <div className="card">
+          <div className="guide-title">本次执行日志</div>
+          <div
+            className="preview-box"
+            style={{ maxHeight: 240, overflowY: "auto", whiteSpace: "pre-wrap", color: "var(--text-secondary)" }}
+          >
+            {report.logs.length > 0 ? report.logs.join("\n") : "无日志输出"}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
