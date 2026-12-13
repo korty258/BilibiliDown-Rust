@@ -1,4 +1,5 @@
 use crate::error::Result;
+use crate::fs_util::write_atomic;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -23,6 +24,7 @@ pub struct DownloadHistoryEntry {
 }
 
 /// Persistent JSON download history store (`config/history.json`), newest entries first.
+/// Uses atomic writes, lock-poison recovery, and corrupt-file backup so history is never silently wiped.
 pub struct DownloadHistory {
     file_path: PathBuf,
     entries: RwLock<Vec<DownloadHistoryEntry>>,
@@ -33,7 +35,25 @@ impl DownloadHistory {
         let path = file_path.as_ref().to_path_buf();
         let entries = if path.exists() {
             let content = fs::read_to_string(&path)?;
-            serde_json::from_str::<Vec<DownloadHistoryEntry>>(&content).unwrap_or_default()
+            if content.trim().is_empty() {
+                Vec::new()
+            } else {
+                match serde_json::from_str::<Vec<DownloadHistoryEntry>>(&content) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        let ts = Utc::now().timestamp();
+                        let backup_name = format!("history.json.corrupt.{ts}");
+                        let backup_path = path.with_file_name(backup_name);
+                        let _ = fs::copy(&path, &backup_path);
+                        tracing::error!(
+                            "Corrupted history file at '{}': {err}. Backed up to '{}'",
+                            path.display(),
+                            backup_path.display()
+                        );
+                        Vec::new()
+                    }
+                }
+            }
         } else {
             Vec::new()
         };
@@ -71,9 +91,8 @@ impl DownloadHistory {
             downloaded_at_ms: Utc::now().timestamp_millis(),
         };
 
-        let mut guard = self.entries.write().unwrap();
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(0, entry.clone());
-        // Cap persisted history at 2000 entries to keep JSON light
         if guard.len() > 2000 {
             guard.truncate(2000);
         }
@@ -82,7 +101,7 @@ impl DownloadHistory {
     }
 
     pub fn list(&self, keyword: Option<&str>) -> Vec<DownloadHistoryEntry> {
-        let guard = self.entries.read().unwrap();
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
         let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) else {
             return guard.clone();
         };
@@ -101,7 +120,7 @@ impl DownloadHistory {
     }
 
     pub fn remove(&self, id: &str) -> Result<Option<DownloadHistoryEntry>> {
-        let mut guard = self.entries.write().unwrap();
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         let Some(pos) = guard.iter().position(|e| e.id == id) else {
             return Ok(None);
         };
@@ -111,23 +130,19 @@ impl DownloadHistory {
     }
 
     pub fn clear(&self) -> Result<()> {
-        let mut guard = self.entries.write().unwrap();
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         guard.clear();
         self.save_locked(&guard)?;
         Ok(())
     }
 
     pub fn count(&self) -> usize {
-        self.entries.read().unwrap().len()
+        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     fn save_locked(&self, entries: &[DownloadHistoryEntry]) -> Result<()> {
-        if let Some(parent) = self.file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(entries)?;
-        fs::write(&self.file_path, json)?;
-        Ok(())
+        write_atomic(&self.file_path, json.as_bytes())
     }
 }
 
@@ -177,8 +192,28 @@ mod tests {
         assert!(removed.is_some());
         assert_eq!(hist.count(), 1);
 
-        // Reload from disk to verify persistence
         let reloaded = DownloadHistory::open(&path).unwrap();
         assert_eq!(reloaded.count(), 1);
+    }
+
+    #[test]
+    fn backs_up_corrupted_history_instead_of_silently_wiping() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        fs::write(&path, "{ invalid json truncated").unwrap();
+
+        let hist = DownloadHistory::open(&path).unwrap();
+        assert_eq!(hist.count(), 0);
+
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("history.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
     }
 }

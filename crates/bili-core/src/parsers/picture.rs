@@ -28,9 +28,11 @@ pub fn extract_opus_id(input: &str) -> Option<String> {
 
 pub fn extract_cv_id(input: &str) -> Option<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:\.bilibili\.com/read/(?:mobile\?id=|cv)|\bcv)([0-9]+)").unwrap())
-        .captures(input)
-        .map(|c| c[1].to_string())
+    RE.get_or_init(|| {
+        Regex::new(r"(?:\.bilibili\.com/read/(?:mobile\?id=|cv)|\bcv)([0-9]+)").unwrap()
+    })
+    .captures(input)
+    .map(|c| c[1].to_string())
 }
 
 pub async fn parse_opus(client: &BiliClient, opus_id: &str) -> Result<VideoInfo> {
@@ -49,12 +51,13 @@ async fn parse_initial_state_pictures(
     id_str: &str,
     parser_name: &str,
 ) -> Result<VideoInfo> {
-    let html = client.get_text(page_url, "https://www.bilibili.com/").await?;
+    let html = client
+        .get_text(page_url, "https://www.bilibili.com/")
+        .await?;
     let marker = "window.__INITIAL_STATE__=";
-    let start = html
-        .find(marker)
-        .ok_or_else(|| BiliError::Other(format!("Could not locate __INITIAL_STATE__ on {page_url}")))?
-        + marker.len();
+    let start = html.find(marker).ok_or_else(|| {
+        BiliError::Other(format!("Could not locate __INITIAL_STATE__ on {page_url}"))
+    })? + marker.len();
     let rest = &html[start..];
     let end = rest
         .find(";(function()")
@@ -63,15 +66,19 @@ async fn parse_initial_state_pictures(
     let state: Value = serde_json::from_str(&rest[..end])?;
 
     // Handle opus redirecting to cv article
-    if let Some(cvid) = state.get("cvid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(cvid) = state
+        .get("cvid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         if !id_str.starts_with("cv") {
             return Box::pin(parse_cv(client, cvid)).await;
         }
     }
 
-    let detail = state
-        .get("detail")
-        .ok_or_else(|| BiliError::Other(format!("Missing detail in __INITIAL_STATE__ for {id_str}")))?;
+    let detail = state.get("detail").ok_or_else(|| {
+        BiliError::Other(format!("Missing detail in __INITIAL_STATE__ for {id_str}"))
+    })?;
     let modules = detail
         .get("modules")
         .and_then(Value::as_array)
@@ -85,7 +92,10 @@ async fn parse_initial_state_pictures(
     let mut pic_urls: Vec<String> = Vec::new();
 
     for module in modules {
-        let mtype = module.get("module_type").and_then(Value::as_str).unwrap_or("");
+        let mtype = module
+            .get("module_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         match mtype {
             "MODULE_TYPE_AUTHOR" => {
                 if let Some(a) = module.get("module_author") {
@@ -123,9 +133,13 @@ async fn parse_initial_state_pictures(
                     for para in paras {
                         let ptype = para.get("para_type").and_then(Value::as_i64).unwrap_or(0);
                         if ptype == 1 && brief.is_empty() {
-                            if let Some(nodes) = para.pointer("/text/nodes").and_then(Value::as_array) {
+                            if let Some(nodes) =
+                                para.pointer("/text/nodes").and_then(Value::as_array)
+                            {
                                 for node in nodes {
-                                    if let Some(words) = node.pointer("/word/words").and_then(Value::as_str) {
+                                    if let Some(words) =
+                                        node.pointer("/word/words").and_then(Value::as_str)
+                                    {
                                         let trimmed = words.trim();
                                         if !trimmed.is_empty() {
                                             brief = trimmed.to_string();
@@ -135,7 +149,8 @@ async fn parse_initial_state_pictures(
                                 }
                             }
                         } else if ptype == 2 {
-                            if let Some(pics) = para.pointer("/pic/pics").and_then(Value::as_array) {
+                            if let Some(pics) = para.pointer("/pic/pics").and_then(Value::as_array)
+                            {
                                 for p in pics {
                                     if let Some(u) = p.get("url").and_then(Value::as_str) {
                                         pic_urls.push(normalize_cover_url(u));

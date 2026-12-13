@@ -51,7 +51,11 @@ impl BatchCondition {
                     }
                     _ => false,
                 };
-                if self.operator == "!" { !val } else { val }
+                if self.operator == "!" {
+                    !val
+                } else {
+                    val
+                }
             }
             "page" => {
                 let Ok(expected) = self.right.parse::<u32>() else {
@@ -102,7 +106,11 @@ fn match_regex(text: &str, op: &str, pattern: &str) -> bool {
         return false;
     };
     let matched = re.is_match(text);
-    if op == "!" { !matched } else { matched }
+    if op == "!" {
+        !matched
+    } else {
+        matched
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,7 +132,13 @@ impl BatchRule {
             .any(|and_group| and_group.iter().all(|c| c.matches(clip, page, repo, qn)))
     }
 
-    pub fn should_download(&self, clip: &ClipInfo, page: u32, repo: &DownloadRepo, qn: u32) -> bool {
+    pub fn should_download(
+        &self,
+        clip: &ClipInfo,
+        page: u32,
+        repo: &DownloadRepo,
+        qn: u32,
+    ) -> bool {
         if self.download_conditions.is_empty() {
             return true;
         }
@@ -267,22 +281,25 @@ pub async fn run_batch_config(
         ));
 
         let mut page = rule.start_page;
-        let end_page = rule.start_page.saturating_add(rule.max_pages).saturating_sub(1);
+        let end_page = rule
+            .start_page
+            .saturating_add(rule.max_pages)
+            .saturating_sub(1);
 
         while page <= end_page {
             report.pages_scanned += 1;
             let info = match engine.parse(&rule.url, page).await {
                 Ok(v) => v,
                 Err(e) => {
-                    report
-                        .logs
-                        .push(format!("  [第 {page} 页] 解析失败: {e}"));
+                    report.logs.push(format!("  [第 {page} 页] 解析失败: {e}"));
                     break;
                 }
             };
 
             if info.clips.is_empty() {
-                report.logs.push(format!("  [第 {page} 页] 无更多内容，停止。"));
+                report
+                    .logs
+                    .push(format!("  [第 {page} 页] 无更多内容，停止。"));
                 break;
             }
 

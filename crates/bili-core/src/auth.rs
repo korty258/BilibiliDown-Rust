@@ -96,12 +96,13 @@ pub async fn poll_qr_login(client: &BiliClient, qrcode_key: &str) -> Result<QrPo
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             if !set_cookies.is_empty() {
-                client.merge_set_cookies(&set_cookies, refresh_token).await?;
+                client
+                    .merge_set_cookies(&set_cookies, refresh_token)
+                    .await?;
             }
-            let user = client
-                .get_user_info()
-                .await?
-                .ok_or_else(|| BiliError::Auth("Login succeeded but failed to load profile".into()))?;
+            let user = client.get_user_info().await?.ok_or_else(|| {
+                BiliError::Auth("Login succeeded but failed to load profile".into())
+            })?;
             Ok(QrPollStatus::Success { user })
         }
         other => {
@@ -195,8 +196,9 @@ pub async fn check_and_refresh_cookie(
         .captures(&html)
     else {
         return Ok(CookieRefreshResult::Failed {
-            reason: "未能从 correspond 页面解析出 refresh_csrf（可能未触发刷新窗口或 Cookie 已失效）"
-                .into(),
+            reason:
+                "未能从 correspond 页面解析出 refresh_csrf（可能未触发刷新窗口或 Cookie 已失效）"
+                    .into(),
         });
     };
     let refresh_csrf = caps[1].trim().to_string();

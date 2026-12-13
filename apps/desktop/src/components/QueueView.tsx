@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { api } from "../api";
 import type { DownloadTaskSnapshot } from "../types";
 
@@ -7,33 +8,27 @@ interface Props {
 }
 
 export function QueueView({ tasks, onRefresh }: Props) {
-  const handlePause = async (id: string) => {
-    await api.pauseTask(id);
-    await onRefresh();
-  };
+  const [error, setError] = useState<string | null>(null);
 
-  const handleResumeOrRetry = async (id: string) => {
-    await api.resumeOrRetryTask(id);
-    await onRefresh();
-  };
-
-  const handleCancel = async (id: string) => {
-    await api.cancelTask(id);
-    await onRefresh();
-  };
-
-  const handleOpenFolder = async (path: string) => {
+  const runAction = async (fn: () => Promise<unknown>, refresh = true) => {
+    setError(null);
     try {
-      await api.openInFolder(path);
+      await fn();
+      if (refresh) {
+        await onRefresh();
+      }
     } catch (err) {
-      console.error("Failed to open folder:", err);
+      setError(`操作失败: ${String(err)}`);
     }
   };
 
-  const handleClear = async () => {
-    await api.clearFinishedTasks();
-    await onRefresh();
-  };
+  const handlePause = (id: string) => runAction(() => api.pauseTask(id));
+  const handleResumeOrRetry = (id: string) =>
+    runAction(() => api.resumeOrRetryTask(id));
+  const handleCancel = (id: string) => runAction(() => api.cancelTask(id));
+  const handleOpenFolder = (path: string) =>
+    runAction(() => api.openInFolder(path), false);
+  const handleClear = () => runAction(() => api.clearFinishedTasks());
 
   return (
     <div>
@@ -48,6 +43,8 @@ export function QueueView({ tasks, onRefresh }: Props) {
           清理已完成/已停止
         </button>
       </div>
+
+      {error && <div className="alert alert-error">{error}</div>}
 
       {tasks.length === 0 ? (
         <div className="card empty-state">当前没有下载任务。</div>

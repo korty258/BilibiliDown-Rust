@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type {
   ClipInfo,
@@ -38,9 +38,16 @@ export function ParseView({ defaultQn, user, onOpenLogin, onTasksEnqueued }: Pro
   const [videoInfo, setVideoInfo] = useState<VideoInfo | null>(null);
   const [selectedCids, setSelectedCids] = useState<Set<number>>(new Set());
   const [qn, setQn] = useState<number>(defaultQn);
+  const userChangedQn = useRef(false);
   const [downloadDanmaku, setDownloadDanmaku] = useState(false);
   const [downloadSubtitle, setDownloadSubtitle] = useState(false);
   const [downloadCover, setDownloadCover] = useState(false);
+
+  useEffect(() => {
+    if (!userChangedQn.current) {
+      setQn(defaultQn);
+    }
+  }, [defaultQn]);
 
   const handleParse = async (targetPage = 1) => {
     if (!query.trim()) return;
@@ -181,7 +188,10 @@ export function ParseView({ defaultQn, user, onOpenLogin, onTasksEnqueued }: Pro
                 className="select"
                 style={{ width: "auto" }}
                 value={qn}
-                onChange={(e) => setQn(Number(e.target.value))}
+                onChange={(e) => {
+                  userChangedQn.current = true;
+                  setQn(Number(e.target.value));
+                }}
               >
                 {qualityList.map((opt) => (
                   <option key={opt.qn} value={opt.qn}>

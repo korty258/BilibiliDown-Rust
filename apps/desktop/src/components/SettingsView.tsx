@@ -71,7 +71,7 @@ export function SettingsView({
     try {
       const saved = await api.saveConfig(draft);
       onConfigSaved(saved);
-      setNotice("设置已保存至 config/bili-rust.json");
+      setNotice("设置已保存并立即生效");
       await refreshSystemStatus();
     } catch (err) {
       setError(`保存失败: ${String(err)}`);
@@ -431,6 +431,16 @@ export function SettingsView({
                 }
               />
               点击关闭按钮最小化到系统托盘
+            </label>
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                checked={draft.minimizeToTray}
+                onChange={(e) =>
+                  setDraft({ ...draft, minimizeToTray: e.target.checked })
+                }
+              />
+              最小化窗口时隐藏到系统托盘
             </label>
             <label className="checkbox-label">
               <input

@@ -114,10 +114,15 @@ export function LoginModal({ onClose, onSuccess }: Props) {
 
         {mode === "qr" ? (
           <div style={{ textAlign: "center" }}>
-            <div
-              className="qr-frame"
-              dangerouslySetInnerHTML={{ __html: session?.qrSvg ?? "" }}
-            />
+            <div className="qr-frame">
+              {session?.qrSvg ? (
+                <img
+                  src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(session.qrSvg)}`}
+                  alt="B站登录二维码"
+                  style={{ width: "100%", height: "100%", display: "block" }}
+                />
+              ) : null}
+            </div>
             <div className="user-meta" style={{ marginBottom: 12 }}>
               {statusText}
             </div>

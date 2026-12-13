@@ -152,7 +152,9 @@ mod tests {
             ),
             Some(("378034".into(), "918669".into()))
         );
-        assert!(channel::is_watch_later("https://www.bilibili.com/watchlater/#/list"));
+        assert!(channel::is_watch_later(
+            "https://www.bilibili.com/watchlater/#/list"
+        ));
         assert_eq!(
             picture::extract_opus_id("https://www.bilibili.com/opus/953619104940425225"),
             Some("953619104940425225".into())

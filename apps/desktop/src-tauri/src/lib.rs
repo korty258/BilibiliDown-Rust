@@ -64,10 +64,7 @@ async fn pause_task(state: State<'_, AppState>, task_id: String) -> Result<bool,
 }
 
 #[tauri::command]
-async fn resume_or_retry_task(
-    state: State<'_, AppState>,
-    task_id: String,
-) -> Result<bool, String> {
+async fn resume_or_retry_task(state: State<'_, AppState>, task_id: String) -> Result<bool, String> {
     Ok(state.engine.resume_or_retry_task(&task_id).await)
 }
 
@@ -211,7 +208,11 @@ async fn run_batch_config(
 
 #[tauri::command]
 async fn test_webhook(state: State<'_, AppState>, webhook_url: String) -> Result<(), String> {
-    state.engine.test_webhook(&webhook_url).await.map_err(err_str)
+    state
+        .engine
+        .test_webhook(&webhook_url)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -307,25 +308,73 @@ async fn preview_name(state: State<'_, AppState>, name_format: String) -> Result
     Ok(format!("{}.mp4", format_clip_name(&sample, 80, &cfg)))
 }
 
-fn resolve_config_dir() -> PathBuf {
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors().take(6) {
-            let cfg_dir = ancestor.join("config");
-            if cfg_dir.join("bili-rust.json").exists() || cfg_dir.join("app.config").exists() {
-                return cfg_dir;
+fn resolve_app_dirs(app: &tauri::App) -> (PathBuf, Option<PathBuf>) {
+    // 1. Portable mode next to the executable (explicit `portable` marker or existing local config)
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let local_cfg = exe_dir.join("config");
+            if exe_dir.join("portable").exists()
+                || local_cfg.join("bili-rust.json").exists()
+                || local_cfg.join("app.config").exists()
+            {
+                return (local_cfg, None);
             }
         }
     }
-    PathBuf::from("./config")
+
+    // 2. Development workspace (Cargo.toml + existing config directory in ancestor)
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(6) {
+            let cfg_dir = ancestor.join("config");
+            if ancestor.join("Cargo.toml").exists()
+                && (cfg_dir.join("bili-rust.json").exists() || cfg_dir.join("app.config").exists())
+            {
+                return (cfg_dir, None);
+            }
+        }
+    }
+
+    // 3. Packaged app: standard OS per-user config & Downloads/BilibiliDown directory
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .unwrap_or_else(|_| PathBuf::from("./config"));
+    let default_save_dir = app
+        .path()
+        .download_dir()
+        .ok()
+        .map(|d| d.join("BilibiliDown"));
+    (config_dir, default_save_dir)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let config_dir = resolve_config_dir();
-            let engine = tauri::async_runtime::block_on(BiliEngine::init(&config_dir))
-                .expect("Failed to initialize BiliEngine");
+            let (config_dir, default_save_dir) = resolve_app_dirs(app);
+            let engine = match tauri::async_runtime::block_on(BiliEngine::init_with_defaults(
+                &config_dir,
+                default_save_dir.as_deref(),
+            )) {
+                Ok(e) => e,
+                Err(primary_err) => {
+                    eprintln!(
+                        "Warning: failed to initialize BiliEngine in {}: {primary_err}; falling back to temp config dir",
+                        config_dir.display()
+                    );
+                    let fallback_dir = std::env::temp_dir().join("bilibilidown-rust-config");
+                    tauri::async_runtime::block_on(BiliEngine::init_with_defaults(
+                        &fallback_dir,
+                        default_save_dir.as_deref(),
+                    ))
+                    .map_err(|fallback_err| {
+                        format!(
+                            "Failed to initialize BiliEngine (primary: {primary_err}; fallback: {fallback_err})"
+                        )
+                    })?
+                }
+            };
 
             // Emit real-time download progress updates to the frontend
             let mut rx = engine.subscribe_downloads();
@@ -396,13 +445,15 @@ pub fn run() {
             if let Some(icon) = app.default_window_icon().cloned() {
                 tray_builder = tray_builder.icon(icon);
             }
-            let _ = tray_builder.build(app);
+            if let Err(err) = tray_builder.build(app) {
+                eprintln!("Warning: failed to initialize system tray icon: {err}");
+            }
 
             app.manage(AppState { engine });
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 if let Some(state) = window.try_state::<AppState>() {
                     let close_to_tray = tauri::async_runtime::block_on(async {
                         state.engine.get_config().await.close_to_tray
@@ -413,6 +464,17 @@ pub fn run() {
                     }
                 }
             }
+            WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
+                if let Some(state) = window.try_state::<AppState>() {
+                    let minimize_to_tray = tauri::async_runtime::block_on(async {
+                        state.engine.get_config().await.minimize_to_tray
+                    });
+                    if minimize_to_tray {
+                        let _ = window.hide();
+                    }
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             parse_input,

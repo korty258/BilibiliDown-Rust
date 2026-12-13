@@ -1,5 +1,6 @@
 use crate::convert::av_str_to_bv;
 use crate::error::Result;
+use crate::fs_util::write_atomic;
 use regex::Regex;
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -54,7 +55,10 @@ impl DownloadRepo {
         let Some(key) = normalize_key(record, self.strict_definition) else {
             return false;
         };
-        self.records.read().unwrap().contains(&key)
+        self.records
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
     }
 
     pub fn insert_and_save(&self, record: &str) -> Result<bool> {
@@ -65,32 +69,35 @@ impl DownloadRepo {
             return Ok(false);
         };
 
-        let mut guard = self.records.write().unwrap();
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
         if !guard.insert(key) {
             return Ok(false);
         }
 
         if let Some(parent) = self.file_path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.file_path)?;
         writeln!(file, "{record}")?;
+        file.sync_data()?;
         Ok(true)
     }
 
     pub fn count(&self) -> usize {
-        self.records.read().unwrap().len()
+        self.records.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Remove a record from both in-memory set and persisted `repo.config` so the clip can be re-downloaded.
+    /// Remove a record from both in-memory set and persisted `repo.config` atomically.
     pub fn remove_record(&self, record: &str) -> Result<bool> {
         let Some(target_key) = normalize_key(record, self.strict_definition) else {
             return Ok(false);
         };
-        let mut guard = self.records.write().unwrap();
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
         if !guard.remove(&target_key) {
             return Ok(false);
         }
@@ -107,16 +114,19 @@ impl DownloadRepo {
             if !out.is_empty() {
                 out.push('\n');
             }
-            fs::write(&self.file_path, out)?;
+            write_atomic(&self.file_path, out.as_bytes())?;
         }
         Ok(true)
     }
 
-    /// Clear all deduplication records from memory and `repo.config`.
+    /// Clear all deduplication records from memory and `repo.config` atomically.
     pub fn clear(&self) -> Result<()> {
-        self.records.write().unwrap().clear();
+        self.records
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if self.file_path.exists() {
-            fs::write(&self.file_path, "")?;
+            write_atomic(&self.file_path, b"")?;
         }
         Ok(())
     }
@@ -155,9 +165,12 @@ mod tests {
         let repo = DownloadRepo::open(&path, false).unwrap();
         assert!(repo.contains("BV1Yx411w777-64-p1"));
         assert!(!repo.contains("BV1Yx411w777-80-p2"));
-        assert!(!repo.contains("BV1Yx411w777-801-p1")); // danmaku not deduplicated
+        assert!(!repo.contains("BV1Yx411w777-801-p1"));
 
         assert!(repo.insert_and_save("BV1Yx411w777-80-p2").unwrap());
         assert!(repo.contains("BV1Yx411w777-32-p2"));
+
+        assert!(repo.remove_record("BV1Yx411w777-80-p2").unwrap());
+        assert!(!repo.contains("BV1Yx411w777-80-p2"));
     }
 }

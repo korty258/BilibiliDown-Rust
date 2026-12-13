@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone)]
 pub struct DanmakuItem {
     pub time_sec: f64,
-    pub mode: u8,          // 0=scroll, 1=bottom, 2=top
+    pub mode: u8,           // 0=scroll, 1=bottom, 2=top
     pub font_size_type: u8, // 0..=6
     pub color: u32,
     pub content: String,
@@ -154,7 +154,9 @@ pub fn danmaku_to_ass(items: &[DanmakuItem], width: i32, height: i32) -> String 
     }
 
     out.push_str("[Events]\r\n");
-    out.push_str("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n");
+    out.push_str(
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n",
+    );
 
     let normal_size = DanmakuItem::font_size(3);
     let max_size = DanmakuItem::font_size(6);
@@ -212,7 +214,12 @@ pub fn danmaku_to_ass(items: &[DanmakuItem], width: i32, height: i32) -> String 
 }
 
 /// Convert a Bilibili XML danmaku string directly to an ASS file (with UTF-8 BOM for media players).
-pub fn write_danmaku_ass_file(xml: &str, ass_path: &Path, width: i32, height: i32) -> Result<usize> {
+pub fn write_danmaku_ass_file(
+    xml: &str,
+    ass_path: &Path,
+    width: i32,
+    height: i32,
+) -> Result<usize> {
     let items = parse_danmaku_xml(xml);
     let ass = danmaku_to_ass(&items, width, height);
     if let Some(parent) = ass_path.parent() {

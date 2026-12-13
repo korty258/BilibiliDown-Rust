@@ -134,7 +134,10 @@ pub async fn parse_channel_collection(
             .unwrap_or(bvid)
             .to_string();
         let pic = normalize_cover_url(item.get("pic").and_then(Value::as_str).unwrap_or(&cover));
-        let ctime_ms = item.get("pubdate").and_then(Value::as_i64).map(|s| s * 1000);
+        let ctime_ms = item
+            .get("pubdate")
+            .and_then(Value::as_i64)
+            .map(|s| s * 1000);
         let duration_sec = item.get("duration").and_then(Value::as_u64);
 
         if idx == 0 {
@@ -255,7 +258,10 @@ pub async fn parse_channel_series(
             .unwrap_or(bvid)
             .to_string();
         let pic = normalize_cover_url(item.get("pic").and_then(Value::as_str).unwrap_or(&cover));
-        let ctime_ms = item.get("pubdate").and_then(Value::as_i64).map(|s| s * 1000);
+        let ctime_ms = item
+            .get("pubdate")
+            .and_then(Value::as_i64)
+            .map(|s| s * 1000);
 
         clips.push(ClipInfo {
             av_id: bvid.to_string(),
@@ -295,7 +301,9 @@ pub async fn parse_channel_series(
 
 pub async fn parse_watch_later(client: &BiliClient) -> Result<VideoInfo> {
     if !client.has_login_cookie().await {
-        return Err(BiliError::Auth("解析「稍后再看」需要先登录 B 站账号".into()));
+        return Err(BiliError::Auth(
+            "解析「稍后再看」需要先登录 B 站账号".into(),
+        ));
     }
     let url = "https://api.bilibili.com/x/v2/history/toview/web?jsonp=jsonp";
     let json = client

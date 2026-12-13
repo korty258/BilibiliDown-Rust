@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::convert::bv_to_av;
 use crate::error::{BiliError, Result};
+use crate::fs_util::{write_atomic, write_atomic_private};
 use crate::model::UserInfo;
 use crate::wbi::{gen_dm_img_params, sign_wbi_params, WbiKeys};
 use chrono::Utc;
@@ -10,18 +11,21 @@ use reqwest::Client;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
+
+const WBI_KEY_TTL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Clone)]
 pub struct BiliClient {
-    http: Client,
-    no_redirect_http: Client,
+    http: Arc<StdRwLock<Client>>,
+    no_redirect_http: Arc<StdRwLock<Client>>,
     config: Arc<RwLock<AppConfig>>,
     cookies: Arc<RwLock<BTreeMap<String, String>>>,
     fingerprint: Arc<RwLock<BTreeMap<String, String>>>,
     refresh_token: Arc<RwLock<Option<String>>>,
-    wbi_keys: Arc<RwLock<Option<WbiKeys>>>,
+    wbi_keys: Arc<RwLock<Option<(WbiKeys, Instant)>>>,
 }
 
 impl BiliClient {
@@ -30,8 +34,8 @@ impl BiliClient {
         let no_redirect_http = build_reqwest_client(initial_cfg, false)?;
 
         let client = Self {
-            http,
-            no_redirect_http,
+            http: Arc::new(StdRwLock::new(http)),
+            no_redirect_http: Arc::new(StdRwLock::new(no_redirect_http)),
             config,
             cookies: Arc::new(RwLock::new(BTreeMap::new())),
             fingerprint: Arc::new(RwLock::new(BTreeMap::new())),
@@ -41,8 +45,28 @@ impl BiliClient {
         Ok(client)
     }
 
-    pub fn http(&self) -> &Client {
-        &self.http
+    pub fn http(&self) -> Client {
+        self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn no_redirect_http(&self) -> Client {
+        self.no_redirect_http
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Rebuild HTTP clients from updated config (e.g. proxy, TLS, user-agent).
+    /// Builds both clients before swapping so an invalid config leaves existing clients intact.
+    pub fn reload_http_clients(&self, cfg: &AppConfig) -> Result<()> {
+        let new_http = build_reqwest_client(cfg, true)?;
+        let new_no_redirect = build_reqwest_client(cfg, false)?;
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_http;
+        *self
+            .no_redirect_http
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = new_no_redirect;
+        Ok(())
     }
 
     pub async fn config_snapshot(&self) -> AppConfig {
@@ -79,7 +103,11 @@ impl BiliClient {
         self.save_cookies().await
     }
 
-    pub async fn merge_set_cookies(&self, set_cookie_values: &[String], refresh_token: Option<String>) -> Result<()> {
+    pub async fn merge_set_cookies(
+        &self,
+        set_cookie_values: &[String],
+        refresh_token: Option<String>,
+    ) -> Result<()> {
         {
             let mut guard = self.cookies.write().await;
             for header_val in set_cookie_values {
@@ -103,9 +131,6 @@ impl BiliClient {
 
     pub async fn save_cookies(&self) -> Result<()> {
         let path = self.config.read().await.cookies_file_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let cookie_str = self.raw_cookie_header_user_only().await;
         let rt = self.refresh_token.read().await.clone();
         let mut content = cookie_str;
@@ -113,7 +138,7 @@ impl BiliClient {
             content.push('\n');
             content.push_str(&token);
         }
-        fs::write(path, content)?;
+        write_atomic_private(&path, content.as_bytes())?;
         Ok(())
     }
 
@@ -184,7 +209,7 @@ impl BiliClient {
 
         // Fetch buvid3 / buvid4 from Bilibili spi endpoint (best-effort)
         if let Ok(resp) = self
-            .http
+            .http()
             .get("https://api.bilibili.com/x/frontend/finger/spi")
             .header(USER_AGENT, &cfg.user_agent)
             .send()
@@ -200,10 +225,7 @@ impl BiliClient {
             }
         }
 
-        if let Some(parent) = fp_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&fp_path, format_cookie_map(&map));
+        let _ = write_atomic(&fp_path, format_cookie_map(&map).as_bytes());
         *self.fingerprint.write().await = map;
     }
 
@@ -252,17 +274,18 @@ impl BiliClient {
     pub async fn get_json(&self, url: &str, referer: &str) -> Result<Value> {
         let headers = self.build_api_headers(referer).await;
         let resp = self
-            .http
+            .http()
             .get(url)
             .headers(headers)
-            .timeout(std::time::Duration::from_secs(20))
+            .timeout(Duration::from_secs(20))
             .send()
             .await?;
+        let status = resp.status();
         let text = resp.text().await?;
         let val: Value = serde_json::from_str(&text).map_err(|e| {
+            let preview: String = text.chars().take(200).collect();
             BiliError::Other(format!(
-                "Failed to decode JSON from {url}: {e} (preview: {})",
-                &text[..text.len().min(200)]
+                "Failed to decode JSON from {url} (HTTP {status}): {e} (preview: {preview})"
             ))
         })?;
         Ok(val)
@@ -271,19 +294,21 @@ impl BiliClient {
     pub async fn get_text(&self, url: &str, referer: &str) -> Result<String> {
         let headers = self.build_api_headers(referer).await;
         let resp = self
-            .http
+            .http()
             .get(url)
             .headers(headers)
-            .timeout(std::time::Duration::from_secs(20))
+            .timeout(Duration::from_secs(20))
             .send()
             .await?;
         Ok(resp.text().await?)
     }
 
-    /// Fetch and cache WBI `img_key` + `sub_key` from `/x/web-interface/nav`.
+    /// Fetch and cache WBI `img_key` + `sub_key` from `/x/web-interface/nav` with a TTL.
     pub async fn get_wbi_keys(&self) -> Result<WbiKeys> {
-        if let Some(keys) = self.wbi_keys.read().await.clone() {
-            return Ok(keys);
+        if let Some((keys, fetched_at)) = self.wbi_keys.read().await.clone() {
+            if fetched_at.elapsed() < WBI_KEY_TTL {
+                return Ok(keys);
+            }
         }
         let json = self
             .get_json(
@@ -303,11 +328,12 @@ impl BiliClient {
 
         let keys = WbiKeys::from_urls(img_url, sub_url)
             .ok_or_else(|| BiliError::Other("Failed to extract WBI keys from URLs".into()))?;
-        *self.wbi_keys.write().await = Some(keys.clone());
+        *self.wbi_keys.write().await = Some((keys.clone(), Instant::now()));
         Ok(keys)
     }
 
     /// Perform a WBI-signed GET request with optional `dm_img_*` anti-bot parameters.
+    /// Automatically invalidates cached WBI keys and retries once if Bilibili rejects the signature.
     pub async fn get_wbi_json(
         &self,
         base_url: &str,
@@ -315,21 +341,30 @@ impl BiliClient {
         with_dm_img: bool,
         referer: &str,
     ) -> Result<Value> {
-        let keys = self.get_wbi_keys().await?;
-        let mut all_params = params.to_vec();
-        if with_dm_img {
-            all_params.extend(gen_dm_img_params());
+        for attempt in 0..2 {
+            let keys = self.get_wbi_keys().await?;
+            let mut all_params = params.to_vec();
+            if with_dm_img {
+                all_params.extend(gen_dm_img_params());
+            }
+            let signed_query = sign_wbi_params(&all_params, &keys, None);
+            let full_url = format!("{base_url}?{signed_query}");
+            let val = self.get_json(&full_url, referer).await?;
+            let code = val.get("code").and_then(Value::as_i64);
+            if attempt == 0 && matches!(code, Some(-403) | Some(-352)) {
+                *self.wbi_keys.write().await = None;
+                continue;
+            }
+            return Ok(val);
         }
-        let signed_query = sign_wbi_params(&all_params, &keys, None);
-        let full_url = format!("{base_url}?{signed_query}");
-        self.get_json(&full_url, referer).await
+        unreachable!("get_wbi_json loop always returns within 2 attempts")
     }
 
     /// Resolve a short URL (e.g. `https://b23.tv/...`) without following further redirects.
     pub async fn resolve_redirect(&self, url: &str) -> Result<String> {
         let ua = self.config.read().await.user_agent.clone();
         let resp = self
-            .no_redirect_http
+            .no_redirect_http()
             .get(url)
             .header(USER_AGENT, ua)
             .send()
@@ -402,7 +437,7 @@ impl BiliClient {
         let headers = self.build_api_headers(&referer).await;
 
         let resp = self
-            .http
+            .http()
             .post("https://api.bilibili.com/x/web-interface/archive/like")
             .headers(headers)
             .form(&[
@@ -422,7 +457,7 @@ impl BiliClient {
         if let Some(csrf) = self.csrf().await {
             let headers = self.build_api_headers("https://www.bilibili.com/").await;
             let _ = self
-                .http
+                .http()
                 .post("https://passport.bilibili.com/login/exit/v2")
                 .headers(headers)
                 .form(&[("biliCSRF", csrf)])
@@ -493,11 +528,20 @@ mod tests {
     #[test]
     fn parses_standard_and_java_cookie_formats() {
         let std_cookies = parse_cookie_str("SESSDATA=abc123; bili_jct=xyz; DedeUserID=42");
-        assert_eq!(std_cookies.get("SESSDATA").map(String::as_str), Some("abc123"));
+        assert_eq!(
+            std_cookies.get("SESSDATA").map(String::as_str),
+            Some("abc123")
+        );
         assert_eq!(std_cookies.get("bili_jct").map(String::as_str), Some("xyz"));
 
         let java_cookies = parse_cookie_str("[SESSDATA=abc123, bili_jct=xyz]");
-        assert_eq!(java_cookies.get("SESSDATA").map(String::as_str), Some("abc123"));
-        assert_eq!(java_cookies.get("bili_jct").map(String::as_str), Some("xyz"));
+        assert_eq!(
+            java_cookies.get("SESSDATA").map(String::as_str),
+            Some("abc123")
+        );
+        assert_eq!(
+            java_cookies.get("bili_jct").map(String::as_str),
+            Some("xyz")
+        );
     }
 }

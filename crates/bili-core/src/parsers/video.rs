@@ -47,9 +47,8 @@ pub async fn fetch_av_detail(client: &BiliClient, bv_id: &str) -> Result<VideoIn
     let referer = format!("https://www.bilibili.com/video/{bv_id}");
 
     // 1. Fetch pagelist
-    let pagelist_url = format!(
-        "https://api.bilibili.com/x/player/pagelist?bvid={bv_id}&jsonp=jsonp"
-    );
+    let pagelist_url =
+        format!("https://api.bilibili.com/x/player/pagelist?bvid={bv_id}&jsonp=jsonp");
     let pagelist_json = client.get_json(&pagelist_url, &referer).await?;
     check_api_code(&pagelist_json)?;
     let pages = pagelist_json
@@ -77,7 +76,8 @@ pub async fn fetch_av_detail(client: &BiliClient, bv_id: &str) -> Result<VideoIn
     {
         Ok(val) if val.get("code").and_then(Value::as_i64) == Some(0) => val,
         _ => {
-            let fallback_url = format!("https://api.bilibili.com/x/web-interface/view?bvid={bv_id}");
+            let fallback_url =
+                format!("https://api.bilibili.com/x/web-interface/view?bvid={bv_id}");
             client.get_json(&fallback_url, &referer).await?
         }
     };
@@ -107,24 +107,27 @@ pub async fn fetch_av_detail(client: &BiliClient, bv_id: &str) -> Result<VideoIn
         .and_then(Value::as_u64)
         .map(|v| v.to_string())
         .unwrap_or_default();
-    let video_preview = normalize_cover_url(
-        view.get("pic").and_then(Value::as_str).unwrap_or(""),
-    );
+    let video_preview = normalize_cover_url(view.get("pic").and_then(Value::as_str).unwrap_or(""));
     let ctime_ms = view.get("ctime").and_then(Value::as_i64).map(|s| s * 1000);
-    let videos_cnt = view.get("videos").and_then(Value::as_u64).unwrap_or(pages.len() as u64);
+    let videos_cnt = view
+        .get("videos")
+        .and_then(Value::as_u64)
+        .unwrap_or(pages.len() as u64);
 
     // Interactive video detection: videos > 1 while pagelist only returns root node
     if videos_cnt > 1 && pages.len() == 1 {
         if let Some(root_cid) = pages[0].get("cid").and_then(Value::as_u64) {
             if let Ok(story_clips) = fetch_interactive_clips(
                 client,
-                bv_id,
-                root_cid,
-                &video_name,
-                &video_preview,
-                &author,
-                &author_id,
-                ctime_ms,
+                InteractiveVideoMeta {
+                    bv_id,
+                    root_cid,
+                    av_title: &video_name,
+                    preview: &video_preview,
+                    author: &author,
+                    author_id: &author_id,
+                    ctime_ms,
+                },
             )
             .await
             {
@@ -148,7 +151,11 @@ pub async fn fetch_av_detail(client: &BiliClient, bv_id: &str) -> Result<VideoIn
 
     // Query available qualities once for small multi-part videos
     let shared_qualities = if pages.len() <= 5 {
-        if let Some(first_cid) = pages.first().and_then(|p| p.get("cid")).and_then(Value::as_u64) {
+        if let Some(first_cid) = pages
+            .first()
+            .and_then(|p| p.get("cid"))
+            .and_then(Value::as_u64)
+        {
             fetch_accept_qualities(client, bv_id, first_cid)
                 .await
                 .unwrap_or_else(|_| default_quality_options())
@@ -162,7 +169,10 @@ pub async fn fetch_av_detail(client: &BiliClient, bv_id: &str) -> Result<VideoIn
     let mut clips = Vec::with_capacity(pages.len());
     for (idx, p) in pages.iter().enumerate() {
         let cid = p.get("cid").and_then(Value::as_u64).unwrap_or(0);
-        let page_num = p.get("page").and_then(Value::as_u64).unwrap_or((idx + 1) as u64) as u32;
+        let page_num = p
+            .get("page")
+            .and_then(Value::as_u64)
+            .unwrap_or((idx + 1) as u64) as u32;
         let part_title = p
             .get("part")
             .and_then(Value::as_str)
@@ -281,11 +291,7 @@ pub async fn fetch_accept_qualities(
     }
 }
 
-pub async fn resolve_subtitle(
-    client: &BiliClient,
-    bv_id: &str,
-    cid: u64,
-) -> Result<ResolvedMedia> {
+pub async fn resolve_subtitle(client: &BiliClient, bv_id: &str, cid: u64) -> Result<ResolvedMedia> {
     let referer = format!("https://www.bilibili.com/video/{bv_id}");
     let cfg = client.config_snapshot().await;
     let json = client
@@ -371,7 +377,8 @@ pub async fn resolve_video_stream(
         )
         .await?;
 
-    let play_obj = if json.get("code").and_then(Value::as_i64) == Some(0) && json.get("data").is_some()
+    let play_obj = if json.get("code").and_then(Value::as_i64) == Some(0)
+        && json.get("data").is_some()
     {
         json["data"].clone()
     } else {
@@ -474,7 +481,11 @@ pub fn parse_playurl_payload(
     if let Some(durl) = play_obj.get("durl").and_then(Value::as_array) {
         let urls: Vec<String> = durl
             .iter()
-            .filter_map(|item| item.get("url").and_then(Value::as_str).map(ToString::to_string))
+            .filter_map(|item| {
+                item.get("url")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
             .collect();
         if !urls.is_empty() {
             let ext = if urls[0].contains(".flv") {
@@ -495,16 +506,29 @@ pub fn parse_playurl_payload(
     )))
 }
 
+struct InteractiveVideoMeta<'a> {
+    bv_id: &'a str,
+    root_cid: u64,
+    av_title: &'a str,
+    preview: &'a str,
+    author: &'a str,
+    author_id: &'a str,
+    ctime_ms: Option<i64>,
+}
+
 async fn fetch_interactive_clips(
     client: &BiliClient,
-    bv_id: &str,
-    root_cid: u64,
-    av_title: &str,
-    preview: &str,
-    author: &str,
-    author_id: &str,
-    ctime_ms: Option<i64>,
+    meta: InteractiveVideoMeta<'_>,
 ) -> Result<Vec<ClipInfo>> {
+    let InteractiveVideoMeta {
+        bv_id,
+        root_cid,
+        av_title,
+        preview,
+        author,
+        author_id,
+        ctime_ms,
+    } = meta;
     let aid = bv_to_av(bv_id)?;
     let referer = format!("https://www.bilibili.com/video/{bv_id}");
     let v2 = client
@@ -521,7 +545,11 @@ async fn fetch_interactive_clips(
         .await?;
     let graph_version = v2
         .pointer("/data/interaction/graph_version")
-        .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(ToString::to_string)))
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(ToString::to_string))
+        })
         .ok_or_else(|| BiliError::Other("Not an interactive video".into()))?;
 
     let mut visited_cids = std::collections::HashSet::new();

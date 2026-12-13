@@ -23,7 +23,8 @@ pub fn extract_am_id(input: &str) -> Option<String> {
 
 pub async fn parse_audio_menu(client: &BiliClient, am_num: &str, page: u32) -> Result<VideoInfo> {
     let referer = format!("https://www.bilibili.com/audio/am{am_num}");
-    let info_url = format!("https://www.bilibili.com/audio/music-service-c/web/menu/info?sid={am_num}");
+    let info_url =
+        format!("https://www.bilibili.com/audio/music-service-c/web/menu/info?sid={am_num}");
     let info_json = client.get_json(&info_url, &referer).await?;
     check_api_code(&info_json)?;
     let meta = info_json
@@ -113,7 +114,10 @@ pub async fn parse_audio_menu(client: &BiliClient, am_num: &str, page: u32) -> R
             list_owner_name: Some(author.clone()),
             list_owner_id: Some(author_id.clone()),
             fav_time_ms: None,
-            ctime_ms: song.get("passtime").and_then(Value::as_i64).map(|s| s * 1000),
+            ctime_ms: song
+                .get("passtime")
+                .and_then(Value::as_i64)
+                .map(|s| s * 1000),
             duration_sec: song.get("duration").and_then(Value::as_u64),
             available_qualities: qualities.clone(),
             links: BTreeMap::new(),
@@ -137,7 +141,9 @@ pub async fn parse_audio_menu(client: &BiliClient, am_num: &str, page: u32) -> R
 
 pub async fn parse_audio(client: &BiliClient, au_num: &str) -> Result<VideoInfo> {
     let url = format!("https://www.bilibili.com/audio/music-service-c/web/song/info?sid={au_num}");
-    let json = client.get_json(&url, "https://www.bilibili.com/audio/home/").await?;
+    let json = client
+        .get_json(&url, "https://www.bilibili.com/audio/home/")
+        .await?;
     check_api_code(&json)?;
     let data = json
         .get("data")
@@ -164,7 +170,10 @@ pub async fn parse_audio(client: &BiliClient, au_num: &str) -> Result<VideoInfo>
         .map(|v| v.to_string())
         .unwrap_or_default();
     let cover = normalize_cover_url(data.get("cover").and_then(Value::as_str).unwrap_or(""));
-    let ctime_ms = data.get("passtime").and_then(Value::as_i64).map(|s| s * 1000);
+    let ctime_ms = data
+        .get("passtime")
+        .and_then(Value::as_i64)
+        .map(|s| s * 1000);
     let cid: u64 = au_num.parse().unwrap_or(0);
 
     let qualities = [3u32, 2, 1, 0]
@@ -227,7 +236,10 @@ pub async fn resolve_audio_stream(
     let data = json
         .get("data")
         .ok_or_else(|| BiliError::Other("Missing audio stream data".into()))?;
-    let real_qn = data.get("type").and_then(Value::as_u64).unwrap_or(qn as u64) as u32;
+    let real_qn = data
+        .get("type")
+        .and_then(Value::as_u64)
+        .unwrap_or(qn as u64) as u32;
     let cdn = data
         .pointer("/cdns/0")
         .and_then(Value::as_str)

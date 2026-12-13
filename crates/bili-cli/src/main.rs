@@ -171,7 +171,11 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
             } else {
                 println!("标题: {} [{}]", info.video_name, info.video_id);
                 println!("作者: {} (UID: {})", info.author, info.author_id);
-                println!("解析器: {} | 分P数量: {}", info.parser_name, info.clips.len());
+                println!(
+                    "解析器: {} | 分P数量: {}",
+                    info.parser_name,
+                    info.clips.len()
+                );
                 println!("------------------------------------------------------------");
                 for (idx, clip) in info.clips.iter().enumerate() {
                     let qns: Vec<String> = clip
@@ -248,7 +252,10 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                         continue;
                     }
                 }
-                println!("-> 开始下载 #{one_based}: {} (cid={})", clip.title, clip.cid);
+                println!(
+                    "-> 开始下载 #{one_based}: {} (cid={})",
+                    clip.title, clip.cid
+                );
                 let req = DownloadRequest {
                     clip,
                     qn: target_qn,
@@ -330,7 +337,11 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                         "登录状态: 已登录 - {} (UID: {}, VIP: {})",
                         u.name,
                         u.uid,
-                        if u.is_vip { &u.vip_label } else { "普通用户" }
+                        if u.is_vip {
+                            &u.vip_label
+                        } else {
+                            "普通用户"
+                        }
                     );
                 }
                 Ok(None) => println!("登录状态: 未登录"),
@@ -352,7 +363,10 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                 }
                 CookieRefreshResult::NotNeeded => println!("当前 Cookie 仍有效，无需刷新。"),
                 CookieRefreshResult::Refreshed { user } => {
-                    println!("Cookie 刷新成功！当前账号: {} (UID: {})", user.name, user.uid);
+                    println!(
+                        "Cookie 刷新成功！当前账号: {} (UID: {})",
+                        user.name, user.uid
+                    );
                 }
                 CookieRefreshResult::Failed { reason } => {
                     eprintln!("Cookie 刷新失败: {reason}");
@@ -379,7 +393,10 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
             }
             println!(
                 "批量扫描完成：共 {} 条规则，扫描 {} 页，匹配 {} 项，已提交 {} 个下载任务。",
-                report.total_rules, report.pages_scanned, report.clips_matched, report.tasks_enqueued
+                report.total_rules,
+                report.pages_scanned,
+                report.clips_matched,
+                report.tasks_enqueued
             );
             // Wait until all enqueued tasks finish
             loop {
@@ -399,9 +416,7 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                             "  [{}] {} -> {}",
                             t.stage_label,
                             t.title,
-                            t.output_path
-                                .or(t.error)
-                                .unwrap_or_else(|| "-".into())
+                            t.output_path.or(t.error).unwrap_or_else(|| "-".into())
                         );
                     }
                     break;

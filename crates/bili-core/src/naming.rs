@@ -23,11 +23,59 @@ fn sanitize_segment(s: &str) -> String {
 
 fn sanitize_filename_chars(s: &str) -> String {
     s.chars()
-        .map(|c| match c {
-            '\t' | '\x08' | '\r' | '\n' | '|' | ':' | '*' | '?' | '<' | '>' | '"' | '$' => '_',
-            _ => c,
+        .map(|c| {
+            if c.is_control() || matches!(c, '|' | ':' | '*' | '?' | '<' | '>' | '"' | '$') {
+                '_'
+            } else {
+                c
+            }
         })
         .collect()
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn sanitize_path_component(seg: &str) -> String {
+    let cleaned = sanitize_filename_chars(seg);
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    let truncated: String = trimmed.chars().take(180).collect();
+    let final_str = truncated.trim().trim_end_matches(['.', ' ']);
+    if final_str.is_empty() {
+        return "_".to_string();
+    }
+    if is_windows_reserved_name(final_str) {
+        format!("_{final_str}")
+    } else {
+        final_str.to_string()
+    }
 }
 
 fn format_padded_number(raw: &str, expect_len_str: &str) -> String {
@@ -176,9 +224,9 @@ pub fn resolve_output_path(
     }
 
     for dir_seg in &segments[..segments.len() - 1] {
-        base.push(dir_seg.trim());
+        base.push(sanitize_path_component(dir_seg));
     }
-    let stem = segments.last().unwrap().trim();
+    let stem = sanitize_path_component(segments.last().unwrap());
     let candidate = base.join(format!("{stem}{extension_with_dot}"));
 
     if !auto_number || !candidate.exists() {
@@ -191,7 +239,17 @@ pub fn resolve_output_path(
             return numbered;
         }
     }
-    candidate
+    let fallback = base.join(format!(
+        "{stem}_{}{extension_with_dot}",
+        chrono::Utc::now().timestamp_millis()
+    ));
+    if !fallback.exists() {
+        return fallback;
+    }
+    base.join(format!(
+        "{stem}_{}{extension_with_dot}",
+        uuid::Uuid::new_v4()
+    ))
 }
 
 #[cfg(test)]
@@ -223,20 +281,51 @@ mod tests {
 
     #[test]
     fn renders_conditionals_padding_and_sanitization() {
-        let mut cfg = AppConfig::default();
-        cfg.name_format =
-            "UpName/(:listName listName/)avTitle-pAv3-pDisplay2-clipTitle-qn(numAvId)".to_string();
+        let cfg = AppConfig {
+            name_format: "UpName/(:listName listName/)avTitle-pAv3-pDisplay2-clipTitle-qn(numAvId)"
+                .to_string(),
+            ..Default::default()
+        };
         let name = format_clip_name(&sample_clip(), 80, &cfg);
-        assert_eq!(name, "Alice_Bob/MyFav/Rust_ Async_Await_-p003-pn01-Part 1-80(250000)");
+        assert_eq!(
+            name,
+            "Alice_Bob/MyFav/Rust_ Async_Await_-p003-pn01-Part 1-80(250000)"
+        );
     }
 
     #[test]
     fn omits_conditional_block_when_missing() {
-        let mut cfg = AppConfig::default();
-        cfg.name_format = "(:listName listName/)avTitle-(!listName solo-)pAv2-qn".to_string();
+        let cfg = AppConfig {
+            name_format: "(:listName listName/)avTitle-(!listName solo-)pAv2-qn".to_string(),
+            ..Default::default()
+        };
         let mut clip = sample_clip();
         clip.list_name = None;
         let name = format_clip_name(&clip, 64, &cfg);
         assert_eq!(name, "Rust_ Async_Await_-solo-p03-64");
+    }
+
+    #[test]
+    fn sanitizes_control_chars_trailing_dots_reserved_names_and_length() {
+        let tmp = std::env::temp_dir().join(format!("bili_naming_test_{}", uuid::Uuid::new_v4()));
+        let out_reserved = resolve_output_path(&tmp, "CON/aux. ", ".mp4", true);
+        let comps: Vec<String> = out_reserved
+            .strip_prefix(&tmp)
+            .unwrap()
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(comps, vec!["_CON", "_aux.mp4"]);
+
+        let ctrl_and_dots = resolve_output_path(&tmp, "hello\x00world\x1f...", ".mp4", true);
+        assert_eq!(
+            ctrl_and_dots.file_name().unwrap().to_string_lossy(),
+            "hello_world_.mp4"
+        );
+
+        let long_cjk = "测".repeat(220);
+        let out_long = resolve_output_path(&tmp, &long_cjk, ".mp4", true);
+        let stem = out_long.file_stem().unwrap().to_string_lossy();
+        assert_eq!(stem.chars().count(), 180);
     }
 }

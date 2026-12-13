@@ -2,6 +2,39 @@
 
 本项目遵循语义化版本号规范（Semantic Versioning），记录各版本的主要功能与修复。
 
+## [v0.3.0] - 2026-12-13
+
+### Reliability & Hardening
+- **下载器并发与分片校验全面加固**：
+  - 引入结构化取消/暂停信号（`TaskSignal` / `WorkerStop`），在暂停、取消或任一分片出错时即时联动中止所有并发工作协程，并等待所有句柄安全退出后再清理 `.seg*.part` 临时文件，彻底消除 Windows 文件句柄占用与残留。
+  - 引入动态并发限流器（`DynamicConcurrency`），修改「最大同时下载任务数」保存后立即热生效，无需重启。
+  - 分片工作线程新增严格 `HTTP 206` 与 `Content-Range` 起始偏移校验及单分片指数退避重试，避免服务端无视 `Range` 返回 `200 OK` 导致的文件损坏。
+  - 单文件/音频下载统一先写入 `.part` 临时文件并在完成后原子重命名；DASH 临时前缀加入 `cid` 维度防止不同分 P/视频碰撞；弹幕下载补充 `.error_for_status()` 校验。
+- **原子持久化与数据安全**：
+  - 新增 `fs_util::write_atomic` / `write_atomic_private`（临时文件写入 + `sync_all` + 原子重命名，Unix 下 Cookie 凭证文件限制为 `0600` 权限），覆盖配置、下载历史、去重仓库、Cookie 与批量规则保存。
+  - 配置文件（`bili-rust.json`）与历史文件（`history.json`）损坏时自动备份为 `.corrupt.<timestamp>`，避免静默清空历史记录；`RwLock` 统一具备 Poison 恢复能力。
+- **HTTP 客户端热重载与稳定性修复**：
+  - 修复 `BiliClient::get_json` 截取非 JSON 响应预览时在多字节中文 UTF-8 字符中间切片可能触发 panic 的隐患。
+  - 支持代理、TLS、User-Agent 等配置校验与零停机热重载（代理地址非法时拒绝保存，不破坏当前运行客户端）。
+  - 为 WBI 密钥缓存增加 6 小时 TTL，遇到 `-403` / `-352` 签名拒绝时自动失效缓存并重试一次。
+- **FFmpeg 子进程与文件路径加固**：
+  - 所有 FFmpeg 子进程启用 `kill_on_drop(true)` 与超时护栏，合并分段列表使用唯一临时文件名 + RAII 自动清理，并统一校验输出文件非空。
+  - 文件名与路径清理补充过滤 ASCII 控制字符、剥离末尾空格与 `.`、转义 Windows 保留设备名（`CON`/`NUL`/`PRN`/`AUX`/`COM1-9`/`LPT1-9`）、按 UTF-8 字符数截断超长名称，以及超过 `(99)` 重名时追加时间戳兜底。
+- **解析器与通知健壮性**：
+  - 收藏夹解析优先复用 `ugc.first_cid` 并跳过失效条目（`attr != 0`）；收藏夹与 UP 主空间补查 `cid` 升级为受限并发（`buffer_unordered(4)`）。
+  - Webhook 通知在 `HTTP 200` 响应下新增解析钉钉/企微（`errcode != 0`）与飞书（`code`/`StatusCode != 0`）业务错误码。
+
+### Desktop & Security
+- **标准用户目录与优雅启动**：打包版应用默认使用系统标准配置目录（`app_config_dir`）与下载目录（`Downloads/BilibiliDown`），同时保留开发目录与便携模式（`portable` 标记）兼容；启动初始化失败时自动回退而非直接 panic 崩溃。
+- **安全加固**：启用最小化 Tauri CSP 策略（放行 B 站 `hdslb.com` 封面、SVG Data URI 二维码与 Tauri IPC），并移除扫码登录弹窗中的 `dangerouslySetInnerHTML`。
+- **桌面交互完善**：绑定「最小化窗口时隐藏到系统托盘」设置项；修复解析页与批量页在默认画质异步加载完成前的同步问题；下载队列所有操作补齐可见错误反馈。
+
+### Testing & CI
+- 新增离线本地 Mock HTTP 集成测试套件（覆盖多线程 `206` 重组、`200 OK` 伪 Range 拦截、Akamai `403` 有界分块回退、取消清理 `.part`、中文 HTML UTF-8 截断、Webhook 业务错误码与非法代理拦截）。
+- GitHub Actions CI 流水线升级：新增 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 质量门禁，并扩展至 `ubuntu-22.04`、`windows-latest`、`macos-latest` 三端矩阵。
+
+---
+
 ## [v0.2.2] - 2026-12-06
 
 ### Fixed

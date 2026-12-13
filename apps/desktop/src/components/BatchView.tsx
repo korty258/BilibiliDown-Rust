@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { BatchRunReport } from "../types";
 
@@ -10,11 +10,18 @@ interface Props {
 export function BatchView({ defaultQn, onGoQueue }: Props) {
   const [content, setContent] = useState("");
   const [qn, setQn] = useState(defaultQn);
+  const userChangedQn = useRef(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<BatchRunReport | null>(null);
+
+  useEffect(() => {
+    if (!userChangedQn.current) {
+      setQn(defaultQn);
+    }
+  }, [defaultQn]);
 
   useEffect(() => {
     void api
@@ -69,7 +76,10 @@ export function BatchView({ defaultQn, onGoQueue }: Props) {
             className="select"
             style={{ width: "auto" }}
             value={qn}
-            onChange={(e) => setQn(Number(e.target.value))}
+            onChange={(e) => {
+              userChangedQn.current = true;
+              setQn(Number(e.target.value));
+            }}
           >
             <option value={120}>超清 4K (120)</option>
             <option value={116}>1080P60 (116)</option>

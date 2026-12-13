@@ -1,7 +1,9 @@
 use crate::client::BiliClient;
 use crate::error::{BiliError, Result};
 use crate::model::{ClipInfo, VideoInfo};
-use crate::parsers::video::{check_api_code, default_quality_options, fetch_av_detail, normalize_cover_url};
+use crate::parsers::video::{
+    check_api_code, default_quality_options, fetch_av_detail, normalize_cover_url,
+};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -65,7 +67,11 @@ pub async fn parse_season(client: &BiliClient, ss_num: &str) -> Result<VideoInfo
     let mut prev_page = 1u32;
 
     for (idx, ep) in episodes.iter().enumerate() {
-        let bvid = ep.get("bvid").and_then(Value::as_str).unwrap_or("").to_string();
+        let bvid = ep
+            .get("bvid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let cid = ep.get("cid").and_then(Value::as_u64).unwrap_or(0);
         if bvid.is_empty() || cid == 0 {
             continue;
@@ -85,11 +91,8 @@ pub async fn parse_season(client: &BiliClient, ss_num: &str) -> Result<VideoInfo
             .or_else(|| ep.get("title").and_then(Value::as_str))
             .unwrap_or("正片")
             .to_string();
-        let ep_cover = normalize_cover_url(
-            ep.get("cover")
-                .and_then(Value::as_str)
-                .unwrap_or(&cover),
-        );
+        let ep_cover =
+            normalize_cover_url(ep.get("cover").and_then(Value::as_str).unwrap_or(&cover));
 
         clips.push(ClipInfo {
             av_id: bvid,
@@ -106,7 +109,10 @@ pub async fn parse_season(client: &BiliClient, ss_num: &str) -> Result<VideoInfo
             list_owner_id: Some(format!("ss{ss_num}")),
             fav_time_ms: None,
             ctime_ms: None,
-            duration_sec: ep.get("duration").and_then(Value::as_u64).map(|ms| ms / 1000),
+            duration_sec: ep
+                .get("duration")
+                .and_then(Value::as_u64)
+                .map(|ms| ms / 1000),
             available_qualities: qualities.clone(),
             links: BTreeMap::new(),
         });
@@ -136,9 +142,11 @@ pub async fn parse_episode(client: &BiliClient, ep_num: &str) -> Result<VideoInf
         .ok_or_else(|| BiliError::Other(format!("No episodes found for ep{ep_num}")))?;
 
     for ep in episodes {
-        let id_str = ep
-            .get("id")
-            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(ToString::to_string)));
+        let id_str = ep.get("id").and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(ToString::to_string))
+        });
         if id_str.as_deref() == Some(ep_num) {
             if let Some(bvid) = ep.get("bvid").and_then(Value::as_str) {
                 let mut info = fetch_av_detail(client, bvid).await?;

@@ -1,4 +1,5 @@
-use crate::error::Result;
+use crate::error::{BiliError, Result};
+use crate::fs_util::write_atomic;
 use crate::model::{DownloadFormat, DownloadMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -138,21 +139,43 @@ impl AppConfig {
     }
 
     pub fn load_or_default(config_dir: impl AsRef<Path>) -> Result<Self> {
+        Self::load_or_default_with_save_dir(config_dir, None)
+    }
+
+    pub fn load_or_default_with_save_dir(
+        config_dir: impl AsRef<Path>,
+        default_save_dir: Option<&Path>,
+    ) -> Result<Self> {
         let dir = config_dir.as_ref();
         let json_path = dir.join("bili-rust.json");
         if json_path.exists() {
             let content = fs::read_to_string(&json_path)?;
-            let mut cfg: AppConfig = serde_json::from_str(&content)?;
-            cfg.config_dir = dir.to_string_lossy().to_string();
-            return Ok(cfg);
+            match serde_json::from_str::<AppConfig>(&content) {
+                Ok(mut cfg) => {
+                    cfg.config_dir = dir.to_string_lossy().to_string();
+                    return Ok(cfg);
+                }
+                Err(err) => {
+                    let ts = chrono::Utc::now().timestamp();
+                    let backup = dir.join(format!("bili-rust.json.corrupt.{ts}"));
+                    let _ = fs::copy(&json_path, &backup);
+                    tracing::error!(
+                        "Corrupted config '{}': {err}. Backed up to '{}' and falling back to defaults.",
+                        json_path.display(),
+                        backup.display()
+                    );
+                }
+            }
         }
 
         let mut cfg = AppConfig {
             config_dir: dir.to_string_lossy().to_string(),
             ..AppConfig::default()
         };
+        if let Some(save_dir) = default_save_dir {
+            cfg.save_path = save_dir.to_string_lossy().to_string();
+        }
 
-        // Try importing legacy Java `app.config` if present.
         let legacy_path = dir.join("app.config");
         if legacy_path.exists() {
             if let Ok(content) = fs::read_to_string(&legacy_path) {
@@ -162,12 +185,21 @@ impl AppConfig {
         Ok(cfg)
     }
 
-    pub fn save(&self) -> Result<()> {
-        let dir = Path::new(&self.config_dir);
-        fs::create_dir_all(dir)?;
-        let content = serde_json::to_string_pretty(self)?;
-        fs::write(self.config_file_path(), content)?;
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ref proxy) = self.proxy_url {
+            let trimmed = proxy.trim();
+            if !trimmed.is_empty() {
+                reqwest::Proxy::all(trimmed)
+                    .map_err(|e| BiliError::Config(format!("无效的代理地址 '{trimmed}': {e}")))?;
+            }
+        }
         Ok(())
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.validate()?;
+        let content = serde_json::to_string_pretty(self)?;
+        write_atomic(&self.config_file_path(), content.as_bytes())
     }
 
     /// Parse legacy Java key=value `app.config` properties and apply supported keys.
@@ -189,7 +221,10 @@ impl AppConfig {
         if let Some(v) = map.get("bilibili.ffmpegPath") {
             self.ffmpeg_path = v.clone();
         }
-        if let Some(v) = map.get("bilibili.format").and_then(|s| s.parse::<u8>().ok()) {
+        if let Some(v) = map
+            .get("bilibili.format")
+            .and_then(|s| s.parse::<u8>().ok())
+        {
             self.download_format = DownloadFormat::from_code(v);
         }
         if let Some(v) = map
@@ -241,7 +276,10 @@ impl AppConfig {
             self.repo_definition_strict_mode =
                 v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true");
         }
-        if let Some(v) = map.get("bilibili.pageSize").and_then(|s| s.parse::<usize>().ok()) {
+        if let Some(v) = map
+            .get("bilibili.pageSize")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
             self.page_size = v.max(1);
         }
         if let Some(v) = map.get("bilibili.userAgent.pc") {

@@ -2,6 +2,7 @@ use crate::client::BiliClient;
 use crate::error::{BiliError, Result};
 use crate::model::{ClipInfo, VideoInfo};
 use crate::parsers::video::{check_api_code, default_quality_options, normalize_cover_url};
+use futures_util::stream::{self, StreamExt};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -78,16 +79,61 @@ pub async fn parse_favlist(client: &BiliClient, fav_id: &str, page: u32) -> Resu
         .unwrap_or_default();
 
     let qualities = default_quality_options();
-    let mut clips = Vec::new();
+    // Filter valid items and reuse `ugc.first_cid` directly when provided by Bilibili.
+    let mut pending: Vec<(usize, String, u64, &Value)> = Vec::new();
     for (idx, media) in medias.iter().enumerate() {
+        // attr != 0 indicates deleted / invalid video in Bilibili favlists
+        if media.get("attr").and_then(Value::as_i64).unwrap_or(0) != 0 {
+            continue;
+        }
         let bvid = media.get("bvid").and_then(Value::as_str).unwrap_or("");
         if bvid.is_empty() {
+            continue;
+        }
+        let embedded_cid = media
+            .pointer("/ugc/first_cid")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        pending.push((idx, bvid.to_string(), embedded_cid, media));
+    }
+
+    // Resolve any missing cids with bounded concurrency (max 4 concurrent requests)
+    let cid_jobs: Vec<(usize, String, u64)> = pending
+        .iter()
+        .enumerate()
+        .map(|(pos, (_, bvid, embedded_cid, _))| (pos, bvid.clone(), *embedded_cid))
+        .collect();
+    let resolved_cids: Vec<(usize, u64)> = stream::iter(cid_jobs)
+        .map(|(pos, bvid, embedded_cid)| {
+            let client = client.clone();
+            async move {
+                let cid = if embedded_cid > 0 {
+                    embedded_cid
+                } else {
+                    resolve_first_cid(&client, &bvid).await.unwrap_or(0)
+                };
+                (pos, cid)
+            }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+
+    let mut cid_by_pos = vec![0u64; pending.len()];
+    for (pos, cid) in resolved_cids {
+        cid_by_pos[pos] = cid;
+    }
+
+    let mut clips = Vec::new();
+    for (pos, (idx, bvid, _, media)) in pending.into_iter().enumerate() {
+        let cid = cid_by_pos[pos];
+        if cid == 0 {
             continue;
         }
         let title = media
             .get("title")
             .and_then(Value::as_str)
-            .unwrap_or(bvid)
+            .unwrap_or(&bvid)
             .to_string();
         let up_name = media
             .pointer("/upper/name")
@@ -99,21 +145,17 @@ pub async fn parse_favlist(client: &BiliClient, fav_id: &str, page: u32) -> Resu
             .and_then(Value::as_u64)
             .map(|v| v.to_string())
             .unwrap_or_else(|| owner_id.clone());
-        let item_cover = normalize_cover_url(
-            media.get("cover").and_then(Value::as_str).unwrap_or(&cover),
-        );
-        let fav_time_ms = media.get("fav_time").and_then(Value::as_i64).map(|s| s * 1000);
+        let item_cover =
+            normalize_cover_url(media.get("cover").and_then(Value::as_str).unwrap_or(&cover));
+        let fav_time_ms = media
+            .get("fav_time")
+            .and_then(Value::as_i64)
+            .map(|s| s * 1000);
         let ctime_ms = media.get("ctime").and_then(Value::as_i64).map(|s| s * 1000);
         let duration_sec = media.get("duration").and_then(Value::as_u64);
 
-        // Resolve first cid via pagelist for ready-to-download ClipInfo
-        let cid = resolve_first_cid(client, bvid).await.unwrap_or(0);
-        if cid == 0 {
-            continue;
-        }
-
         clips.push(ClipInfo {
-            av_id: bvid.to_string(),
+            av_id: bvid,
             cid,
             av_title: title.clone(),
             title,
@@ -192,26 +234,60 @@ pub async fn parse_up_space(client: &BiliClient, uid: &str, page: u32) -> Result
         .unwrap_or_default();
 
     let qualities = default_quality_options();
+    let pending: Vec<(usize, String, &Value)> = vlist
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let bvid = item.get("bvid").and_then(Value::as_str).unwrap_or("");
+            if bvid.is_empty() {
+                None
+            } else {
+                Some((idx, bvid.to_string(), item))
+            }
+        })
+        .collect();
+
+    let cid_jobs: Vec<(usize, String)> = pending
+        .iter()
+        .enumerate()
+        .map(|(pos, (_, bvid, _))| (pos, bvid.clone()))
+        .collect();
+    let resolved_cids: Vec<(usize, u64)> = stream::iter(cid_jobs)
+        .map(|(pos, bvid)| {
+            let client = client.clone();
+            async move {
+                let cid = resolve_first_cid(&client, &bvid).await.unwrap_or(0);
+                (pos, cid)
+            }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+
+    let mut cid_by_pos = vec![0u64; pending.len()];
+    for (pos, cid) in resolved_cids {
+        cid_by_pos[pos] = cid;
+    }
+
     let mut clips = Vec::new();
-    for (idx, item) in vlist.iter().enumerate() {
-        let bvid = item.get("bvid").and_then(Value::as_str).unwrap_or("");
-        if bvid.is_empty() {
-            continue;
-        }
-        let cid = resolve_first_cid(client, bvid).await.unwrap_or(0);
+    for (pos, (idx, bvid, item)) in pending.into_iter().enumerate() {
+        let cid = cid_by_pos[pos];
         if cid == 0 {
             continue;
         }
         let title = item
             .get("title")
             .and_then(Value::as_str)
-            .unwrap_or(bvid)
+            .unwrap_or(&bvid)
             .to_string();
         let pic = normalize_cover_url(item.get("pic").and_then(Value::as_str).unwrap_or(&cover));
-        let ctime_ms = item.get("created").and_then(Value::as_i64).map(|s| s * 1000);
+        let ctime_ms = item
+            .get("created")
+            .and_then(Value::as_i64)
+            .map(|s| s * 1000);
 
         clips.push(ClipInfo {
-            av_id: bvid.to_string(),
+            av_id: bvid,
             cid,
             av_title: title.clone(),
             title,

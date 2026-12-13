@@ -1,9 +1,7 @@
 use crate::client::BiliClient;
 use crate::convert::av_to_bv;
 use crate::error::{BiliError, Result};
-use crate::model::{
-    ClipInfo, DownloadFormat, DownloadMode, ResolvedMedia, VideoInfo,
-};
+use crate::model::{ClipInfo, DownloadFormat, DownloadMode, ResolvedMedia, VideoInfo};
 use crate::parsers::video::{
     check_api_code, default_quality_options, normalize_cover_url, parse_playurl_payload,
     resolve_subtitle,
@@ -42,7 +40,11 @@ pub async fn parse_cheese_ep(client: &BiliClient, ep_id: &str, page: u32) -> Res
     check_api_code(&json)?;
     let ss_id = json
         .pointer("/data/season_id")
-        .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(ToString::to_string)))
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(ToString::to_string))
+        })
         .ok_or_else(|| BiliError::Other(format!("Missing season_id for cheese ep{ep_id}")))?;
     let mut info = parse_cheese_ss(client, &ss_id, page).await?;
     info.parser_name = "CheeseEPParser".to_string();
@@ -100,10 +102,7 @@ pub async fn parse_cheese_ss(client: &BiliClient, ss_id: &str, page: u32) -> Res
     let qualities = default_quality_options();
     let mut clips = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        let ep_id = item
-            .get("id")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let ep_id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
         let aid = item.get("aid").and_then(Value::as_u64).unwrap_or(0);
         let cid = item.get("cid").and_then(Value::as_u64).unwrap_or(0);
         if cid == 0 {

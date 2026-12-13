@@ -7,6 +7,7 @@ pub mod danmuku;
 pub mod downloader;
 pub mod error;
 pub mod ffmpeg;
+pub mod fs_util;
 pub mod history;
 pub mod model;
 pub mod naming;
@@ -42,7 +43,14 @@ pub struct BiliEngine {
 
 impl BiliEngine {
     pub async fn init(config_dir: impl AsRef<Path>) -> Result<Self> {
-        let cfg = AppConfig::load_or_default(config_dir)?;
+        Self::init_with_defaults(config_dir, None).await
+    }
+
+    pub async fn init_with_defaults(
+        config_dir: impl AsRef<Path>,
+        default_save_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let cfg = AppConfig::load_or_default_with_save_dir(config_dir, default_save_dir)?;
         let max_concurrent = cfg.max_concurrent_downloads;
         let repo_path = cfg.repo_file_path();
         let history_path = cfg.history_file_path();
@@ -76,13 +84,17 @@ impl BiliEngine {
     }
 
     pub async fn update_config(&self, new_cfg: AppConfig) -> Result<AppConfig> {
-        new_cfg.save()?;
-        *self.config.write().await = new_cfg.clone();
+        new_cfg.validate()?;
+        self.client.reload_http_clients(&new_cfg)?;
         let new_repo = DownloadRepo::open(
             new_cfg.repo_file_path(),
             new_cfg.repo_definition_strict_mode,
         )?;
+        new_cfg.save()?;
+        *self.config.write().await = new_cfg.clone();
         *self.repo.write().await = new_repo;
+        self.downloads
+            .set_max_concurrent(new_cfg.max_concurrent_downloads);
         Ok(new_cfg)
     }
 
@@ -195,20 +207,22 @@ impl BiliEngine {
 
     pub async fn save_batch_config_text(&self, content: &str) -> Result<()> {
         let path = self.batch_config_path().await;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, content)?;
+        fs_util::write_atomic(&path, content.as_bytes())?;
         Ok(())
     }
 
-    pub async fn run_batch(&self, content: &str, default_qn: Option<u32>) -> Result<BatchRunReport> {
+    pub async fn run_batch(
+        &self,
+        content: &str,
+        default_qn: Option<u32>,
+    ) -> Result<BatchRunReport> {
         batch::run_batch_config(self, content, default_qn).await
     }
 
     pub async fn test_webhook(&self, webhook_url: &str) -> Result<()> {
+        let http = self.client.http();
         notifier::send_webhook(
-            self.client.http(),
+            &http,
             webhook_url,
             "BilibiliDown Rust 推送测试",
             "Webhook 连接正常！下载完成后将自动发送通知到此渠道。",
