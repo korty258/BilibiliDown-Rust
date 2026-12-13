@@ -7,9 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.2.2)"
+        description: "Release tag name (e.g. v0.3.0)"
         required: true
-        default: "v0.2.2"
 
 permissions:
   contents: write
@@ -23,22 +22,36 @@ jobs:
       notes: ${{ steps.meta.outputs.notes }}
     steps:
       - uses: actions/checkout@v4
-      - name: Extract changelog section for tag
+        with:
+          fetch-depth: 0
+      - name: Extract changelog section and build release notes
         id: meta
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          REPO="${GITHUB_REPOSITORY}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
+          # Extract exact section for TAG from CHANGELOG.md, trimming leading/trailing blank lines and divider
           SECTION=$(awk -v tag="$TAG" '
             $0 ~ "^## \\[" tag "\\]" { found=1; next }
-            found && /^## \[/ { exit }
-            found { print }
+            found && ($0 ~ "^## \\[" || $0 ~ "^\\[[^]]+\\]:[[:space:]]*http") { exit }
+            found { lines[++n] = $0 }
+            END {
+              while (n > 0 && (lines[n] ~ /^[[:space:]]*$/ || lines[n] ~ /^---[[:space:]]*$/)) n--
+              start = 1
+              while (start <= n && lines[start] ~ /^[[:space:]]*$/) start++
+              for (i = start; i <= n; i++) print lines[i]
+            }
           ' CHANGELOG.md)
 
           if [ -z "$SECTION" ]; then
-            SECTION="本次版本更新请查看提交记录与 [CHANGELOG.md](https://github.com/korty258/BilibiliDown-Rust/blob/main/CHANGELOG.md)。"
+            SECTION="本次版本变更请查看完整提交记录与 [CHANGELOG.md](https://github.com/${REPO}/blob/main/CHANGELOG.md)。"
           fi
+
+          # Determine previous semver tag for Full Changelog compare link
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
 
           {
             echo "notes<<EOF"
@@ -46,11 +59,22 @@ jobs:
             echo ""
             echo "${SECTION}"
             echo ""
-            echo "### 安装说明"
-            echo "- **Windows**：下载 \`*_x64-setup.exe\` 安装运行（已内置 \`ffmpeg.exe\`，开箱即用）"
-            echo "- **macOS**：下载 \`.dmg\` 拖入应用程序（需系统已安装 \`ffmpeg\`，如 \`brew install ffmpeg\`）"
-            echo "- **Linux**：下载 \`.AppImage\` 或 \`.deb\`（需系统已安装 \`ffmpeg\`）"
-            echo "- **CLI 命令行**：同步提供三端独立 \`bili\` 可执行文件"
+            echo "---"
+            echo ""
+            echo "### 下载与安装 / Download & Install"
+            echo ""
+            echo "| 平台 / Platform | 桌面端 / Desktop | 命令行 / CLI | 备注 / Notes |"
+            echo "| --- | --- | --- | --- |"
+            echo "| **Windows (x64)** | \`*_x64-setup.exe\` | \`bili-windows-x86_64.exe\` | 已内置 \`ffmpeg.exe\`，开箱即用 / Bundled \`ffmpeg.exe\` |"
+            echo "| **macOS (Apple Silicon)** | \`*.dmg\` | \`bili-macos-aarch64\` | 需安装 FFmpeg：\`brew install ffmpeg\` |"
+            echo "| **Linux (x64)** | \`*.AppImage\` / \`*.deb\` | \`bili-linux-x86_64\` | 需安装 FFmpeg：\`sudo apt install ffmpeg\` |"
+            echo ""
+            echo "> **便携模式 / Portable Mode**：在可执行文件同级目录下放置空文件 \`portable\`，即可将配置与历史数据保存在同级 \`config/\` 目录。"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              echo "**完整提交对比 / Full Changelog**: https://github.com/${REPO}/compare/${PREV_TAG}...${TAG}"
+            fi
+            echo "**变更日志 / Changelog**: [CHANGELOG.md](https://github.com/${REPO}/blob/main/CHANGELOG.md) · [简体中文 README](https://github.com/${REPO}/blob/main/README.md) · [English README](https://github.com/${REPO}/blob/main/README_EN.md)"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 

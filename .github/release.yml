@@ -1,0 +1,31 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot
+  categories:
+    - title: Added / 新增
+      labels:
+        - enhancement
+        - feature
+    - title: Changed / 优化与变更
+      labels:
+        - refactor
+        - performance
+        - changed
+    - title: Fixed / 问题修复
+      labels:
+        - bug
+        - fix
+    - title: Security / 安全加固
+      labels:
+        - security
+    - title: Docs & CI / 文档与工程
+      labels:
+        - documentation
+        - ci
+        - tests
+    - title: Other Changes / 其他变更
+      labels:
+        - "*"
