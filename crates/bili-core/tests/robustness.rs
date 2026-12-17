@@ -402,3 +402,300 @@ async fn invalid_proxy_rejected_before_saving_config() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn bulk_queue_pause_restart_and_cancel_all() {
+    use bili_core::model::{ClipInfo, DownloadMode, DownloadRequest, TaskStatus};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let allow_finish = Arc::new(AtomicBool::new(false));
+    let release_notify = Arc::new(Notify::new());
+
+    let allow_srv = allow_finish.clone();
+    let notify_srv = release_notify.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let allow = allow_srv.clone();
+            let notify = notify_srv.clone();
+            tokio::spawn(async move {
+                let _ = read_http_request(&mut sock).await;
+                if !allow.load(Ordering::SeqCst) {
+                    notify.notified().await;
+                }
+                let body = b"mock-image-bytes";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            });
+        }
+    });
+
+    let dir = temp_test_dir("bili_bulk_queue");
+    let engine = BiliEngine::init(&dir).await.unwrap();
+    let mut cfg = engine.get_config().await;
+    cfg.save_path = dir.join("downloads").to_string_lossy().to_string();
+    cfg.max_concurrent_downloads = 1;
+    cfg.max_fail_retry = 0;
+    cfg.use_repo = false;
+    cfg.save_to_repo = false;
+    engine.update_config(cfg).await.unwrap();
+
+    let url = format!("http://{addr}/item.jpg");
+    let modes = [
+        DownloadMode::All,
+        DownloadMode::VideoOnly,
+        DownloadMode::AudioOnly,
+    ];
+    for (idx, mode) in modes.iter().enumerate() {
+        let mut links = BTreeMap::new();
+        links.insert(0, url.clone());
+        let clip = ClipInfo {
+            av_id: format!("opus{}", idx + 1),
+            cid: (idx + 1) as u64,
+            av_title: format!("BulkTask{}", idx + 1),
+            title: format!("Part{}", idx + 1),
+            page: 1,
+            remark: (idx + 1) as u32,
+            pic_preview: url.clone(),
+            up_name: "Tester".into(),
+            up_id: "1".into(),
+            list_name: None,
+            list_owner_name: None,
+            list_owner_id: None,
+            fav_time_ms: None,
+            ctime_ms: None,
+            duration_sec: None,
+            available_qualities: vec![],
+            links,
+        };
+        engine
+            .enqueue_download(DownloadRequest {
+                clip,
+                qn: 80,
+                format: None,
+                mode: Some(*mode),
+                download_danmaku: false,
+                download_subtitle: false,
+                download_cover: false,
+            })
+            .await;
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 1. Pause all 3 active/queued tasks
+    assert_eq!(engine.pause_all_tasks().await, 3);
+    assert_eq!(engine.pause_all_tasks().await, 0);
+    let paused_snaps = engine.list_tasks().await;
+    assert_eq!(paused_snaps.len(), 3);
+    assert!(paused_snaps.iter().all(|t| t.status == TaskStatus::Paused));
+    assert_eq!(paused_snaps[0].mode, DownloadMode::All);
+    assert_eq!(paused_snaps[1].mode, DownloadMode::VideoOnly);
+    assert_eq!(paused_snaps[2].mode, DownloadMode::AudioOnly);
+
+    // 2. Restart all 3 paused tasks; stale paused runs must not overwrite new run states
+    assert_eq!(engine.resume_or_retry_all_tasks().await, 3);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let active_snaps = engine.list_tasks().await;
+    assert!(active_snaps.iter().all(|t| matches!(
+        t.status,
+        TaskStatus::Queued | TaskStatus::Resolving | TaskStatus::Downloading
+    )));
+
+    // 3. Cancel all 3 tasks
+    assert_eq!(engine.cancel_all_tasks().await, 3);
+    assert_eq!(engine.cancel_all_tasks().await, 0);
+    let cancelled_snaps = engine.list_tasks().await;
+    assert!(cancelled_snaps
+        .iter()
+        .all(|t| t.status == TaskStatus::Cancelled));
+
+    // 4. Open server gate and restart all 3 cancelled tasks to completion
+    allow_finish.store(true, Ordering::SeqCst);
+    release_notify.notify_waiters();
+    assert_eq!(engine.resume_or_retry_all_tasks().await, 3);
+
+    for _ in 0..40 {
+        let snaps = engine.list_tasks().await;
+        if snaps.iter().all(|t| t.status == TaskStatus::Completed) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let final_snaps = engine.list_tasks().await;
+    assert!(
+        final_snaps
+            .iter()
+            .all(|t| t.status == TaskStatus::Completed),
+        "expected all tasks completed, got: {:?}",
+        final_snaps
+            .iter()
+            .map(|t| (t.status, t.error.clone()))
+            .collect::<Vec<_>>()
+    );
+    // Completed tasks must not be restarted by resume_or_retry_all_tasks
+    assert_eq!(engine.resume_or_retry_all_tasks().await, 0);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dash_playurl_respects_video_only_and_audio_only_modes() {
+    use bili_core::config::AppConfig;
+    use bili_core::model::{DownloadMode, ResolvedMedia};
+    use bili_core::parsers::video::parse_playurl_payload;
+    use serde_json::json;
+
+    let payload = json!({
+        "quality": 80,
+        "dash": {
+            "video": [
+                { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/v80.m4s" }
+            ],
+            "audio": [
+                { "id": 30280, "baseUrl": "https://cdn.example/a30280.m4s" }
+            ]
+        }
+    });
+    let cfg = AppConfig::default();
+
+    let all = parse_playurl_payload(&payload, 80, DownloadMode::All, &cfg, "BV1Test", 1).unwrap();
+    match all {
+        ResolvedMedia::Dash {
+            video_urls,
+            audio_urls,
+            ..
+        } => {
+            assert_eq!(video_urls, vec!["https://cdn.example/v80.m4s"]);
+            assert_eq!(audio_urls, vec!["https://cdn.example/a30280.m4s"]);
+        }
+        other => panic!("expected Dash, got {other:?}"),
+    }
+
+    let video_only =
+        parse_playurl_payload(&payload, 80, DownloadMode::VideoOnly, &cfg, "BV1Test", 1).unwrap();
+    match video_only {
+        ResolvedMedia::Dash {
+            video_urls,
+            audio_urls,
+            ..
+        } => {
+            assert_eq!(video_urls, vec!["https://cdn.example/v80.m4s"]);
+            assert!(audio_urls.is_empty());
+        }
+        other => panic!("expected Dash, got {other:?}"),
+    }
+
+    let audio_only =
+        parse_playurl_payload(&payload, 80, DownloadMode::AudioOnly, &cfg, "BV1Test", 1).unwrap();
+    match audio_only {
+        ResolvedMedia::Dash {
+            video_urls,
+            audio_urls,
+            ..
+        } => {
+            assert!(video_urls.is_empty());
+            assert_eq!(audio_urls, vec!["https://cdn.example/a30280.m4s"]);
+        }
+        other => panic!("expected Dash, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn allows_redownload_after_local_file_is_deleted() {
+    use bili_core::model::{ClipInfo, DownloadRequest, TaskStatus};
+    use std::collections::BTreeMap;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = read_http_request(&mut sock).await;
+                let body = b"fresh-file-payload";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            });
+        }
+    });
+
+    let dir = temp_test_dir("bili_redownload_deleted");
+    let engine = BiliEngine::init(&dir).await.unwrap();
+    let mut cfg = engine.get_config().await;
+    cfg.save_path = dir.join("downloads").to_string_lossy().to_string();
+    cfg.use_repo = true;
+    cfg.save_to_repo = true;
+    engine.update_config(cfg).await.unwrap();
+
+    let url = format!("http://{addr}/cover.jpg");
+    let mut links = BTreeMap::new();
+    links.insert(0, url.clone());
+    let clip = ClipInfo {
+        av_id: "opus9988".into(),
+        cid: 9988,
+        av_title: "RedownloadTest".into(),
+        title: "P1".into(),
+        page: 1,
+        remark: 1,
+        pic_preview: url,
+        up_name: "Tester".into(),
+        up_id: "1".into(),
+        list_name: None,
+        list_owner_name: None,
+        list_owner_id: None,
+        fav_time_ms: None,
+        ctime_ms: None,
+        duration_sec: None,
+        available_qualities: vec![],
+        links,
+    };
+    let req = DownloadRequest {
+        clip,
+        qn: 80,
+        format: None,
+        mode: None,
+        download_danmaku: false,
+        download_subtitle: false,
+        download_cover: false,
+    };
+
+    // 1. Initial download succeeds and writes to disk + repo
+    let first = engine.download_and_wait(req.clone()).await.unwrap();
+    assert_eq!(first.status, TaskStatus::Completed);
+    let out_path = PathBuf::from(first.output_path.clone().unwrap());
+    assert!(out_path.is_file());
+
+    // 2. Re-downloading while file still exists skips cleanly and returns the existing path
+    let second = engine.download_and_wait(req.clone()).await.unwrap();
+    assert_eq!(second.status, TaskStatus::Skipped);
+    assert_eq!(second.output_path, first.output_path);
+
+    // 3. Delete the local file -> re-downloading succeeds instead of being blocked by repo cache
+    std::fs::remove_file(&out_path).unwrap();
+    assert!(!out_path.exists());
+    let third = engine.download_and_wait(req).await.unwrap();
+    assert_eq!(third.status, TaskStatus::Completed);
+    assert!(PathBuf::from(third.output_path.unwrap()).is_file());
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

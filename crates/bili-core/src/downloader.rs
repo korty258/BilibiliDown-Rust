@@ -122,6 +122,10 @@ impl TaskSignal {
         self.paused.load(Ordering::SeqCst)
     }
 
+    fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
+
     fn check(&self) -> Result<()> {
         if self.is_cancelled() {
             Err(BiliError::Cancelled)
@@ -270,7 +274,22 @@ impl DownloadManager {
     }
 
     pub async fn pause_task(&self, task_id: &str) -> bool {
-        if let Some(signal) = self.controls.read().await.get(task_id) {
+        let pausable = self
+            .tasks
+            .read()
+            .await
+            .get(task_id)
+            .map(|t| {
+                matches!(
+                    t.status,
+                    TaskStatus::Queued | TaskStatus::Resolving | TaskStatus::Downloading
+                )
+            })
+            .unwrap_or(false);
+        if !pausable {
+            return false;
+        }
+        if let Some(signal) = self.controls.read().await.get(task_id).cloned() {
             signal.pause();
             self.update_task(task_id, |t| {
                 if matches!(
@@ -289,10 +308,36 @@ impl DownloadManager {
     }
 
     pub async fn cancel_task(&self, task_id: &str) -> bool {
-        if let Some(signal) = self.controls.read().await.get(task_id) {
+        let cancellable = self
+            .tasks
+            .read()
+            .await
+            .get(task_id)
+            .map(|t| {
+                matches!(
+                    t.status,
+                    TaskStatus::Queued
+                        | TaskStatus::Resolving
+                        | TaskStatus::Downloading
+                        | TaskStatus::Muxing
+                        | TaskStatus::Paused
+                )
+            })
+            .unwrap_or(false);
+        if !cancellable {
+            return false;
+        }
+        if let Some(signal) = self.controls.read().await.get(task_id).cloned() {
             signal.cancel();
             self.update_task(task_id, |t| {
-                if !matches!(t.status, TaskStatus::Completed | TaskStatus::Failed) {
+                if matches!(
+                    t.status,
+                    TaskStatus::Queued
+                        | TaskStatus::Resolving
+                        | TaskStatus::Downloading
+                        | TaskStatus::Muxing
+                        | TaskStatus::Paused
+                ) {
                     t.status = TaskStatus::Cancelled;
                     t.stage_label = "已取消".into();
                     t.speed_bytes_per_sec = 0;
@@ -306,6 +351,17 @@ impl DownloadManager {
 
     /// Resume a paused task or retry a failed/cancelled task in-place (preserving `.part` files when paused).
     pub async fn resume_or_retry_task(&self, task_id: &str) -> bool {
+        let prev_status = match self.tasks.read().await.get(task_id) {
+            Some(t)
+                if matches!(
+                    t.status,
+                    TaskStatus::Paused | TaskStatus::Failed | TaskStatus::Cancelled
+                ) =>
+            {
+                t.status
+            }
+            _ => return false,
+        };
         let Some(req) = self.requests.read().await.get(task_id).cloned() else {
             return false;
         };
@@ -316,11 +372,21 @@ impl DownloadManager {
             .await
             .insert(task_id.to_string(), signal.clone());
 
+        let is_resume = prev_status == TaskStatus::Paused;
         self.update_task(task_id, |t| {
             t.status = TaskStatus::Queued;
-            t.stage_label = "等待继续下载".into();
+            t.stage_label = if is_resume {
+                "等待继续下载".into()
+            } else {
+                "等待重新开始".into()
+            };
             t.error = None;
             t.speed_bytes_per_sec = 0;
+            if !is_resume {
+                t.downloaded_bytes = 0;
+                t.total_bytes = 0;
+                t.progress = 0.0;
+            }
         })
         .await;
 
@@ -330,6 +396,102 @@ impl DownloadManager {
             manager.run_task(id, req, signal).await;
         });
         true
+    }
+
+    /// Pause all currently queued/resolving/downloading tasks. Returns the number of paused tasks.
+    pub async fn pause_all_tasks(&self) -> usize {
+        let ids: Vec<String> = {
+            let order = self.task_order.read().await;
+            let tasks = self.tasks.read().await;
+            order
+                .iter()
+                .filter(|id| {
+                    tasks
+                        .get(*id)
+                        .map(|t| {
+                            matches!(
+                                t.status,
+                                TaskStatus::Queued
+                                    | TaskStatus::Resolving
+                                    | TaskStatus::Downloading
+                            )
+                        })
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        };
+        let mut count = 0;
+        for id in ids {
+            if self.pause_task(&id).await {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Cancel all currently active or paused tasks. Returns the number of cancelled tasks.
+    pub async fn cancel_all_tasks(&self) -> usize {
+        let ids: Vec<String> = {
+            let order = self.task_order.read().await;
+            let tasks = self.tasks.read().await;
+            order
+                .iter()
+                .filter(|id| {
+                    tasks
+                        .get(*id)
+                        .map(|t| {
+                            matches!(
+                                t.status,
+                                TaskStatus::Queued
+                                    | TaskStatus::Resolving
+                                    | TaskStatus::Downloading
+                                    | TaskStatus::Muxing
+                                    | TaskStatus::Paused
+                            )
+                        })
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        };
+        let mut count = 0;
+        for id in ids {
+            if self.cancel_task(&id).await {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Resume all paused tasks and restart all failed/cancelled tasks. Returns the number of affected tasks.
+    pub async fn resume_or_retry_all_tasks(&self) -> usize {
+        let ids: Vec<String> = {
+            let order = self.task_order.read().await;
+            let tasks = self.tasks.read().await;
+            order
+                .iter()
+                .filter(|id| {
+                    tasks
+                        .get(*id)
+                        .map(|t| {
+                            matches!(
+                                t.status,
+                                TaskStatus::Paused | TaskStatus::Failed | TaskStatus::Cancelled
+                            )
+                        })
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        };
+        let mut count = 0;
+        for id in ids {
+            if self.resume_or_retry_task(&id).await {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub async fn clear_finished(&self) {
@@ -369,6 +531,10 @@ impl DownloadManager {
             format!("{} - {}", req.clip.av_title, req.clip.title)
         };
 
+        let resolved_mode = match req.mode {
+            Some(m) => m,
+            None => self.config.read().await.download_mode,
+        };
         let snapshot = DownloadTaskSnapshot {
             id: id.clone(),
             av_id: req.clip.av_id.clone(),
@@ -377,6 +543,7 @@ impl DownloadManager {
             title: display_title,
             requested_qn: req.qn,
             real_qn: req.qn,
+            mode: resolved_mode,
             status: TaskStatus::Queued,
             stage_label: "等待队列".into(),
             downloaded_bytes: 0,
@@ -456,7 +623,7 @@ impl DownloadManager {
         let _permit = match signal.race(self.limiter.acquire()).await {
             Ok(p) => p,
             Err(BiliError::Paused) => {
-                self.update_task(&task_id, |t| {
+                self.update_task_if_active(&task_id, &signal, |t| {
                     t.status = TaskStatus::Paused;
                     t.stage_label = "已暂停（保留断点）".into();
                     t.speed_bytes_per_sec = 0;
@@ -465,7 +632,7 @@ impl DownloadManager {
                 return;
             }
             Err(_) => {
-                self.update_task(&task_id, |t| {
+                self.update_task_if_active(&task_id, &signal, |t| {
                     t.status = TaskStatus::Cancelled;
                     t.stage_label = "已取消".into();
                     t.speed_bytes_per_sec = 0;
@@ -480,19 +647,47 @@ impl DownloadManager {
         }
 
         let cfg = self.config.read().await.clone();
+        let mode = req.mode.unwrap_or(cfg.download_mode);
         let record_key = DownloadRepo::make_record(&req.clip.av_id, req.qn, req.clip.page);
         if cfg.use_repo && self.repo.read().await.contains(&record_key) {
-            self.update_task(&task_id, |t| {
-                t.status = TaskStatus::Skipped;
-                t.stage_label = "已在仓库记录中，已跳过".into();
-                t.progress = 1.0;
-            })
-            .await;
-            return;
+            if let Some(existing_path) = self
+                .find_existing_downloaded_file(&req.clip, req.qn, mode, &cfg)
+                .await
+            {
+                self.update_task_if_active(&task_id, &signal, |t| {
+                    t.status = TaskStatus::Skipped;
+                    t.stage_label = "本地文件已存在，已跳过".into();
+                    t.output_path = Some(existing_path);
+                    t.progress = 1.0;
+                })
+                .await;
+                return;
+            }
+            // Local file was deleted (or only a different stream mode exists): prune stale repo entry
+            // if no matching recorded file still exists on disk, then proceed to re-download.
+            let any_file_still_exists = self
+                .history
+                .read()
+                .await
+                .find_matching(
+                    &req.clip.av_id,
+                    req.clip.page,
+                    req.qn,
+                    cfg.repo_definition_strict_mode,
+                )
+                .iter()
+                .any(|e| Path::new(&e.output_path).is_file());
+            if !any_file_still_exists {
+                let _ = self.repo.read().await.remove_record(&record_key);
+            }
         }
 
-        let format = req.format.unwrap_or(cfg.download_format);
-        let mode = req.mode.unwrap_or(cfg.download_mode);
+        // Video-only / audio-only require separated DASH streams rather than progressive FLV/MP4
+        let format = if mode != DownloadMode::All {
+            DownloadFormat::Dash
+        } else {
+            req.format.unwrap_or(cfg.download_format)
+        };
         let max_attempts = cfg.max_fail_retry + 1;
 
         let mut last_err = None;
@@ -529,7 +724,7 @@ impl DownloadManager {
                         &out_str,
                         file_size,
                     );
-                    self.update_task(&task_id, |t| {
+                    self.update_task_if_active(&task_id, &signal, |t| {
                         t.status = TaskStatus::Completed;
                         t.real_qn = real_qn;
                         t.stage_label = "已完成".into();
@@ -557,7 +752,7 @@ impl DownloadManager {
                     return;
                 }
                 Err(BiliError::Paused) => {
-                    self.update_task(&task_id, |t| {
+                    self.update_task_if_active(&task_id, &signal, |t| {
                         t.status = TaskStatus::Paused;
                         t.stage_label = "已暂停（保留断点）".into();
                         t.speed_bytes_per_sec = 0;
@@ -566,7 +761,7 @@ impl DownloadManager {
                     return;
                 }
                 Err(BiliError::Cancelled) => {
-                    self.update_task(&task_id, |t| {
+                    self.update_task_if_active(&task_id, &signal, |t| {
                         t.status = TaskStatus::Cancelled;
                         t.stage_label = "已取消".into();
                         t.speed_bytes_per_sec = 0;
@@ -585,7 +780,7 @@ impl DownloadManager {
                     let err_msg = e.to_string();
                     last_err = Some(err_msg.clone());
                     if retryable && attempt < max_attempts {
-                        self.update_task(&task_id, |t| {
+                        self.update_task_if_active(&task_id, &signal, |t| {
                             t.stage_label = format!("重试中 ({attempt}/{})", cfg.max_fail_retry);
                             t.error = Some(err_msg);
                             t.speed_bytes_per_sec = 0;
@@ -597,7 +792,7 @@ impl DownloadManager {
                         {
                             match sig_err {
                                 BiliError::Paused => {
-                                    self.update_task(&task_id, |t| {
+                                    self.update_task_if_active(&task_id, &signal, |t| {
                                         t.status = TaskStatus::Paused;
                                         t.stage_label = "已暂停（保留断点）".into();
                                         t.speed_bytes_per_sec = 0;
@@ -605,7 +800,7 @@ impl DownloadManager {
                                     .await;
                                 }
                                 _ => {
-                                    self.update_task(&task_id, |t| {
+                                    self.update_task_if_active(&task_id, &signal, |t| {
                                         t.status = TaskStatus::Cancelled;
                                         t.stage_label = "已取消".into();
                                         t.speed_bytes_per_sec = 0;
@@ -622,7 +817,7 @@ impl DownloadManager {
             }
         }
 
-        self.update_task(&task_id, |t| {
+        self.update_task_if_active(&task_id, &signal, |t| {
             t.status = TaskStatus::Failed;
             t.stage_label = "下载失败".into();
             t.speed_bytes_per_sec = 0;
@@ -640,7 +835,7 @@ impl DownloadManager {
         mode: DownloadMode,
         signal: &TaskSignal,
     ) -> Result<(PathBuf, u32)> {
-        self.update_task(task_id, |t| {
+        self.update_task_if_active(task_id, signal, |t| {
             t.status = TaskStatus::Resolving;
             t.stage_label = "解析流地址".into();
         })
@@ -651,7 +846,8 @@ impl DownloadManager {
             .await??;
         let is_logged_in = self.client.has_login_cookie().await;
         let downgrade_notice = |real_qn: u32| -> Option<String> {
-            if req.qn != 800 && req.qn != 801 && real_qn < req.qn {
+            if mode != DownloadMode::AudioOnly && req.qn != 800 && req.qn != 801 && real_qn < req.qn
+            {
                 let reason = match (VideoQuality::requirement(req.qn), is_logged_in) {
                     (QualityRequirement::Vip, false) => "该画质需登录大会员账号，当前未登录",
                     (QualityRequirement::Vip, true) => {
@@ -697,7 +893,8 @@ impl DownloadManager {
                 let audio_tmp = save_dir.join(format!("{temp_prefix}_audio.m4s.part"));
 
                 let notice = downgrade_notice(real_qn);
-                self.update_task(task_id, |t| {
+                signal.check()?;
+                self.update_task_if_active(task_id, signal, |t| {
                     t.status = TaskStatus::Downloading;
                     t.stage_label = "连接视频节点".into();
                     t.real_qn = real_qn;
@@ -746,7 +943,7 @@ impl DownloadManager {
                         }
 
                         signal.check()?;
-                        self.update_task(task_id, |t| {
+                        self.update_task_if_active(task_id, signal, |t| {
                             t.status = TaskStatus::Muxing;
                             t.stage_label = "FFmpeg 合并音视频".into();
                             t.speed_bytes_per_sec = 0;
@@ -776,7 +973,7 @@ impl DownloadManager {
                         )
                         .await?;
                         signal.check()?;
-                        self.update_task(task_id, |t| {
+                        self.update_task_if_active(task_id, signal, |t| {
                             t.status = TaskStatus::Muxing;
                             t.stage_label = "FFmpeg 封装视频".into();
                         })
@@ -798,7 +995,7 @@ impl DownloadManager {
                         )
                         .await?;
                         signal.check()?;
-                        self.update_task(task_id, |t| {
+                        self.update_task_if_active(task_id, signal, |t| {
                             t.status = TaskStatus::Muxing;
                             t.stage_label = "FFmpeg 封装音频".into();
                         })
@@ -825,7 +1022,8 @@ impl DownloadManager {
                     resolve_output_path(&save_dir, &rel, &extension, cfg.auto_number_when_exists);
 
                 let notice = downgrade_notice(real_qn);
-                self.update_task(task_id, |t| {
+                signal.check()?;
+                self.update_task_if_active(task_id, signal, |t| {
                     t.status = TaskStatus::Downloading;
                     t.real_qn = real_qn;
                     t.notice = notice;
@@ -880,7 +1078,7 @@ impl DownloadManager {
                         segs.push(seg_path);
                     }
                     signal.check()?;
-                    self.update_task(task_id, |t| {
+                    self.update_task_if_active(task_id, signal, |t| {
                         t.status = TaskStatus::Muxing;
                         t.stage_label = "合并分段视频".into();
                     })
@@ -904,7 +1102,8 @@ impl DownloadManager {
                 let dst =
                     resolve_output_path(&save_dir, &rel, &extension, cfg.auto_number_when_exists);
                 let notice = downgrade_notice(real_qn);
-                self.update_task(task_id, |t| {
+                signal.check()?;
+                self.update_task_if_active(task_id, signal, |t| {
                     t.status = TaskStatus::Downloading;
                     t.real_qn = real_qn;
                     t.notice = notice;
@@ -948,7 +1147,8 @@ impl DownloadManager {
                 let ext = guess_image_extension(&url);
                 let rel = format_clip_name(&req.clip, req.qn, cfg);
                 let dst = resolve_output_path(&save_dir, &rel, ext, cfg.auto_number_when_exists);
-                self.update_task(task_id, |t| {
+                signal.check()?;
+                self.update_task_if_active(task_id, signal, |t| {
                     t.status = TaskStatus::Downloading;
                     t.stage_label = "下载图片".into();
                 })
@@ -1132,7 +1332,7 @@ impl DownloadManager {
         }
 
         // Probe total size with a 1-byte bounded range (accepted by both bilivideo & Akamai)
-        self.update_task(task_id, |t| {
+        self.update_progress_if_running(task_id, signal, |t| {
             t.stage_label = format!("连接{stage_label}...");
         })
         .await;
@@ -1161,7 +1361,7 @@ impl DownloadManager {
         if total_bytes > 0 {
             if let Ok(meta) = tokio::fs::metadata(dst).await {
                 if meta.len() == total_bytes {
-                    self.update_task(task_id, |t| {
+                    self.update_progress_if_running(task_id, signal, |t| {
                         t.stage_label = format!("{stage_label} (复用本地缓存)");
                         t.downloaded_bytes = total_bytes;
                         t.total_bytes = total_bytes;
@@ -1202,7 +1402,7 @@ impl DownloadManager {
         }
 
         let mt_label = format!("{stage_label} ({}线程)", ranges.len());
-        self.update_task(task_id, |t| {
+        self.update_progress_if_running(task_id, signal, |t| {
             t.stage_label = mt_label.clone();
             t.downloaded_bytes = shared_downloaded.load(Ordering::Relaxed);
             t.total_bytes = total_bytes;
@@ -1219,15 +1419,19 @@ impl DownloadManager {
             let counter = shared_downloaded.clone();
             let done_flag = reporter_done.clone();
             let wake_flag = reporter_wake.clone();
+            let sig = signal.clone();
             tokio::spawn(async move {
                 let mut prev = counter.load(Ordering::Relaxed);
                 let mut tick = Instant::now();
-                while !done_flag.load(Ordering::Relaxed) {
+                while !done_flag.load(Ordering::Relaxed) && !sig.is_paused() && !sig.is_cancelled()
+                {
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        biased;
                         _ = wake_flag.notified() => break,
+                        _ = sig.wake.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                     }
-                    if done_flag.load(Ordering::Relaxed) {
+                    if done_flag.load(Ordering::Relaxed) || sig.is_paused() || sig.is_cancelled() {
                         break;
                     }
                     let cur = counter.load(Ordering::Relaxed);
@@ -1235,7 +1439,7 @@ impl DownloadManager {
                     let speed = (cur.saturating_sub(prev) as f64 / elapsed) as u64;
                     prev = cur;
                     tick = Instant::now();
-                    mgr.update_task(&tid, |t| {
+                    mgr.update_progress_if_running(&tid, &sig, |t| {
                         t.downloaded_bytes = cur;
                         t.total_bytes = total_bytes;
                         t.speed_bytes_per_sec = speed;
@@ -1324,7 +1528,7 @@ impl DownloadManager {
             let _ = tokio::fs::remove_file(seg_path).await;
         }
 
-        self.update_task(task_id, |t| {
+        self.update_progress_if_running(task_id, signal, |t| {
             t.downloaded_bytes = total_bytes;
             t.total_bytes = total_bytes;
             t.progress = 1.0;
@@ -1346,7 +1550,7 @@ impl DownloadManager {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        self.update_task(task_id, |t| {
+        self.update_progress_if_running(task_id, signal, |t| {
             t.stage_label = format!("连接{stage_label}...");
         })
         .await;
@@ -1395,7 +1599,7 @@ impl DownloadManager {
             .or_else(|| resp.content_length().map(|len| len + start_offset))
             .unwrap_or(0);
 
-        self.update_task(task_id, |t| {
+        self.update_progress_if_running(task_id, signal, |t| {
             t.stage_label = stage_label.to_string();
             t.downloaded_bytes = start_offset;
             t.total_bytes = total_bytes;
@@ -1449,7 +1653,7 @@ impl DownloadManager {
                 } else {
                     0.0
                 };
-                self.update_task(task_id, |t| {
+                self.update_progress_if_running(task_id, signal, |t| {
                     t.downloaded_bytes = downloaded;
                     t.total_bytes = total_bytes;
                     t.speed_bytes_per_sec = speed;
@@ -1467,7 +1671,7 @@ impl DownloadManager {
                 "Incomplete stream download: got {downloaded} of {total_bytes} bytes"
             )));
         }
-        self.update_task(task_id, |t| {
+        self.update_progress_if_running(task_id, signal, |t| {
             t.downloaded_bytes = downloaded;
             t.total_bytes = total_bytes.max(downloaded);
             t.progress = 1.0;
@@ -1486,7 +1690,7 @@ impl DownloadManager {
         signal: &TaskSignal,
     ) -> Result<u64> {
         const CHUNK_SIZE: u64 = 4 * 1024 * 1024;
-        self.update_task(task_id, |t| {
+        self.update_progress_if_running(task_id, signal, |t| {
             t.stage_label = format!("连接{stage_label}...");
         })
         .await;
@@ -1502,7 +1706,7 @@ impl DownloadManager {
         let mut last_tick = Instant::now();
         let mut bytes_since_tick: u64 = 0;
 
-        self.update_task(task_id, |t| {
+        self.update_progress_if_running(task_id, signal, |t| {
             t.stage_label = stage_label.to_string();
             t.downloaded_bytes = offset;
             t.total_bytes = 0;
@@ -1609,7 +1813,7 @@ impl DownloadManager {
                     } else {
                         0.0
                     };
-                    self.update_task(task_id, |t| {
+                    self.update_progress_if_running(task_id, signal, |t| {
                         t.downloaded_bytes = offset;
                         t.total_bytes = total_bytes;
                         t.speed_bytes_per_sec = speed;
@@ -1632,13 +1836,102 @@ impl DownloadManager {
                 "Incomplete chunked download: got {offset} of {total_bytes} bytes"
             )));
         }
-        self.update_task(task_id, |t| {
+        self.update_progress_if_running(task_id, signal, |t| {
             t.downloaded_bytes = offset;
             t.total_bytes = total_bytes.max(offset);
             t.progress = 1.0;
         })
         .await;
         Ok(offset)
+    }
+
+    async fn find_existing_downloaded_file(
+        &self,
+        clip: &ClipInfo,
+        qn: u32,
+        mode: DownloadMode,
+        cfg: &AppConfig,
+    ) -> Option<String> {
+        let matches = self.history.read().await.find_matching(
+            &clip.av_id,
+            clip.page,
+            qn,
+            cfg.repo_definition_strict_mode,
+        );
+        if !matches.is_empty() {
+            for entry in &matches {
+                let p = Path::new(&entry.output_path);
+                if p.is_file()
+                    && path_matches_download_mode(p, clip, mode, &cfg.suffix_for_audio_only)
+                {
+                    return Some(entry.output_path.clone());
+                }
+            }
+            // History knew the exact output path(s) and none exist on disk for this mode -> allow re-download.
+            return None;
+        }
+
+        // Fallback for legacy repo.config entries without history records: verify expected file in save_dir.
+        let save_dir = PathBuf::from(&cfg.save_path);
+        let rel = format_clip_name(clip, qn, cfg);
+        let candidate_exts: Vec<&str> =
+            if clip.av_id.starts_with("cv") || clip.av_id.starts_with("opus") {
+                vec![".jpg", ".png", ".webp", ".gif"]
+            } else if mode == DownloadMode::AudioOnly || clip.av_id.starts_with("au") {
+                vec![cfg.suffix_for_audio_only.as_str(), ".m4a", ".mp3", ".flac"]
+            } else {
+                vec![".mp4", ".flv"]
+            };
+        for ext in candidate_exts {
+            let candidate = resolve_output_path(&save_dir, &rel, ext, false);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().to_string());
+            }
+        }
+        None
+    }
+
+    async fn update_progress_if_running<F>(&self, task_id: &str, signal: &TaskSignal, f: F)
+    where
+        F: FnOnce(&mut DownloadTaskSnapshot),
+    {
+        if task_id.is_empty() || signal.is_paused() || signal.is_cancelled() {
+            return;
+        }
+        let still_active = self
+            .controls
+            .read()
+            .await
+            .get(task_id)
+            .map(|cur| cur.same_instance(signal))
+            .unwrap_or(false);
+        if still_active {
+            self.update_task(task_id, |t| {
+                if t.status == TaskStatus::Downloading {
+                    f(t);
+                }
+            })
+            .await;
+        }
+    }
+
+    async fn update_task_if_active<F>(&self, task_id: &str, signal: &TaskSignal, f: F)
+    where
+        F: FnOnce(&mut DownloadTaskSnapshot),
+    {
+        if task_id.is_empty() {
+            return;
+        }
+        let still_active = self
+            .controls
+            .read()
+            .await
+            .get(task_id)
+            .map(|cur| cur.same_instance(signal))
+            .unwrap_or(false);
+        if still_active {
+            self.update_task(task_id, f).await;
+        }
     }
 
     async fn update_task<F>(&self, task_id: &str, f: F)
@@ -1839,6 +2132,31 @@ async fn download_segment_worker(
 
     file.flush().await?;
     Ok(())
+}
+
+fn path_matches_download_mode(
+    path: &Path,
+    clip: &ClipInfo,
+    mode: DownloadMode,
+    audio_suffix: &str,
+) -> bool {
+    if clip.av_id.starts_with("cv")
+        || clip.av_id.starts_with("opus")
+        || clip.av_id.starts_with("au")
+    {
+        return true;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let is_audio_ext = ext.eq_ignore_ascii_case(audio_suffix)
+        || matches!(ext.as_str(), ".m4a" | ".mp3" | ".flac" | ".aac");
+    match mode {
+        DownloadMode::AudioOnly => is_audio_ext,
+        DownloadMode::All | DownloadMode::VideoOnly => !is_audio_ext,
+    }
 }
 
 fn part_path_for(dst: &Path) -> PathBuf {

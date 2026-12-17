@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type {
   ClipInfo,
+  DownloadMode,
   DownloadRequest,
   QualityOption,
   QualityRequirement,
@@ -11,6 +12,7 @@ import type {
 
 interface Props {
   defaultQn: number;
+  defaultMode: DownloadMode;
   user: UserInfo | null;
   onOpenLogin: () => void;
   onTasksEnqueued: () => void;
@@ -30,7 +32,13 @@ const EXTRA_QUALITIES: QualityOption[] = [
   { qn: 16, label: "流畅 360P", requirement: "guest" },
 ];
 
-export function ParseView({ defaultQn, user, onOpenLogin, onTasksEnqueued }: Props) {
+export function ParseView({
+  defaultQn,
+  defaultMode,
+  user,
+  onOpenLogin,
+  onTasksEnqueued,
+}: Props) {
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
@@ -39,6 +47,8 @@ export function ParseView({ defaultQn, user, onOpenLogin, onTasksEnqueued }: Pro
   const [selectedCids, setSelectedCids] = useState<Set<number>>(new Set());
   const [qn, setQn] = useState<number>(defaultQn);
   const userChangedQn = useRef(false);
+  const [mode, setMode] = useState<DownloadMode>(defaultMode);
+  const userChangedMode = useRef(false);
   const [downloadDanmaku, setDownloadDanmaku] = useState(false);
   const [downloadSubtitle, setDownloadSubtitle] = useState(false);
   const [downloadCover, setDownloadCover] = useState(false);
@@ -48,6 +58,12 @@ export function ParseView({ defaultQn, user, onOpenLogin, onTasksEnqueued }: Pro
       setQn(defaultQn);
     }
   }, [defaultQn]);
+
+  useEffect(() => {
+    if (!userChangedMode.current) {
+      setMode(defaultMode);
+    }
+  }, [defaultMode]);
 
   const handleParse = async (targetPage = 1) => {
     if (!query.trim()) return;
@@ -88,6 +104,7 @@ export function ParseView({ defaultQn, user, onOpenLogin, onTasksEnqueued }: Pro
     const requests: DownloadRequest[] = clips.map((clip) => ({
       clip,
       qn,
+      mode: qn === 800 || qn === 801 ? undefined : mode,
       downloadDanmaku,
       downloadSubtitle,
       downloadCover,
@@ -105,6 +122,7 @@ export function ParseView({ defaultQn, user, onOpenLogin, onTasksEnqueued }: Pro
   const highestAvailable = qualityList.find((o) => o.availableNow === true);
   const qualityWarning = getQualityPermissionWarning(
     qn,
+    mode,
     selectedOption,
     highestAvailable,
     user,
@@ -200,6 +218,21 @@ export function ParseView({ defaultQn, user, onOpenLogin, onTasksEnqueued }: Pro
                 ))}
                 <option value={801}>仅弹幕 ASS (801)</option>
                 <option value={800}>仅 CC 字幕 SRT (800) · 需登录</option>
+              </select>
+              <select
+                className="select"
+                style={{ width: "auto" }}
+                value={mode}
+                disabled={qn === 800 || qn === 801}
+                title="选择下载音视频、仅视频流或仅音频流"
+                onChange={(e) => {
+                  userChangedMode.current = true;
+                  setMode(e.target.value as DownloadMode);
+                }}
+              >
+                <option value="all">音视频合并</option>
+                <option value="video_only">仅视频</option>
+                <option value="audio_only">仅音频</option>
               </select>
               <label className="checkbox-label">
                 <input
@@ -340,6 +373,7 @@ function formatQualityOptionLabel(opt: QualityOption, user: UserInfo | null): st
 
 function getQualityPermissionWarning(
   qn: number,
+  mode: DownloadMode,
   selectedOpt: QualityOption | undefined,
   highestAvailable: QualityOption | undefined,
   user: UserInfo | null,
@@ -351,7 +385,7 @@ function getQualityPermissionWarning(
       : null;
 
   if (qn === 801) return null;
-  if (qn === 800) return subtitleHint;
+  if (qn === 800 || mode === "audio_only") return subtitleHint;
 
   const req = selectedOpt?.requirement ?? inferRequirement(qn);
   const label = selectedOpt ? `${selectedOpt.label} (${selectedOpt.qn})` : `QN ${qn}`;

@@ -203,6 +203,13 @@ pub async fn remux_single(
     } else {
         cmd.args(["-c", "copy"]);
     }
+    // Minimal Windows FFmpeg builds omit the `ipod` muxer normally inferred from `.m4a`;
+    // explicitly select the ISO BMFF `mp4` muxer so `.m4a` / `.m4s` remuxes cleanly.
+    if let Some(ext) = output_path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("m4a") || ext.eq_ignore_ascii_case("m4s") {
+            cmd.args(["-f", "mp4"]);
+        }
+    }
     cmd.arg(output_path);
 
     run_ffmpeg_with_timeout(cmd, &resolved, FFMPEG_PROCESS_TIMEOUT, "remux").await?;

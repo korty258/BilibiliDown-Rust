@@ -2,8 +2,8 @@ use bili_core::batch::BatchRunReport;
 use bili_core::config::AppConfig;
 use bili_core::history::DownloadHistoryEntry;
 use bili_core::model::{
-    ClipInfo, CookieRefreshResult, DownloadRequest, DownloadTaskSnapshot, QrLoginSession,
-    QrPollStatus, UserInfo, VideoInfo,
+    ClipInfo, CookieRefreshResult, DownloadMode, DownloadRequest, DownloadTaskSnapshot,
+    QrLoginSession, QrPollStatus, UserInfo, VideoInfo,
 };
 use bili_core::naming::format_clip_name;
 use bili_core::BiliEngine;
@@ -71,6 +71,21 @@ async fn resume_or_retry_task(state: State<'_, AppState>, task_id: String) -> Re
 #[tauri::command]
 async fn cancel_task(state: State<'_, AppState>, task_id: String) -> Result<bool, String> {
     Ok(state.engine.cancel_task(&task_id).await)
+}
+
+#[tauri::command]
+async fn pause_all_tasks(state: State<'_, AppState>) -> Result<usize, String> {
+    Ok(state.engine.pause_all_tasks().await)
+}
+
+#[tauri::command]
+async fn resume_or_retry_all_tasks(state: State<'_, AppState>) -> Result<usize, String> {
+    Ok(state.engine.resume_or_retry_all_tasks().await)
+}
+
+#[tauri::command]
+async fn cancel_all_tasks(state: State<'_, AppState>) -> Result<usize, String> {
+    Ok(state.engine.cancel_all_tasks().await)
 }
 
 #[tauri::command]
@@ -198,10 +213,11 @@ async fn run_batch_config(
     state: State<'_, AppState>,
     content: String,
     default_qn: Option<u32>,
+    default_mode: Option<DownloadMode>,
 ) -> Result<BatchRunReport, String> {
     state
         .engine
-        .run_batch(&content, default_qn)
+        .run_batch(&content, default_qn, default_mode)
         .await
         .map_err(err_str)
 }
@@ -484,6 +500,9 @@ pub fn run() {
             pause_task,
             resume_or_retry_task,
             cancel_task,
+            pause_all_tasks,
+            resume_or_retry_all_tasks,
+            cancel_all_tasks,
             clear_finished_tasks,
             get_config,
             save_config,

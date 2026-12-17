@@ -23,8 +23,8 @@ use crate::downloader::DownloadManager;
 use crate::error::Result;
 use crate::history::{DownloadHistory, DownloadHistoryEntry};
 use crate::model::{
-    CookieRefreshResult, DownloadRequest, DownloadTaskSnapshot, QrLoginSession, QrPollStatus,
-    UserInfo, VideoInfo,
+    CookieRefreshResult, DownloadMode, DownloadRequest, DownloadTaskSnapshot, QrLoginSession,
+    QrPollStatus, UserInfo, VideoInfo,
 };
 use crate::repo::DownloadRepo;
 use std::path::{Path, PathBuf};
@@ -126,6 +126,18 @@ impl BiliEngine {
         self.downloads.cancel_task(task_id).await
     }
 
+    pub async fn pause_all_tasks(&self) -> usize {
+        self.downloads.pause_all_tasks().await
+    }
+
+    pub async fn resume_or_retry_all_tasks(&self) -> usize {
+        self.downloads.resume_or_retry_all_tasks().await
+    }
+
+    pub async fn cancel_all_tasks(&self) -> usize {
+        self.downloads.cancel_all_tasks().await
+    }
+
     pub async fn clear_finished_tasks(&self) {
         self.downloads.clear_finished().await
     }
@@ -215,8 +227,9 @@ impl BiliEngine {
         &self,
         content: &str,
         default_qn: Option<u32>,
+        default_mode: Option<DownloadMode>,
     ) -> Result<BatchRunReport> {
-        batch::run_batch_config(self, content, default_qn).await
+        batch::run_batch_config(self, content, default_qn, default_mode).await
     }
 
     pub async fn test_webhook(&self, webhook_url: &str) -> Result<()> {

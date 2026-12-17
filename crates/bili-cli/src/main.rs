@@ -115,6 +115,9 @@ enum Commands {
         /// Optional default quality qn override
         #[arg(short, long)]
         qn: Option<u32>,
+        /// Stream mode: all | video | audio
+        #[arg(long)]
+        mode: Option<String>,
     },
 }
 
@@ -385,9 +388,17 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
             }
         }
 
-        Commands::Batch { file, qn } => {
+        Commands::Batch { file, qn, mode } => {
             let content = std::fs::read_to_string(&file)?;
-            let report = engine.run_batch(&content, qn).await?;
+            let parsed_mode = mode
+                .as_deref()
+                .and_then(|s| match s.to_lowercase().as_str() {
+                    "video" | "video_only" => Some(DownloadMode::VideoOnly),
+                    "audio" | "audio_only" => Some(DownloadMode::AudioOnly),
+                    "all" => Some(DownloadMode::All),
+                    _ => None,
+                });
+            let report = engine.run_batch(&content, qn, parsed_mode).await?;
             for line in &report.logs {
                 println!("{line}");
             }

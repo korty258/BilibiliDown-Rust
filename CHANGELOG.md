@@ -11,6 +11,24 @@ _暂无未发布变更。_
 
 ---
 
+## [v0.4.0] - 2026-12-17
+
+### Added / 新增
+- **队列一键批量控制**：下载队列顶部新增 **「一键暂停」「一键重新开始」「一键取消」** 按钮（实时显示可操作任务数量与禁用状态），底层同步暴露 `pause_all_tasks` / `resume_or_retry_all_tasks` / `cancel_all_tasks` 接口。
+- **仅视频 / 仅音频下载模式**：解析下载页与批量任务页在画质选择旁新增 **「音视频合并 / 仅视频 / 仅音频」** 选择器，CLI `bili batch` 同步支持 `--mode all|video|audio`；下载队列条目清晰标注 `仅视频` / `仅音频` 标识。
+- **离线集成测试扩展**：新增批量队列控制（暂停/取消/重新开始）、DASH 仅视频/仅音频流选择及删除本地文件后自动允许重下 3 项集成测试（全量 29 项测试）。
+
+### Changed / 优化与变更
+- **分离流模式智能适配**：选择「仅视频」或「仅音频」时自动走 DASH 分离流（不受全局首选 FLV/MP4 格式限制），仅音频模式下自动屏蔽无关的视频分辨率降级提示。
+- **去重跳过体验升级**：当本地文件确实存在而被去重跳过时，队列条目附带现有文件路径并支持直接点击 **「打开目录」** 定位文件。
+
+### Fixed / 问题修复
+- **删除文件后被去重缓存误拦**：修复启用仓库去重后，用户在本地删除已下载文件再重新下载仍被 `repo.config` 拦截跳过的问题；现在跳过前会校验本地实际文件是否存在（并区分音视频与仅音频模式），文件已删时自动清理失效去重记录并允许重新下载。
+- **Windows 内置精简 FFmpeg 封装 `.m4a` 失败**：内置 `ffmpeg.exe` 未编译 `ipod` 封装器，修复为输出 `.m4a`/`.m4s` 时显式指定 `-f mp4`，彻底解决仅音频下载报错 `Unable to find a suitable output format`。
+- **进度上报毫秒级竞态加固**：多线程 `reporter_handle` 改为同时监听 `signal.wake` 即时退出，全部进度与阶段更新接入 `TaskSignal` 实例守卫，彻底杜绝暂停/取消/快速重开场景下的状态或进度条覆写跳变。
+
+---
+
 ## [v0.3.0] - 2026-12-13
 
 ### Added / 新增
@@ -70,7 +88,8 @@ _暂无未发布变更。_
 - **历史、批量与推送**：支持结构化下载历史管理、兼容原版 `app.config` / `repo.config` / `batchDownload.config`，以及钉钉/飞书/企微/Discord/通用 JSON Webhook 推送。
 - **桌面体验与自动化发布**：支持跟随系统（默认）/ 浅色 / 深色主题、系统托盘、原生目录/文件选择器、Windows 安装包内置 `ffmpeg.exe`，以及三端 GitHub Actions CI & Release 流水线。
 
-[Unreleased]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.4.0...HEAD
+[v0.4.0]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.3.0...v0.4.0
 [v0.3.0]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.2.2...v0.3.0
 [v0.2.2]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.2.1...v0.2.2
 [v0.2.1]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.2.0...v0.2.1

@@ -26,9 +26,25 @@ export function QueueView({ tasks, onRefresh }: Props) {
   const handleResumeOrRetry = (id: string) =>
     runAction(() => api.resumeOrRetryTask(id));
   const handleCancel = (id: string) => runAction(() => api.cancelTask(id));
+  const handlePauseAll = () => runAction(() => api.pauseAllTasks());
+  const handleRestartAll = () => runAction(() => api.resumeOrRetryAllTasks());
+  const handleCancelAll = () => runAction(() => api.cancelAllTasks());
   const handleOpenFolder = (path: string) =>
     runAction(() => api.openInFolder(path), false);
   const handleClear = () => runAction(() => api.clearFinishedTasks());
+
+  const pausableCount = tasks.filter((t) =>
+    ["queued", "resolving", "downloading"].includes(t.status)
+  ).length;
+  const restartableCount = tasks.filter((t) =>
+    ["paused", "failed", "cancelled"].includes(t.status)
+  ).length;
+  const cancellableCount = tasks.filter((t) =>
+    ["queued", "resolving", "downloading", "muxing", "paused"].includes(t.status)
+  ).length;
+  const clearableCount = tasks.filter((t) =>
+    ["completed", "skipped", "cancelled", "failed"].includes(t.status)
+  ).length;
 
   return (
     <div>
@@ -39,9 +55,39 @@ export function QueueView({ tasks, onRefresh }: Props) {
             多线程 Range 分片加速 · 断点续传 · 暂停/恢复/重试 · FFmpeg 无损混流
           </p>
         </div>
-        <button className="btn btn-sm" onClick={() => void handleClear()}>
-          清理已完成/已停止
-        </button>
+        <div className="toolbar-group">
+          <button
+            className="btn btn-sm"
+            disabled={pausableCount === 0}
+            onClick={() => void handlePauseAll()}
+          >
+            {pausableCount > 0 ? `一键暂停 (${pausableCount})` : "一键暂停"}
+          </button>
+          <button
+            className="btn btn-sm btn-primary"
+            disabled={restartableCount === 0}
+            title="继续已暂停任务，并重新开始失败/已取消的任务"
+            onClick={() => void handleRestartAll()}
+          >
+            {restartableCount > 0
+              ? `一键重新开始 (${restartableCount})`
+              : "一键重新开始"}
+          </button>
+          <button
+            className="btn btn-sm btn-danger"
+            disabled={cancellableCount === 0}
+            onClick={() => void handleCancelAll()}
+          >
+            {cancellableCount > 0 ? `一键取消 (${cancellableCount})` : "一键取消"}
+          </button>
+          <button
+            className="btn btn-sm"
+            disabled={clearableCount === 0}
+            onClick={() => void handleClear()}
+          >
+            清理已完成/已停止
+          </button>
+        </div>
       </div>
 
       {error && <div className="alert alert-error">{error}</div>}
@@ -73,6 +119,11 @@ export function QueueView({ tasks, onRefresh }: Props) {
                     task.requestedQn !== 801
                       ? `QN ${task.requestedQn} → ${task.realQn}`
                       : `QN ${task.realQn}`}
+                    {task.mode === "video_only"
+                      ? " · 仅视频"
+                      : task.mode === "audio_only"
+                        ? " · 仅音频"
+                        : ""}
                     )
                   </span>
                 </div>
@@ -112,14 +163,15 @@ export function QueueView({ tasks, onRefresh }: Props) {
                       取消
                     </button>
                   )}
-                  {task.status === "completed" && task.outputPath && (
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => void handleOpenFolder(task.outputPath!)}
-                    >
-                      打开目录
-                    </button>
-                  )}
+                  {(task.status === "completed" || task.status === "skipped") &&
+                    task.outputPath && (
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => void handleOpenFolder(task.outputPath!)}
+                      >
+                        打开目录
+                      </button>
+                    )}
                 </div>
               </div>
 

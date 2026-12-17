@@ -73,6 +73,7 @@ export interface DownloadTaskSnapshot {
   title: string;
   requestedQn: number;
   realQn: number;
+  mode?: DownloadMode;
   status: TaskStatus;
   stageLabel: string;
   downloadedBytes: number;

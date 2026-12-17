@@ -140,6 +140,27 @@ impl DownloadHistory {
         self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// Return all recorded entries matching `(av_id, page)` (and `qn` when `strict_definition` is true),
+    /// newest first.
+    pub fn find_matching(
+        &self,
+        av_id: &str,
+        page: u32,
+        qn: u32,
+        strict_definition: bool,
+    ) -> Vec<DownloadHistoryEntry> {
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter(|e| {
+                e.av_id.eq_ignore_ascii_case(av_id)
+                    && e.page == page
+                    && (!strict_definition || e.qn == qn)
+            })
+            .cloned()
+            .collect()
+    }
+
     fn save_locked(&self, entries: &[DownloadHistoryEntry]) -> Result<()> {
         let json = serde_json::to_string_pretty(entries)?;
         write_atomic(&self.file_path, json.as_bytes())

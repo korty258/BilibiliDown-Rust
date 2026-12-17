@@ -277,6 +277,8 @@ pub struct DownloadTaskSnapshot {
     pub title: String,
     pub requested_qn: u32,
     pub real_qn: u32,
+    #[serde(default)]
+    pub mode: DownloadMode,
     pub status: TaskStatus,
     pub stage_label: String,
     pub downloaded_bytes: u64,

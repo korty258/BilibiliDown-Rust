@@ -225,6 +225,7 @@ export default function App() {
         {tab === "parse" && (
           <ParseView
             defaultQn={config?.defaultQn ?? 80}
+            defaultMode={config?.downloadMode ?? "all"}
             user={user}
             onOpenLogin={() => setShowLogin(true)}
             onTasksEnqueued={() => setTab("queue")}
@@ -240,6 +241,7 @@ export default function App() {
         {tab === "batch" && (
           <BatchView
             defaultQn={config?.defaultQn ?? 80}
+            defaultMode={config?.downloadMode ?? "all"}
             onGoQueue={() => setTab("queue")}
           />
         )}

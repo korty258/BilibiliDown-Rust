@@ -5,6 +5,7 @@ import type {
   BatchRunReport,
   CookieRefreshResult,
   DownloadHistoryEntry,
+  DownloadMode,
   DownloadRequest,
   DownloadTaskSnapshot,
   QrLoginSession,
@@ -31,6 +32,12 @@ export const api = {
     invoke<boolean>("resume_or_retry_task", { taskId }),
 
   cancelTask: (taskId: string) => invoke<boolean>("cancel_task", { taskId }),
+
+  pauseAllTasks: () => invoke<number>("pause_all_tasks"),
+
+  resumeOrRetryAllTasks: () => invoke<number>("resume_or_retry_all_tasks"),
+
+  cancelAllTasks: () => invoke<number>("cancel_all_tasks"),
 
   clearFinishedTasks: () => invoke<void>("clear_finished_tasks"),
 
@@ -73,8 +80,16 @@ export const api = {
   saveBatchConfig: (content: string) =>
     invoke<void>("save_batch_config", { content }),
 
-  runBatchConfig: (content: string, defaultQn?: number) =>
-    invoke<BatchRunReport>("run_batch_config", { content, defaultQn }),
+  runBatchConfig: (
+    content: string,
+    defaultQn?: number,
+    defaultMode?: DownloadMode
+  ) =>
+    invoke<BatchRunReport>("run_batch_config", {
+      content,
+      defaultQn,
+      defaultMode,
+    }),
 
   testWebhook: (webhookUrl: string) =>
     invoke<void>("test_webhook", { webhookUrl }),

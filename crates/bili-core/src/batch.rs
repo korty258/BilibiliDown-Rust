@@ -1,5 +1,5 @@
 use crate::error::{BiliError, Result};
-use crate::model::{ClipInfo, DownloadRequest};
+use crate::model::{ClipInfo, DownloadMode, DownloadRequest};
 use crate::repo::DownloadRepo;
 use crate::BiliEngine;
 use chrono::{NaiveDate, TimeZone, Utc};
@@ -257,6 +257,7 @@ pub async fn run_batch_config(
     engine: &BiliEngine,
     config_text: &str,
     default_qn: Option<u32>,
+    default_mode: Option<DownloadMode>,
 ) -> Result<BatchRunReport> {
     let rules = parse_batch_config(config_text)?;
     let cfg = engine.get_config().await;
@@ -322,7 +323,7 @@ pub async fn run_batch_config(
                                 clip: clip.clone(),
                                 qn,
                                 format: None,
-                                mode: None,
+                                mode: default_mode,
                                 download_danmaku: false,
                                 download_subtitle: false,
                                 download_cover: false,
@@ -344,7 +345,7 @@ pub async fn run_batch_config(
                             clip: clip.clone(),
                             qn,
                             format: None,
-                            mode: None,
+                            mode: default_mode,
                             download_danmaku: false,
                             download_subtitle: false,
                             download_cover: false,

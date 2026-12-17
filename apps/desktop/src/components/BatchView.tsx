@@ -1,16 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import type { BatchRunReport } from "../types";
+import type { BatchRunReport, DownloadMode } from "../types";
 
 interface Props {
   defaultQn: number;
+  defaultMode: DownloadMode;
   onGoQueue: () => void;
 }
 
-export function BatchView({ defaultQn, onGoQueue }: Props) {
+export function BatchView({ defaultQn, defaultMode, onGoQueue }: Props) {
   const [content, setContent] = useState("");
   const [qn, setQn] = useState(defaultQn);
   const userChangedQn = useRef(false);
+  const [mode, setMode] = useState<DownloadMode>(defaultMode);
+  const userChangedMode = useRef(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -22,6 +25,12 @@ export function BatchView({ defaultQn, onGoQueue }: Props) {
       setQn(defaultQn);
     }
   }, [defaultQn]);
+
+  useEffect(() => {
+    if (!userChangedMode.current) {
+      setMode(defaultMode);
+    }
+  }, [defaultMode]);
 
   useEffect(() => {
     void api
@@ -50,7 +59,7 @@ export function BatchView({ defaultQn, onGoQueue }: Props) {
     setNotice(null);
     try {
       await api.saveBatchConfig(content);
-      const res = await api.runBatchConfig(content, qn);
+      const res = await api.runBatchConfig(content, qn, mode);
       setReport(res);
       setNotice(
         `批量扫描完成：共 ${res.totalRules} 条规则，扫描 ${res.pagesScanned} 页，已将 ${res.tasksEnqueued} 个任务加入队列`
@@ -87,6 +96,20 @@ export function BatchView({ defaultQn, onGoQueue }: Props) {
             <option value={80}>1080P (80)</option>
             <option value={64}>720P (64)</option>
             <option value={32}>480P (32)</option>
+          </select>
+          <select
+            className="select"
+            style={{ width: "auto" }}
+            value={mode}
+            title="选择批量任务的流下载模式"
+            onChange={(e) => {
+              userChangedMode.current = true;
+              setMode(e.target.value as DownloadMode);
+            }}
+          >
+            <option value="all">音视频合并</option>
+            <option value="video_only">仅视频</option>
+            <option value="audio_only">仅音频</option>
           </select>
           <button
             className="btn"
