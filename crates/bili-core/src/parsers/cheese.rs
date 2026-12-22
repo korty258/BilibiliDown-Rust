@@ -3,7 +3,7 @@ use crate::convert::av_to_bv;
 use crate::error::{BiliError, Result};
 use crate::model::{ClipInfo, DownloadFormat, DownloadMode, ResolvedMedia, VideoInfo};
 use crate::parsers::video::{
-    check_api_code, default_quality_options, normalize_cover_url, parse_playurl_payload,
+    check_api_code, default_quality_options, normalize_cover_url, parse_playurl_payload_with_meta,
     resolve_subtitle,
 };
 use regex::Regex;
@@ -160,18 +160,34 @@ pub async fn resolve_cheese_stream(
     format: DownloadFormat,
     mode: DownloadMode,
 ) -> Result<ResolvedMedia> {
+    resolve_cheese_stream_with_meta(client, clip, qn, format, mode)
+        .await
+        .map(|r| r.media)
+}
+
+pub(crate) async fn resolve_cheese_stream_with_meta(
+    client: &BiliClient,
+    clip: &ClipInfo,
+    qn: u32,
+    format: DownloadFormat,
+    mode: DownloadMode,
+) -> Result<crate::parsers::ResolvedMediaWithMeta> {
     let (ss_id, ep_id, aid_str) = parse_cheese_clip_id(&clip.av_id)
         .ok_or_else(|| BiliError::InvalidId(clip.av_id.clone()))?;
 
     if qn == 801 {
-        return Ok(ResolvedMedia::Danmaku {
-            url: format!("https://api.bilibili.com/x/v1/dm/list.so?oid={}", clip.cid),
-        });
+        return Ok(crate::parsers::ResolvedMediaWithMeta::plain(
+            ResolvedMedia::Danmaku {
+                url: format!("https://api.bilibili.com/x/v1/dm/list.so?oid={}", clip.cid),
+            },
+        ));
     }
     if qn == 800 {
         let aid: u64 = aid_str.parse().unwrap_or(0);
         let bvid = av_to_bv(aid);
-        return resolve_subtitle(client, &bvid, clip.cid).await;
+        return resolve_subtitle(client, &bvid, clip.cid)
+            .await
+            .map(crate::parsers::ResolvedMediaWithMeta::plain);
     }
 
     let fnval = match format {
@@ -190,5 +206,5 @@ pub async fn resolve_cheese_stream(
         .get("data")
         .ok_or_else(|| BiliError::Other("Missing data in cheese playurl".into()))?;
     let cfg = client.config_snapshot().await;
-    parse_playurl_payload(play_obj, qn, mode, &cfg, &clip.av_id, clip.cid)
+    parse_playurl_payload_with_meta(play_obj, qn, mode, &cfg, &clip.av_id, clip.cid)
 }

@@ -1,6 +1,9 @@
 use crate::error::{BiliError, Result};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -88,36 +91,146 @@ fn ffmpeg_command(resolved: &Path) -> Command {
     cmd
 }
 
-async fn run_ffmpeg_with_timeout(
+/// Ensures that if the FFmpeg future is dropped or unwound by a panic before normal exit,
+/// the child process is killed AND waited to full OS exit BEFORE `on_drop_guard` (the task's
+/// `ActiveWriterGuard`) drops — so `ExecutorDropGuard` never releases `WorkspaceLease` or emits
+/// `TaskStatus::Failed` while FFmpeg is still alive (R2-10).
+struct ChildReapGuard {
+    child: Option<tokio::process::Child>,
+    stderr_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    on_drop_guard: Option<Box<dyn Send + 'static>>,
+}
+
+impl Drop for ChildReapGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let stderr_task = self.stderr_task.take();
+            let writer_guard = self.on_drop_guard.take();
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if let Some(t) = stderr_task {
+                        let _ = t.await;
+                    }
+                    drop(writer_guard);
+                });
+            } else {
+                let _ = child.try_wait();
+                drop(stderr_task);
+                drop(writer_guard);
+            }
+        }
+    }
+}
+
+/// Spawn an FFmpeg child process, drain stdout/stderr concurrently, and explicitly
+/// `kill().await` + `wait().await` on timeout, cancellation, or drop/panic unwind so OS
+/// handles and child PIDs are fully reaped before returning or releasing `writer_guard`.
+async fn run_ffmpeg_cancellable<F>(
     mut cmd: Command,
     resolved: &Path,
     timeout_dur: Duration,
     op_name: &str,
-) -> Result<std::process::Output> {
-    let output = tokio::time::timeout(timeout_dur, cmd.output())
-        .await
-        .map_err(|_| {
-            BiliError::Ffmpeg(format!(
+    cancel_fut: F,
+    writer_guard: Option<Box<dyn Send + 'static>>,
+) -> Result<()>
+where
+    F: Future<Output = BiliError>,
+{
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        BiliError::Ffmpeg(format!(
+            "Failed to launch FFmpeg '{}': {e}",
+            resolved.display()
+        ))
+    })?;
+
+    let stderr_task = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = err_pipe.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+
+    let mut reap_guard = ChildReapGuard {
+        child: Some(child),
+        stderr_task,
+        on_drop_guard: writer_guard,
+    };
+
+    tokio::pin!(cancel_fut);
+    let sleep = tokio::time::sleep(timeout_dur);
+    tokio::pin!(sleep);
+
+    enum Outcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled(BiliError),
+    }
+
+    let outcome = {
+        let child = reap_guard.child.as_mut().expect("child present");
+        tokio::select! {
+            biased;
+            err = &mut cancel_fut => Outcome::Cancelled(err),
+            _ = &mut sleep => Outcome::TimedOut,
+            res = child.wait() => Outcome::Exited(res),
+        }
+    };
+
+    let mut child = reap_guard.child.take().expect("child present");
+    let stderr_task = reap_guard.stderr_task.take();
+
+    let result = match outcome {
+        Outcome::Cancelled(err) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(t) = stderr_task {
+                let _ = t.await;
+            }
+            Err(err)
+        }
+        Outcome::TimedOut => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(t) = stderr_task {
+                let _ = t.await;
+            }
+            Err(BiliError::Ffmpeg(format!(
                 "FFmpeg {op_name} timed out after {}s",
                 timeout_dur.as_secs()
-            ))
-        })?
-        .map_err(|e| {
-            BiliError::Ffmpeg(format!(
-                "Failed to launch FFmpeg '{}': {e}",
-                resolved.display()
-            ))
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BiliError::Ffmpeg(format!(
-            "FFmpeg {op_name} failed (status={}): {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-    Ok(output)
+            )))
+        }
+        Outcome::Exited(status_res) => {
+            let status = status_res.map_err(|e| {
+                BiliError::Ffmpeg(format!(
+                    "Failed waiting for FFmpeg '{}': {e}",
+                    resolved.display()
+                ))
+            })?;
+            let stderr_bytes = match stderr_task {
+                Some(t) => t.await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            if !status.success() {
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
+                Err(BiliError::Ffmpeg(format!(
+                    "FFmpeg {op_name} failed (status={status}): {}",
+                    stderr.trim()
+                )))
+            } else {
+                Ok(())
+            }
+        }
+    };
+    drop(reap_guard.on_drop_guard.take());
+    result
 }
 
 async fn verify_output_nonempty(output_path: &Path, op_name: &str) -> Result<()> {
@@ -142,15 +255,34 @@ pub async fn check_ffmpeg(ffmpeg_path: &str) -> Result<String> {
     let mut cmd = ffmpeg_command(&resolved);
     cmd.arg("-version");
 
-    let output = run_ffmpeg_with_timeout(cmd, &resolved, FFMPEG_CHECK_TIMEOUT, "version check")
+    let output = tokio::time::timeout(FFMPEG_CHECK_TIMEOUT, cmd.output())
         .await
+        .map_err(|_| {
+            BiliError::Ffmpeg(format!(
+                "Cannot execute '{}' (resolved: '{}'): FFmpeg version check timed out after {}s",
+                ffmpeg_path,
+                resolved.display(),
+                FFMPEG_CHECK_TIMEOUT.as_secs()
+            ))
+        })?
         .map_err(|e| {
             BiliError::Ffmpeg(format!(
-                "Cannot execute '{}' (resolved: '{}'): {e}",
+                "Cannot execute '{}' (resolved: '{}'): Failed to launch FFmpeg: {e}",
                 ffmpeg_path,
                 resolved.display()
             ))
         })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(BiliError::Ffmpeg(format!(
+            "Cannot execute '{}' (resolved: '{}'): status={}: {}",
+            ffmpeg_path,
+            resolved.display(),
+            output.status,
+            stderr.trim()
+        )));
+    }
 
     let first_line = String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -167,6 +299,30 @@ pub async fn mux_video_audio(
     audio_path: &Path,
     output_path: &Path,
 ) -> Result<()> {
+    mux_video_audio_with_cancel(
+        ffmpeg_path,
+        video_path,
+        audio_path,
+        output_path,
+        FFMPEG_PROCESS_TIMEOUT,
+        std::future::pending(),
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn mux_video_audio_with_cancel<F>(
+    ffmpeg_path: &str,
+    video_path: &Path,
+    audio_path: &Path,
+    output_path: &Path,
+    timeout_dur: Duration,
+    cancel_fut: F,
+    writer_guard: Option<Box<dyn Send + 'static>>,
+) -> Result<()>
+where
+    F: Future<Output = BiliError>,
+{
     if let Some(parent) = output_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -180,7 +336,7 @@ pub async fn mux_video_audio(
         .args(["-c", "copy"])
         .arg(output_path);
 
-    run_ffmpeg_with_timeout(cmd, &resolved, FFMPEG_PROCESS_TIMEOUT, "mux").await?;
+    run_ffmpeg_cancellable(cmd, &resolved, timeout_dur, "mux", cancel_fut, writer_guard).await?;
     verify_output_nonempty(output_path, "mux").await
 }
 
@@ -191,6 +347,30 @@ pub async fn remux_single(
     output_path: &Path,
     audio_only: bool,
 ) -> Result<()> {
+    remux_single_with_cancel(
+        ffmpeg_path,
+        input_path,
+        output_path,
+        audio_only,
+        FFMPEG_PROCESS_TIMEOUT,
+        std::future::pending(),
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn remux_single_with_cancel<F>(
+    ffmpeg_path: &str,
+    input_path: &Path,
+    output_path: &Path,
+    audio_only: bool,
+    timeout_dur: Duration,
+    cancel_fut: F,
+    writer_guard: Option<Box<dyn Send + 'static>>,
+) -> Result<()>
+where
+    F: Future<Output = BiliError>,
+{
     if let Some(parent) = output_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -212,7 +392,15 @@ pub async fn remux_single(
     }
     cmd.arg(output_path);
 
-    run_ffmpeg_with_timeout(cmd, &resolved, FFMPEG_PROCESS_TIMEOUT, "remux").await?;
+    run_ffmpeg_cancellable(
+        cmd,
+        &resolved,
+        timeout_dur,
+        "remux",
+        cancel_fut,
+        writer_guard,
+    )
+    .await?;
     verify_output_nonempty(output_path, "remux").await
 }
 
@@ -222,6 +410,28 @@ pub async fn concat_segments(
     segments: &[PathBuf],
     output_path: &Path,
 ) -> Result<()> {
+    concat_segments_with_cancel(
+        ffmpeg_path,
+        segments,
+        output_path,
+        FFMPEG_PROCESS_TIMEOUT,
+        std::future::pending(),
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn concat_segments_with_cancel<F>(
+    ffmpeg_path: &str,
+    segments: &[PathBuf],
+    output_path: &Path,
+    timeout_dur: Duration,
+    cancel_fut: F,
+    writer_guard: Option<Box<dyn Send + 'static>>,
+) -> Result<()>
+where
+    F: Future<Output = BiliError>,
+{
     if let Some(parent) = output_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -258,6 +468,14 @@ pub async fn concat_segments(
     .args(["-c", "copy"])
     .arg(output_path);
 
-    run_ffmpeg_with_timeout(cmd, &resolved, FFMPEG_PROCESS_TIMEOUT, "concat").await?;
+    run_ffmpeg_cancellable(
+        cmd,
+        &resolved,
+        timeout_dur,
+        "concat",
+        cancel_fut,
+        writer_guard,
+    )
+    .await?;
     verify_output_nonempty(output_path, "concat").await
 }

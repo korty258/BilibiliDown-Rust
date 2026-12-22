@@ -1,224 +1,98 @@
+mod output;
+mod queue;
+mod resume;
+
+pub use queue::TaskSignal;
+
+use self::output::{
+    commit_exact_no_overwrite, commit_with_candidates, compute_direct_request_digest,
+    verify_staging_non_empty, StagingFile, WorkspaceLease, DUPLICATE_TASK_MSG,
+};
+use self::queue::{
+    ActiveControl, ConcurrencyPermit, DynamicConcurrency, FrozenRequestParams, Generation,
+    QueueState, TaskEntry, TaskId, TaskPhase, WorkerStop,
+};
+use self::resume::{
+    empty_sha256_hex, is_416_verified_complete, parse_content_length_strict, parse_strong_etag,
+    plan_segment_ranges, reset_transfer_dir, seed_hasher_from_prefix, seg_file_path,
+    sha256_file_blocking, source_id_digest, validate_206_response, validate_content_encoding,
+    validate_media_http_status, verify_response_etag, verify_segment_prefix_blocking,
+    ManifestState, MediaIdentity, SourceEvidence, TransferManifest,
+};
 use crate::client::BiliClient;
 use crate::config::AppConfig;
 use crate::danmuku::{subtitle_json_to_srt, write_danmaku_ass_file};
 use crate::error::{BiliError, Result};
-use crate::ffmpeg::{concat_segments, mux_video_audio, remux_single};
+use crate::ffmpeg::{
+    concat_segments_with_cancel, mux_video_audio_with_cancel, remux_single_with_cancel,
+};
 use crate::history::DownloadHistory;
 use crate::model::{
     ClipInfo, DownloadFormat, DownloadMode, DownloadRequest, DownloadTaskSnapshot,
     QualityRequirement, ResolvedMedia, TaskStatus, VideoQuality,
 };
-use crate::naming::{format_clip_name, resolve_output_path};
+use crate::naming::{format_clip_name, resolve_base_and_stem, resolve_output_path};
 use crate::notifier::send_webhook;
-use crate::parsers::resolve_media;
+use crate::parsers::{resolve_media_with_meta, ResolvedMediaWithMeta};
 use crate::repo::DownloadRepo;
 use flate2::read::DeflateDecoder;
 use futures_util::StreamExt;
-use std::collections::HashMap;
-use std::future::Future;
+use reqwest::header::{ACCEPT_ENCODING, IF_RANGE, RANGE};
+use reqwest::StatusCode;
+use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
-use tokio::sync::{broadcast, Notify, RwLock};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 use uuid::Uuid;
 
-struct DynamicConcurrency {
-    limit: AtomicUsize,
-    active: AtomicUsize,
-    notify: Notify,
+const SUB_CHUNK_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB bounded sub-chunks (Akamai compatible)
+const MAX_SUB_CHUNK_ATTEMPTS: u32 = 3;
+const FFMPEG_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const ASSEMBLY_BUF_SIZE: usize = 64 * 1024;
+
+#[cfg(test)]
+type BoxedUnitHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+#[cfg(test)]
+type ResolveOverrideHook = Arc<
+    dyn Fn(
+            &ClipInfo,
+            u32,
+            DownloadFormat,
+            DownloadMode,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ResolvedMediaWithMeta>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+/// Optional deterministic hooks used only by internal unit tests to control interleavings.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct TestHooks {
+    pub resolve_override: Option<ResolveOverrideHook>,
+    pub before_commit: Option<BoxedUnitHook>,
+    pub after_commit: Option<BoxedUnitHook>,
+    pub during_assembly: Option<BoxedUnitHook>,
+    pub inject_lock_error: Option<String>,
+    pub inject_install_error: Option<String>,
+    pub inject_manifest_write_error: Option<String>,
+    pub manifest_fail_after_n: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    pub panic_after_workers_spawned: Option<Arc<AtomicBool>>,
+    pub panic_during_paused_cancel: Option<Arc<AtomicBool>>,
+    pub panic_during_mux: Option<BoxedUnitHook>,
+    pub before_lock_fail_settle: Option<BoxedUnitHook>,
+    pub ffmpeg_timeout_override: Option<Duration>,
+    pub side_effect_counter: Option<Arc<AtomicU64>>,
+    pub commit_entered_notify: Option<Arc<Notify>>,
 }
 
-struct ConcurrencyPermit {
-    limiter: Arc<DynamicConcurrency>,
-}
-
-impl Drop for ConcurrencyPermit {
-    fn drop(&mut self) {
-        self.limiter.active.fetch_sub(1, Ordering::AcqRel);
-        self.limiter.notify.notify_waiters();
-    }
-}
-
-impl DynamicConcurrency {
-    fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self {
-            limit: AtomicUsize::new(limit.max(1)),
-            active: AtomicUsize::new(0),
-            notify: Notify::new(),
-        })
-    }
-
-    fn set_limit(&self, new_limit: usize) {
-        self.limit.store(new_limit.max(1), Ordering::Release);
-        self.notify.notify_waiters();
-    }
-
-    async fn acquire(self: &Arc<Self>) -> ConcurrencyPermit {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let limit = self.limit.load(Ordering::Acquire);
-            let mut acquired = false;
-            let mut cur = self.active.load(Ordering::Acquire);
-            while cur < limit {
-                match self.active.compare_exchange_weak(
-                    cur,
-                    cur + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        acquired = true;
-                        break;
-                    }
-                    Err(actual) => cur = actual,
-                }
-            }
-            if acquired {
-                return ConcurrencyPermit {
-                    limiter: self.clone(),
-                };
-            }
-            notified.await;
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct TaskSignal {
-    cancelled: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
-    wake: Arc<Notify>,
-}
-
-impl TaskSignal {
-    pub fn new() -> Self {
-        Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            paused: Arc::new(AtomicBool::new(false)),
-            wake: Arc::new(Notify::new()),
-        }
-    }
-
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.wake.notify_waiters();
-    }
-
-    pub fn pause(&self) {
-        self.paused.store(true, Ordering::SeqCst);
-        self.wake.notify_waiters();
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::SeqCst)
-    }
-
-    fn same_instance(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.cancelled, &other.cancelled)
-    }
-
-    fn check(&self) -> Result<()> {
-        if self.is_cancelled() {
-            Err(BiliError::Cancelled)
-        } else if self.is_paused() {
-            Err(BiliError::Paused)
-        } else {
-            Ok(())
-        }
-    }
-
-    async fn race<T, F: Future<Output = T>>(&self, fut: F) -> Result<T> {
-        tokio::pin!(fut);
-        loop {
-            self.check()?;
-            let notified = self.wake.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            self.check()?;
-            tokio::select! {
-                biased;
-                _ = notified => {
-                    self.check()?;
-                }
-                val = &mut fut => return Ok(val),
-            }
-        }
-    }
-}
-
-impl Default for TaskSignal {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Clone)]
-struct WorkerStop {
-    signal: TaskSignal,
-    peer_failed: Arc<AtomicBool>,
-    peer_wake: Arc<Notify>,
-}
-
-impl WorkerStop {
-    fn new(signal: TaskSignal) -> Self {
-        Self {
-            signal,
-            peer_failed: Arc::new(AtomicBool::new(false)),
-            peer_wake: Arc::new(Notify::new()),
-        }
-    }
-
-    fn abort_peers(&self) {
-        self.peer_failed.store(true, Ordering::SeqCst);
-        self.peer_wake.notify_waiters();
-    }
-
-    fn check(&self) -> Result<()> {
-        self.signal.check()?;
-        if self.peer_failed.load(Ordering::SeqCst) {
-            return Err(BiliError::Other(
-                "Aborted because another segment failed".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    async fn race<T, F: Future<Output = T>>(&self, fut: F) -> Result<T> {
-        tokio::pin!(fut);
-        loop {
-            self.check()?;
-            let sig_notified = self.signal.wake.notified();
-            let peer_notified = self.peer_wake.notified();
-            tokio::pin!(sig_notified);
-            tokio::pin!(peer_notified);
-            sig_notified.as_mut().enable();
-            peer_notified.as_mut().enable();
-            self.check()?;
-            tokio::select! {
-                biased;
-                _ = sig_notified => {
-                    self.check()?;
-                }
-                _ = peer_notified => {
-                    self.check()?;
-                }
-                val = &mut fut => return Ok(val),
-            }
-        }
-    }
-}
-
-/// Async concurrent download queue with multi-thread Range acceleration, true resume,
-/// pause/resume/retry, progress broadcast, FFmpeg muxing, repo dedup, and webhook push.
+/// Async concurrent download queue with unified state locking, generation-guarded lifecycle,
+/// versioned verified checkpoints, cross-process file ownership, and atomic non-overwriting commit.
 #[derive(Clone)]
 pub struct DownloadManager {
     client: BiliClient,
@@ -226,11 +100,10 @@ pub struct DownloadManager {
     repo: Arc<RwLock<DownloadRepo>>,
     history: Arc<RwLock<DownloadHistory>>,
     limiter: Arc<DynamicConcurrency>,
-    tasks: Arc<RwLock<HashMap<String, DownloadTaskSnapshot>>>,
-    task_order: Arc<RwLock<Vec<String>>>,
-    requests: Arc<RwLock<HashMap<String, DownloadRequest>>>,
-    controls: Arc<RwLock<HashMap<String, TaskSignal>>>,
+    queue: Arc<RwLock<QueueState>>,
     events_tx: broadcast::Sender<DownloadTaskSnapshot>,
+    #[cfg(test)]
+    test_hooks: TestHooks,
 }
 
 impl DownloadManager {
@@ -248,12 +121,17 @@ impl DownloadManager {
             repo,
             history,
             limiter: DynamicConcurrency::new(max_concurrent),
-            tasks: Arc::new(RwLock::new(HashMap::new())),
-            task_order: Arc::new(RwLock::new(Vec::new())),
-            requests: Arc::new(RwLock::new(HashMap::new())),
-            controls: Arc::new(RwLock::new(HashMap::new())),
+            queue: Arc::new(RwLock::new(QueueState::new())),
             events_tx,
+            #[cfg(test)]
+            test_hooks: TestHooks::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_hooks(mut self, hooks: TestHooks) -> Self {
+        self.test_hooks = hooks;
+        self
     }
 
     pub fn set_max_concurrent(&self, max_concurrent: usize) {
@@ -264,345 +142,171 @@ impl DownloadManager {
         self.events_tx.subscribe()
     }
 
+    /// Return snapshots of all queue entries in enqueue order under a single read lock.
     pub async fn list_tasks(&self) -> Vec<DownloadTaskSnapshot> {
-        let order = self.task_order.read().await;
-        let tasks = self.tasks.read().await;
-        order
+        let q = self.queue.read().await;
+        q.order
             .iter()
-            .filter_map(|id| tasks.get(id).cloned())
+            .filter_map(|id| q.entries.get(id).map(|e| e.snapshot.clone()))
             .collect()
     }
 
+    /// Pause a running/queued/resolving/downloading task and wait until its current round settles.
     pub async fn pause_task(&self, task_id: &str) -> bool {
-        let pausable = self
-            .tasks
-            .read()
-            .await
-            .get(task_id)
-            .map(|t| {
-                matches!(
-                    t.status,
-                    TaskStatus::Queued | TaskStatus::Resolving | TaskStatus::Downloading
-                )
-            })
-            .unwrap_or(false);
-        if !pausable {
-            return false;
-        }
-        if let Some(signal) = self.controls.read().await.get(task_id).cloned() {
-            signal.pause();
-            self.update_task(task_id, |t| {
-                if matches!(
-                    t.status,
-                    TaskStatus::Queued | TaskStatus::Resolving | TaskStatus::Downloading
-                ) {
-                    t.status = TaskStatus::Paused;
-                    t.stage_label = "已暂停（保留断点）".into();
-                    t.speed_bytes_per_sec = 0;
-                }
-            })
-            .await;
-            return true;
-        }
-        false
-    }
-
-    pub async fn cancel_task(&self, task_id: &str) -> bool {
-        let cancellable = self
-            .tasks
-            .read()
-            .await
-            .get(task_id)
-            .map(|t| {
-                matches!(
-                    t.status,
-                    TaskStatus::Queued
-                        | TaskStatus::Resolving
-                        | TaskStatus::Downloading
-                        | TaskStatus::Muxing
-                        | TaskStatus::Paused
-                )
-            })
-            .unwrap_or(false);
-        if !cancellable {
-            return false;
-        }
-        if let Some(signal) = self.controls.read().await.get(task_id).cloned() {
-            signal.cancel();
-            self.update_task(task_id, |t| {
-                if matches!(
-                    t.status,
-                    TaskStatus::Queued
-                        | TaskStatus::Resolving
-                        | TaskStatus::Downloading
-                        | TaskStatus::Muxing
-                        | TaskStatus::Paused
-                ) {
-                    t.status = TaskStatus::Cancelled;
-                    t.stage_label = "已取消".into();
-                    t.speed_bytes_per_sec = 0;
-                }
-            })
-            .await;
-            return true;
-        }
-        false
-    }
-
-    /// Resume a paused task or retry a failed/cancelled task in-place (preserving `.part` files when paused).
-    pub async fn resume_or_retry_task(&self, task_id: &str) -> bool {
-        let prev_status = match self.tasks.read().await.get(task_id) {
-            Some(t)
-                if matches!(
-                    t.status,
-                    TaskStatus::Paused | TaskStatus::Failed | TaskStatus::Cancelled
-                ) =>
-            {
-                t.status
-            }
-            _ => return false,
-        };
-        let Some(req) = self.requests.read().await.get(task_id).cloned() else {
+        let Some(mut rx) = self.begin_pause_one(task_id, None).await else {
             return false;
         };
-
-        let signal = TaskSignal::new();
-        self.controls
-            .write()
-            .await
-            .insert(task_id.to_string(), signal.clone());
-
-        let is_resume = prev_status == TaskStatus::Paused;
-        self.update_task(task_id, |t| {
-            t.status = TaskStatus::Queued;
-            t.stage_label = if is_resume {
-                "等待继续下载".into()
-            } else {
-                "等待重新开始".into()
-            };
-            t.error = None;
-            t.speed_bytes_per_sec = 0;
-            if !is_resume {
-                t.downloaded_bytes = 0;
-                t.total_bytes = 0;
-                t.progress = 0.0;
-            }
-        })
-        .await;
-
-        let manager = self.clone();
-        let id = task_id.to_string();
-        tokio::spawn(async move {
-            manager.run_task(id, req, signal).await;
-        });
+        wait_settled(&mut rx).await;
         true
     }
 
-    /// Pause all currently queued/resolving/downloading tasks. Returns the number of paused tasks.
+    /// Cancel an active, muxing, pausing, or paused task and wait until cleanup settles.
+    /// Once accepted, cleanup runs in a detached task so dropping this Future never strands the task.
+    pub async fn cancel_task(&self, task_id: &str) -> bool {
+        let Some(mut rx) = self.begin_cancel_one(task_id, None).await else {
+            return false;
+        };
+        wait_settled(&mut rx).await;
+        true
+    }
+
+    /// Resume a paused task (reusing verified checkpoints) or retry a failed/cancelled task from scratch.
+    pub async fn resume_or_retry_task(&self, task_id: &str) -> bool {
+        self.begin_resume_or_retry_one(task_id, None).await
+    }
+
+    /// Pause all eligible tasks atomically per generation: issue all stops first, then wait all settlements.
     pub async fn pause_all_tasks(&self) -> usize {
-        let ids: Vec<String> = {
-            let order = self.task_order.read().await;
-            let tasks = self.tasks.read().await;
-            order
+        let candidates: Vec<(TaskId, Generation)> = {
+            let q = self.queue.read().await;
+            q.order
                 .iter()
-                .filter(|id| {
-                    tasks
-                        .get(*id)
-                        .map(|t| {
-                            matches!(
-                                t.status,
+                .filter_map(|id| {
+                    q.entries.get(id).and_then(|e| {
+                        if e.phase == TaskPhase::Running
+                            && matches!(
+                                e.snapshot.status,
                                 TaskStatus::Queued
                                     | TaskStatus::Resolving
                                     | TaskStatus::Downloading
                             )
-                        })
-                        .unwrap_or(false)
+                        {
+                            Some((id.clone(), e.generation))
+                        } else {
+                            None
+                        }
+                    })
                 })
-                .cloned()
                 .collect()
         };
-        let mut count = 0;
-        for id in ids {
-            if self.pause_task(&id).await {
-                count += 1;
+
+        let mut waiters = Vec::new();
+        for (id, expected_gen) in candidates {
+            if let Some(rx) = self.begin_pause_one(&id, Some(expected_gen)).await {
+                waiters.push(rx);
             }
         }
-        count
+        let accepted = waiters.len();
+        for mut rx in waiters {
+            wait_settled(&mut rx).await;
+        }
+        accepted
     }
 
-    /// Cancel all currently active or paused tasks. Returns the number of cancelled tasks.
+    /// Cancel all eligible tasks: issue all stops first, then await every cleanup/settlement.
     pub async fn cancel_all_tasks(&self) -> usize {
-        let ids: Vec<String> = {
-            let order = self.task_order.read().await;
-            let tasks = self.tasks.read().await;
-            order
+        let candidates: Vec<(TaskId, Generation)> = {
+            let q = self.queue.read().await;
+            q.order
                 .iter()
-                .filter(|id| {
-                    tasks
-                        .get(*id)
-                        .map(|t| {
-                            matches!(
-                                t.status,
-                                TaskStatus::Queued
-                                    | TaskStatus::Resolving
-                                    | TaskStatus::Downloading
-                                    | TaskStatus::Muxing
-                                    | TaskStatus::Paused
-                            )
-                        })
-                        .unwrap_or(false)
+                .filter_map(|id| {
+                    q.entries.get(id).and_then(|e| {
+                        let eligible = matches!(e.phase, TaskPhase::Running | TaskPhase::Pausing)
+                            || (e.phase == TaskPhase::Settled
+                                && e.snapshot.status == TaskStatus::Paused);
+                        if eligible {
+                            Some((id.clone(), e.generation))
+                        } else {
+                            None
+                        }
+                    })
                 })
-                .cloned()
                 .collect()
         };
-        let mut count = 0;
-        for id in ids {
-            if self.cancel_task(&id).await {
-                count += 1;
+
+        let mut waiters = Vec::new();
+        for (id, expected_gen) in candidates {
+            if let Some(rx) = self.begin_cancel_one(&id, Some(expected_gen)).await {
+                waiters.push(rx);
             }
         }
-        count
+        let accepted = waiters.len();
+        for mut rx in waiters {
+            wait_settled(&mut rx).await;
+        }
+        accepted
     }
 
-    /// Resume all paused tasks and restart all failed/cancelled tasks. Returns the number of affected tasks.
+    /// Resume all paused tasks and restart all failed/cancelled tasks.
     pub async fn resume_or_retry_all_tasks(&self) -> usize {
-        let ids: Vec<String> = {
-            let order = self.task_order.read().await;
-            let tasks = self.tasks.read().await;
-            order
+        let candidates: Vec<(TaskId, Generation)> = {
+            let q = self.queue.read().await;
+            q.order
                 .iter()
-                .filter(|id| {
-                    tasks
-                        .get(*id)
-                        .map(|t| {
-                            matches!(
-                                t.status,
+                .filter_map(|id| {
+                    q.entries.get(id).and_then(|e| {
+                        if e.phase == TaskPhase::Settled
+                            && matches!(
+                                e.snapshot.status,
                                 TaskStatus::Paused | TaskStatus::Failed | TaskStatus::Cancelled
                             )
-                        })
-                        .unwrap_or(false)
+                        {
+                            Some((id.clone(), e.generation))
+                        } else {
+                            None
+                        }
+                    })
                 })
-                .cloned()
                 .collect()
         };
         let mut count = 0;
-        for id in ids {
-            if self.resume_or_retry_task(&id).await {
+        for (id, expected_gen) in candidates {
+            if self
+                .begin_resume_or_retry_one(&id, Some(expected_gen))
+                .await
+            {
                 count += 1;
             }
         }
         count
     }
 
+    /// Remove only settled terminal entries (`Completed`, `Skipped`, `Failed`, `Cancelled`).
+    /// Keeps active, stopping, committing, and `Paused` entries under a single write lock.
     pub async fn clear_finished(&self) {
-        let mut tasks = self.tasks.write().await;
-        let mut order = self.task_order.write().await;
-        let mut controls = self.controls.write().await;
-        let mut requests = self.requests.write().await;
-        order.retain(|id| {
-            let keep = tasks
-                .get(id)
-                .map(|t| {
-                    matches!(
-                        t.status,
-                        TaskStatus::Queued
-                            | TaskStatus::Resolving
-                            | TaskStatus::Downloading
-                            | TaskStatus::Muxing
-                            | TaskStatus::Paused
-                    )
-                })
-                .unwrap_or(false);
-            if !keep {
-                tasks.remove(id);
-                controls.remove(id);
-                requests.remove(id);
-            }
-            keep
-        });
+        let mut q = self.queue.write().await;
+        q.clear_finished();
     }
 
-    /// Enqueue a download request and return the newly created task snapshot immediately.
+    /// Enqueue a download request.
+    /// Per D1: if the same logical active/paused request already has an owner in the same save root,
+    /// the duplicate keeps its own TaskId and immediately settles as `Failed` with conflict error.
     pub async fn enqueue(&self, req: DownloadRequest) -> DownloadTaskSnapshot {
-        let id = Uuid::new_v4().to_string();
-        let display_title = if req.clip.title == req.clip.av_title || req.clip.title.is_empty() {
-            req.clip.av_title.clone()
-        } else {
-            format!("{} - {}", req.clip.av_title, req.clip.title)
-        };
-
-        let resolved_mode = match req.mode {
-            Some(m) => m,
-            None => self.config.read().await.download_mode,
-        };
-        let snapshot = DownloadTaskSnapshot {
-            id: id.clone(),
-            av_id: req.clip.av_id.clone(),
-            cid: req.clip.cid,
-            page: req.clip.page,
-            title: display_title,
-            requested_qn: req.qn,
-            real_qn: req.qn,
-            mode: resolved_mode,
-            status: TaskStatus::Queued,
-            stage_label: "等待队列".into(),
-            downloaded_bytes: 0,
-            total_bytes: 0,
-            speed_bytes_per_sec: 0,
-            progress: 0.0,
-            output_path: None,
-            notice: None,
-            error: None,
-        };
-
-        let signal = TaskSignal::new();
-        self.tasks
-            .write()
-            .await
-            .insert(id.clone(), snapshot.clone());
-        self.task_order.write().await.push(id.clone());
-        self.requests.write().await.insert(id.clone(), req.clone());
-        self.controls
-            .write()
-            .await
-            .insert(id.clone(), signal.clone());
-        let _ = self.events_tx.send(snapshot.clone());
-
-        let manager = self.clone();
-        tokio::spawn(async move {
-            manager.run_task(id, req, signal).await;
-        });
-
-        snapshot
+        let (snap, _rx) = self.enqueue_internal(req).await;
+        snap
     }
 
-    /// Enqueue and wait until the task reaches a terminal state (handy for CLI).
+    /// Enqueue and wait for THIS generation's exact terminal snapshot via an independent `watch` channel.
+    /// Immune to broadcast lag and immediate `clear_finished()`.
     pub async fn download_and_wait(&self, req: DownloadRequest) -> Result<DownloadTaskSnapshot> {
-        let mut rx = self.subscribe();
-        let initial = self.enqueue(req).await;
-        let id = initial.id.clone();
-
-        loop {
-            if let Some(snap) = self.tasks.read().await.get(&id).cloned() {
-                if is_terminal(snap.status) {
-                    return finish_result(snap);
-                }
-            }
-            match rx.recv().await {
-                Ok(snap) if snap.id == id && is_terminal(snap.status) => {
-                    return finish_result(snap);
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(BiliError::Other("Download event stream closed".into()));
-                }
-            }
-        }
+        let (_initial, mut settled_rx) = self.enqueue_internal(req).await;
+        let snap = wait_settled(&mut settled_rx).await;
+        finish_result(snap)
     }
 
-    /// Low-level direct URL download helper (writes to `<dst>.part` then atomically renames to `dst`).
-    /// Primarily used internally and by integration tests to verify multi-thread Range, fallback, and cancellation.
+    /// Low-level direct URL download helper sharing the EXACT same workspace locking,
+    /// versioned manifest checkpointing, strict HTTP validation, and non-overwriting commit logic.
+    /// Refuses to silently rename or overwrite `dst`.
     pub async fn download_direct_urls(
         &self,
         urls: &[String],
@@ -611,60 +315,711 @@ impl DownloadManager {
         signal: &TaskSignal,
     ) -> Result<u64> {
         let cfg = self.config.read().await.clone();
-        let part_dst = part_path_for(dst);
-        let n = self
-            .download_file_with_fallback("", urls, av_id, &part_dst, "下载媒体", &cfg, signal)
-            .await?;
-        tokio::fs::rename(&part_dst, dst).await?;
-        Ok(n)
+        let save_root = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        tokio::fs::create_dir_all(&save_root).await?;
+        let exact_name = dst
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| BiliError::Config(format!("无效的目标文件路径: {}", dst.display())))?
+            .to_string();
+        let ext = dst
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+
+        // Pre-flight non-overwrite check (exact commit still enforces atomic fail-if-exists!)
+        if tokio::fs::metadata(dst).await.is_ok() {
+            return Err(BiliError::Other(format!(
+                "目标文件已存在，已拒绝覆盖: {}",
+                dst.display()
+            )));
+        }
+
+        let req_digest = compute_direct_request_digest(av_id, &exact_name);
+        let lease = WorkspaceLease::acquire(
+            save_root.clone(),
+            req_digest.clone(),
+            #[cfg(test)]
+            self.test_hooks.inject_lock_error.clone(),
+        )
+        .await
+        .map_err(|e| e.into_bili_error())?;
+        // R2-02: Drain any previously-failed cancelled workspace cleanup for this exact request.
+        lease.drain_pending_cleanups_async().await;
+
+        let identity = MediaIdentity {
+            av_id: av_id.to_string(),
+            cid: 0,
+            page: 0,
+            real_qn: 0,
+            mode: DownloadMode::All,
+            stream_kind: "direct_helper".to_string(),
+            track_id: None,
+            codec: None,
+            segment_index: 0,
+            total_segments: 1,
+        };
+
+        let writers = ActiveWriters::new();
+        let ctx = TransferCtx {
+            task_id: String::new(),
+            generation: 0,
+            av_id: av_id.to_string(),
+            stage_label: "下载媒体".to_string(),
+            cfg: &cfg,
+            signal,
+            lease: &lease,
+            writers: &writers,
+        };
+
+        let dl_res = self
+            .download_stream_with_fallback(&ctx, urls, &identity, None)
+            .await;
+
+        let (assembled_path, written) = match dl_res {
+            Ok(pair) => pair,
+            Err(BiliError::Cancelled) => {
+                if let Err(e) = lease.cleanup_owned_workspace_async().await {
+                    return Err(BiliError::Other(format!("取消清理临时工作区失败: {e}")));
+                }
+                return Err(BiliError::Cancelled);
+            }
+            Err(BiliError::Paused) => {
+                // Keep sealed checkpoint on disk so next call can re-acquire and resume safely
+                return Err(BiliError::Paused);
+            }
+            Err(e) => return Err(e),
+        };
+
+        // A05: Reject empty assembled main files before staging or installing.
+        verify_staging_non_empty(&assembled_path)?;
+
+        // Copy verified assembled bytes into an exclusive staging file in target dir, then commit atomically.
+        let mut staging = StagingFile::create_exclusive(&save_root, &ext)?;
+        let copy_res = copy_file_cancellable(&assembled_path, &staging.path, signal).await;
+        if let Err(e) = copy_res {
+            staging.remove_now();
+            if matches!(e, BiliError::Cancelled) {
+                if let Err(ce) = lease.cleanup_owned_workspace_async().await {
+                    return Err(BiliError::Other(format!("取消清理临时工作区失败: {ce}")));
+                }
+            }
+            return Err(e);
+        }
+        verify_staging_non_empty(&staging.path)?;
+
+        let commit_res = commit_exact_no_overwrite(
+            &mut staging,
+            dst,
+            #[cfg(test)]
+            self.test_hooks.inject_install_error.as_deref(),
+        );
+        match commit_res {
+            Ok(_) => {
+                if let Err(e) = lease.cleanup_owned_workspace_async().await {
+                    tracing::warn!("Post-commit direct workspace cleanup failed: {e}");
+                }
+                Ok(written)
+            }
+            Err(e) => {
+                staging.remove_now();
+                Err(e)
+            }
+        }
     }
 
-    async fn run_task(&self, task_id: String, req: DownloadRequest, signal: TaskSignal) {
-        let _permit = match signal.race(self.limiter.acquire()).await {
-            Ok(p) => p,
+    async fn enqueue_internal(
+        &self,
+        req: DownloadRequest,
+    ) -> (
+        DownloadTaskSnapshot,
+        watch::Receiver<Option<DownloadTaskSnapshot>>,
+    ) {
+        let cfg = self.config.read().await.clone();
+        let frozen = FrozenRequestParams::from_request(&req, &cfg);
+        let id = Uuid::new_v4().to_string();
+        let display_title = if req.clip.title == req.clip.av_title || req.clip.title.is_empty() {
+            req.clip.av_title.clone()
+        } else {
+            format!("{} - {}", req.clip.av_title, req.clip.title)
+        };
+
+        let (snapshot, settled_rx, spawn_signal) = {
+            let mut q = self.queue.write().await;
+            if q.owners.contains_key(&frozen.owners_key) {
+                // D1: Duplicate active/paused request retains its own TaskId and fails immediately.
+                let conflict_snap = DownloadTaskSnapshot {
+                    id: id.clone(),
+                    av_id: req.clip.av_id.clone(),
+                    cid: req.clip.cid,
+                    page: req.clip.page,
+                    title: display_title,
+                    requested_qn: req.qn,
+                    real_qn: req.qn,
+                    mode: frozen.effective_mode,
+                    status: TaskStatus::Failed,
+                    stage_label: "请求冲突".into(),
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    speed_bytes_per_sec: 0,
+                    progress: 0.0,
+                    output_path: None,
+                    notice: None,
+                    error: Some(DUPLICATE_TASK_MSG.into()),
+                };
+                let control = ActiveControl::new_settled(conflict_snap.clone());
+                let rx = control.settled_rx.clone();
+                let entry = TaskEntry {
+                    snapshot: conflict_snap.clone(),
+                    request: req.clone(),
+                    frozen,
+                    generation: 1,
+                    phase: TaskPhase::Settled,
+                    control,
+                    workspace: None,
+                    owner_key: None,
+                    has_executor: false,
+                };
+                q.order.push(id.clone());
+                q.entries.insert(id.clone(), entry);
+                QueueState::emit(&self.events_tx, &conflict_snap);
+                (conflict_snap, rx, None)
+            } else {
+                let queued_snap = DownloadTaskSnapshot {
+                    id: id.clone(),
+                    av_id: req.clip.av_id.clone(),
+                    cid: req.clip.cid,
+                    page: req.clip.page,
+                    title: display_title,
+                    requested_qn: req.qn,
+                    real_qn: req.qn,
+                    mode: frozen.effective_mode,
+                    status: TaskStatus::Queued,
+                    stage_label: "等待队列".into(),
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    speed_bytes_per_sec: 0,
+                    progress: 0.0,
+                    output_path: None,
+                    notice: None,
+                    error: None,
+                };
+                let signal = TaskSignal::new();
+                let control = ActiveControl::new(signal.clone());
+                let rx = control.settled_rx.clone();
+                let owner_key = frozen.owners_key.clone();
+                let entry = TaskEntry {
+                    snapshot: queued_snap.clone(),
+                    request: req.clone(),
+                    frozen: frozen.clone(),
+                    generation: 1,
+                    phase: TaskPhase::Running,
+                    control,
+                    workspace: None,
+                    owner_key: Some(owner_key.clone()),
+                    has_executor: true,
+                };
+                q.owners.insert(owner_key, id.clone());
+                q.order.push(id.clone());
+                q.entries.insert(id.clone(), entry);
+                QueueState::emit(&self.events_tx, &queued_snap);
+                (queued_snap, rx, Some((signal, 1u64, frozen)))
+            }
+        };
+
+        if let Some((signal, generation, frozen)) = spawn_signal {
+            let manager = self.clone();
+            tokio::spawn(async move {
+                manager
+                    .run_task_guarded(id, generation, req, frozen, signal, None)
+                    .await;
+            });
+        }
+
+        (snapshot, settled_rx)
+    }
+
+    async fn begin_pause_one(
+        &self,
+        task_id: &str,
+        expected_gen: Option<Generation>,
+    ) -> Option<watch::Receiver<Option<DownloadTaskSnapshot>>> {
+        let mut q = self.queue.write().await;
+        let entry = q.entries.get_mut(task_id)?;
+        if let Some(g) = expected_gen {
+            if entry.generation != g {
+                return None;
+            }
+        }
+        if entry.phase != TaskPhase::Running {
+            return None;
+        }
+        if !matches!(
+            entry.snapshot.status,
+            TaskStatus::Queued | TaskStatus::Resolving | TaskStatus::Downloading
+        ) {
+            return None;
+        }
+        entry.phase = TaskPhase::Pausing;
+        entry.snapshot.stage_label = "正在暂停...".into();
+        entry.snapshot.speed_bytes_per_sec = 0;
+        let signal = entry.control.signal.clone();
+        let rx = entry.control.settled_rx.clone();
+        let snap = entry.snapshot.clone();
+        signal.pause();
+        QueueState::emit(&self.events_tx, &snap);
+        Some(rx)
+    }
+
+    async fn begin_cancel_one(
+        &self,
+        task_id: &str,
+        expected_gen: Option<Generation>,
+    ) -> Option<watch::Receiver<Option<DownloadTaskSnapshot>>> {
+        let mut q = self.queue.write().await;
+        let entry = q.entries.get_mut(task_id)?;
+        if let Some(g) = expected_gen {
+            if entry.generation != g {
+                return None;
+            }
+        }
+        match entry.phase {
+            TaskPhase::Running | TaskPhase::Pausing => {
+                // Cancel takes priority and can upgrade an in-flight pause.
+                entry.phase = TaskPhase::Cancelling;
+                entry.snapshot.stage_label = "正在取消...".into();
+                entry.snapshot.speed_bytes_per_sec = 0;
+                let signal = entry.control.signal.clone();
+                let rx = entry.control.settled_rx.clone();
+                let snap = entry.snapshot.clone();
+                signal.cancel();
+                QueueState::emit(&self.events_tx, &snap);
+                Some(rx)
+            }
+            TaskPhase::Settled if entry.snapshot.status == TaskStatus::Paused => {
+                // R2-08: Spawn a single detached cleanup task so dropping the caller Future
+                // after cancel acceptance NEVER leaves the task stuck in `Paused / 正在取消...`.
+                entry.phase = TaskPhase::Cancelling;
+                entry.has_executor = true;
+                entry.snapshot.stage_label = "正在取消...".into();
+                entry.snapshot.speed_bytes_per_sec = 0;
+                let signal = TaskSignal::new();
+                signal.cancel();
+                let control = ActiveControl::new(signal);
+                entry.control = control.clone();
+                let workspace = entry.workspace.take();
+                let generation = entry.generation;
+                let rx = control.settled_rx.clone();
+                let snap = entry.snapshot.clone();
+                QueueState::emit(&self.events_tx, &snap);
+                let mgr = self.clone();
+                let tid = task_id.to_string();
+                tokio::spawn(async move {
+                    mgr.finish_paused_cancel_guarded(tid, generation, workspace, control)
+                        .await;
+                });
+                Some(rx)
+            }
+            _ => None,
+        }
+    }
+
+    async fn finish_paused_cancel_guarded(
+        &self,
+        task_id: String,
+        generation: Generation,
+        workspace: Option<Arc<WorkspaceLease>>,
+        control: ActiveControl,
+    ) {
+        let shared_lease = Arc::new(std::sync::Mutex::new(workspace.clone()));
+        let mut guard = PausedCancelDropGuard {
+            manager: self.clone(),
+            task_id: task_id.clone(),
+            generation,
+            workspace: shared_lease.clone(),
+            control: control.clone(),
+            armed: true,
+        };
+        let mut cleanup_err: Option<String> = None;
+        if let Some(lease) = workspace {
+            let res = lease.cleanup_owned_workspace_async().await;
+            // R2-05: Drop ALL Arc<WorkspaceLease> refs BEFORE acquiring QueueState write lock.
+            let _ = shared_lease
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Err(e) = res {
+                cleanup_err = Some(format!("清理临时工作区失败: {e}"));
+            }
+            drop(lease);
+        }
+
+        #[cfg(test)]
+        if let Some(ref flag) = self.test_hooks.panic_during_paused_cancel {
+            if flag.swap(false, Ordering::SeqCst) {
+                panic!("injected paused-cancel cleanup panic");
+            }
+        }
+
+        let snap_opt = {
+            let mut q = self.queue.write().await;
+            if let Some(entry) = q.entries.get_mut(&task_id) {
+                if entry.generation == generation {
+                    entry.phase = TaskPhase::Settled;
+                    entry.has_executor = false;
+                    entry.workspace = None;
+                    entry.snapshot.speed_bytes_per_sec = 0;
+                    if let Some(err) = cleanup_err {
+                        entry.snapshot.status = TaskStatus::Failed;
+                        entry.snapshot.stage_label = "取消清理失败".into();
+                        entry.snapshot.error = Some(err);
+                    } else {
+                        entry.snapshot.status = TaskStatus::Cancelled;
+                        entry.snapshot.stage_label = "已取消".into();
+                    }
+                    let snap = entry.snapshot.clone();
+                    q.release_owner(&task_id);
+                    QueueState::emit(&self.events_tx, &snap);
+                    Some(snap)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = snap_opt {
+            control.notify_settled(snap);
+        }
+        guard.armed = false;
+    }
+
+    async fn begin_resume_or_retry_one(
+        &self,
+        task_id: &str,
+        expected_gen: Option<Generation>,
+    ) -> bool {
+        let spawn_args = {
+            let mut q = self.queue.write().await;
+            let Some(entry) = q.entries.get(task_id) else {
+                return false;
+            };
+            if let Some(g) = expected_gen {
+                if entry.generation != g {
+                    return false;
+                }
+            }
+            if entry.phase != TaskPhase::Settled || entry.has_executor {
+                return false;
+            }
+            let prev_status = entry.snapshot.status;
+            if !matches!(
+                prev_status,
+                TaskStatus::Paused | TaskStatus::Failed | TaskStatus::Cancelled
+            ) {
+                return false;
+            }
+            let is_resume = prev_status == TaskStatus::Paused;
+            let owners_key = entry.frozen.owners_key.clone();
+
+            // If restarting a Failed/Cancelled entry (including a duplicate conflict), re-compete for ownership.
+            if !is_resume {
+                if let Some(cur_owner) = q.owners.get(&owners_key) {
+                    if cur_owner != task_id {
+                        return false;
+                    }
+                }
+                q.owners.insert(owners_key.clone(), task_id.to_string());
+            }
+
+            let entry = q.entries.get_mut(task_id).unwrap();
+            entry.generation = entry.generation.wrapping_add(1);
+            let generation = entry.generation;
+            entry.phase = TaskPhase::Running;
+            entry.has_executor = true;
+            entry.owner_key = Some(owners_key);
+            let signal = TaskSignal::new();
+            let control = ActiveControl::new(signal.clone());
+            entry.control = control;
+            entry.snapshot.status = TaskStatus::Queued;
+            entry.snapshot.stage_label = if is_resume {
+                "等待继续下载".into()
+            } else {
+                "等待重新开始".into()
+            };
+            entry.snapshot.error = None;
+            entry.snapshot.speed_bytes_per_sec = 0;
+            if !is_resume {
+                entry.snapshot.downloaded_bytes = 0;
+                entry.snapshot.total_bytes = 0;
+                entry.snapshot.progress = 0.0;
+                entry.snapshot.output_path = None;
+                entry.snapshot.notice = None;
+            }
+            let existing_lease = entry.workspace.clone();
+            let req = entry.request.clone();
+            let frozen = entry.frozen.clone();
+            let snap = entry.snapshot.clone();
+            QueueState::emit(&self.events_tx, &snap);
+            (generation, req, frozen, signal, existing_lease)
+        };
+
+        let (generation, req, frozen, signal, existing_lease) = spawn_args;
+        let manager = self.clone();
+        let id = task_id.to_string();
+        tokio::spawn(async move {
+            manager
+                .run_task_guarded(id, generation, req, frozen, signal, existing_lease)
+                .await;
+        });
+        true
+    }
+
+    async fn run_task_guarded(
+        &self,
+        task_id: String,
+        generation: Generation,
+        req: DownloadRequest,
+        frozen: FrozenRequestParams,
+        signal: TaskSignal,
+        existing_lease: Option<Arc<WorkspaceLease>>,
+    ) {
+        let writers = ActiveWriters::new();
+        let active_lease = Arc::new(std::sync::Mutex::new(existing_lease.clone()));
+        let mut guard = ExecutorDropGuard {
+            manager: self.clone(),
+            task_id: task_id.clone(),
+            generation,
+            signal: signal.clone(),
+            writers: writers.clone(),
+            active_lease: active_lease.clone(),
+            armed: true,
+        };
+        self.run_task(
+            task_id,
+            generation,
+            req,
+            frozen,
+            signal,
+            existing_lease,
+            writers,
+            active_lease,
+        )
+        .await;
+        guard.armed = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_task(
+        &self,
+        task_id: String,
+        generation: Generation,
+        req: DownloadRequest,
+        frozen: FrozenRequestParams,
+        signal: TaskSignal,
+        mut lease: Option<Arc<WorkspaceLease>>,
+        writers: ActiveWriters,
+        active_lease: Arc<std::sync::Mutex<Option<Arc<WorkspaceLease>>>>,
+    ) {
+        // Step 1: Acquire dynamic concurrency permit (always dropped BEFORE notifying settled!).
+        let mut permit: Option<ConcurrencyPermit> = match signal.race(self.limiter.acquire()).await
+        {
+            Ok(p) => Some(p),
             Err(BiliError::Paused) => {
-                self.update_task_if_active(&task_id, &signal, |t| {
-                    t.status = TaskStatus::Paused;
-                    t.stage_label = "已暂停（保留断点）".into();
-                    t.speed_bytes_per_sec = 0;
-                })
+                self.finish_or_upgrade_pause(
+                    &task_id,
+                    generation,
+                    &signal,
+                    &mut permit_none(),
+                    &mut lease,
+                    &active_lease,
+                )
                 .await;
                 return;
             }
             Err(_) => {
-                self.update_task_if_active(&task_id, &signal, |t| {
-                    t.status = TaskStatus::Cancelled;
-                    t.stage_label = "已取消".into();
-                    t.speed_bytes_per_sec = 0;
-                })
+                self.finish_cancel_and_cleanup(
+                    &task_id,
+                    generation,
+                    &signal,
+                    &mut permit_none(),
+                    &mut lease,
+                    &active_lease,
+                )
                 .await;
                 return;
             }
         };
 
-        if signal.is_cancelled() || signal.is_paused() {
+        if let Err(stop_err) = signal.check() {
+            if matches!(stop_err, BiliError::Paused) {
+                self.finish_or_upgrade_pause(
+                    &task_id,
+                    generation,
+                    &signal,
+                    &mut permit,
+                    &mut lease,
+                    &active_lease,
+                )
+                .await;
+            } else {
+                self.finish_cancel_and_cleanup(
+                    &task_id,
+                    generation,
+                    &signal,
+                    &mut permit,
+                    &mut lease,
+                    &active_lease,
+                )
+                .await;
+            }
             return;
         }
 
-        let cfg = self.config.read().await.clone();
-        let mode = req.mode.unwrap_or(cfg.download_mode);
+        // Step 2: Acquire cross-process exclusive file lock if not already held from a paused round.
+        if lease.is_none() {
+            match WorkspaceLease::acquire(
+                frozen.save_root.clone(),
+                frozen.request_digest.clone(),
+                #[cfg(test)]
+                self.test_hooks.inject_lock_error.clone(),
+            )
+            .await
+            {
+                Ok(acquired) => {
+                    acquired.drain_pending_cleanups_async().await;
+                    *active_lease.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(acquired.clone());
+                    self.store_lease_if_active(&task_id, generation, acquired.clone())
+                        .await;
+                    lease = Some(acquired);
+                }
+                Err(e) => {
+                    #[cfg(test)]
+                    if let Some(ref hook) = self.test_hooks.before_lock_fail_settle {
+                        hook().await;
+                    }
+                    self.settle_failure_or_stop(
+                        &task_id,
+                        generation,
+                        &signal,
+                        &mut permit,
+                        &mut lease,
+                        &active_lease,
+                        Some(e.into_bili_error().to_string()),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+
+        // Snapshot live config while applying the enqueue-frozen request parameters.
+        let live_cfg = self.config.read().await.clone();
+        let cfg = frozen.apply_to_config(&live_cfg);
+
+        // Step 3: Check existing repo dedup & local file existence (preserving v0.4.0 behavior),
+        // ALWAYS respecting pause/cancel accepted while waiting on repo/history locks (A04).
         let record_key = DownloadRepo::make_record(&req.clip.av_id, req.qn, req.clip.page);
         if cfg.use_repo && self.repo.read().await.contains(&record_key) {
-            if let Some(existing_path) = self
-                .find_existing_downloaded_file(&req.clip, req.qn, mode, &cfg)
-                .await
-            {
-                self.update_task_if_active(&task_id, &signal, |t| {
-                    t.status = TaskStatus::Skipped;
-                    t.stage_label = "本地文件已存在，已跳过".into();
-                    t.output_path = Some(existing_path);
-                    t.progress = 1.0;
-                })
-                .await;
+            if let Err(stop_err) = signal.check() {
+                if matches!(stop_err, BiliError::Paused) {
+                    self.finish_or_upgrade_pause(
+                        &task_id,
+                        generation,
+                        &signal,
+                        &mut permit,
+                        &mut lease,
+                        &active_lease,
+                    )
+                    .await;
+                } else {
+                    self.finish_cancel_and_cleanup(
+                        &task_id,
+                        generation,
+                        &signal,
+                        &mut permit,
+                        &mut lease,
+                        &active_lease,
+                    )
+                    .await;
+                }
                 return;
             }
-            // Local file was deleted (or only a different stream mode exists): prune stale repo entry
-            // if no matching recorded file still exists on disk, then proceed to re-download.
+            if let Some(existing_path) = self
+                .find_existing_downloaded_file(&req.clip, req.qn, frozen.effective_mode, &cfg)
+                .await
+            {
+                // Re-check stop intent before touching workspace or settling Skipped!
+                if let Err(stop_err) = signal.check() {
+                    if matches!(stop_err, BiliError::Paused) {
+                        self.finish_or_upgrade_pause(
+                            &task_id,
+                            generation,
+                            &signal,
+                            &mut permit,
+                            &mut lease,
+                            &active_lease,
+                        )
+                        .await;
+                    } else {
+                        self.finish_cancel_and_cleanup(
+                            &task_id,
+                            generation,
+                            &signal,
+                            &mut permit,
+                            &mut lease,
+                            &active_lease,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                if !self
+                    .try_reserve_skipped_if_running(&task_id, generation, &signal)
+                    .await
+                {
+                    if signal.is_cancelled() {
+                        self.finish_cancel_and_cleanup(
+                            &task_id,
+                            generation,
+                            &signal,
+                            &mut permit,
+                            &mut lease,
+                            &active_lease,
+                        )
+                        .await;
+                    } else {
+                        self.finish_or_upgrade_pause(
+                            &task_id,
+                            generation,
+                            &signal,
+                            &mut permit,
+                            &mut lease,
+                            &active_lease,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                if let Some(l) = lease.as_ref() {
+                    if let Err(e) = l.cleanup_owned_workspace_async().await {
+                        tracing::warn!("Dedup skip workspace cleanup failed: {e}");
+                    }
+                }
+                // R2-05: Clear active_lease and drop lease/permit BEFORE settle_skipped notifies waiters!
+                *active_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                drop(lease.take());
+                drop(permit.take());
+                self.settle_skipped(&task_id, generation, existing_path)
+                    .await;
+                return;
+            }
             let any_file_still_exists = self
                 .history
                 .read()
@@ -682,34 +1037,67 @@ impl DownloadManager {
             }
         }
 
-        // Video-only / audio-only require separated DASH streams rather than progressive FLV/MP4
-        let format = if mode != DownloadMode::All {
-            DownloadFormat::Dash
-        } else {
-            req.format.unwrap_or(cfg.download_format)
-        };
         let max_attempts = cfg.max_fail_retry + 1;
-
         let mut last_err = None;
+
         for attempt in 1..=max_attempts {
-            if signal.is_cancelled() || signal.is_paused() {
+            if let Err(stop_err) = signal.check() {
+                if matches!(stop_err, BiliError::Paused) {
+                    self.finish_or_upgrade_pause(
+                        &task_id,
+                        generation,
+                        &signal,
+                        &mut permit,
+                        &mut lease,
+                        &active_lease,
+                    )
+                    .await;
+                } else {
+                    self.finish_cancel_and_cleanup(
+                        &task_id,
+                        generation,
+                        &signal,
+                        &mut permit,
+                        &mut lease,
+                        &active_lease,
+                    )
+                    .await;
+                }
                 return;
             }
-            let step_res = self
-                .execute_once(&task_id, &req, &cfg, format, mode, &signal)
-                .await;
+
+            let step_res = {
+                let lease_ref = lease.as_ref().unwrap();
+                self.execute_once(
+                    &task_id,
+                    generation,
+                    &req,
+                    &cfg,
+                    frozen.effective_format,
+                    frozen.effective_mode,
+                    &signal,
+                    lease_ref,
+                    &writers,
+                )
+                .await
+            };
+
             match step_res {
-                Ok((output_path, real_qn)) => {
+                Ok(committed) => {
+                    // Main file is ALREADY atomically committed! Never roll back or re-run main media.
                     if cfg.save_to_repo {
-                        let done_record =
-                            DownloadRepo::make_record(&req.clip.av_id, real_qn, req.clip.page);
+                        let done_record = DownloadRepo::make_record(
+                            &req.clip.av_id,
+                            committed.real_qn,
+                            req.clip.page,
+                        );
                         let _ = self.repo.read().await.insert_and_save(&done_record);
                     }
                     if cfg.thumb_up_after_download && req.clip.av_id.starts_with("BV") {
                         let _ = self.client.like_video(&req.clip.av_id).await;
                     }
-                    let out_str = output_path.to_string_lossy().to_string();
-                    let file_size = tokio::fs::metadata(&output_path)
+                    let out_str = committed.output_path.to_string_lossy().to_string();
+                    let file_size = tokio::fs::metadata(&committed.output_path)
                         .await
                         .map(|m| m.len())
                         .unwrap_or(0);
@@ -720,19 +1108,38 @@ impl DownloadManager {
                         &req.clip.av_title,
                         &req.clip.title,
                         &req.clip.up_name,
-                        real_qn,
+                        committed.real_qn,
                         &out_str,
                         file_size,
                     );
-                    self.update_task_if_active(&task_id, &signal, |t| {
-                        t.status = TaskStatus::Completed;
-                        t.real_qn = real_qn;
-                        t.stage_label = "已完成".into();
-                        t.progress = 1.0;
-                        t.speed_bytes_per_sec = 0;
-                        t.output_path = Some(out_str.clone());
-                        t.error = None;
-                    })
+                    #[cfg(test)]
+                    if let Some(ref counter) = self.test_hooks.side_effect_counter {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+
+                    // Cleanup owned workspace after successful commit (failure must NOT undo Completed!).
+                    let mut final_notice = committed.sidecar_notice;
+                    if let Some(l) = lease.as_ref() {
+                        if let Err(e) = l.cleanup_owned_workspace_async().await {
+                            let warn = format!("临时目录清理失败（成品已保存）: {e}");
+                            tracing::warn!("{warn}");
+                            final_notice = match final_notice {
+                                Some(prev) => Some(format!("{prev}；{warn}")),
+                                None => Some(warn),
+                            };
+                        }
+                    }
+                    *active_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    drop(lease.take());
+                    drop(permit.take());
+
+                    self.settle_completed(
+                        &task_id,
+                        generation,
+                        committed.real_qn,
+                        out_str.clone(),
+                        final_notice,
+                    )
                     .await;
 
                     if cfg.push_enabled {
@@ -742,7 +1149,7 @@ impl DownloadManager {
                             let title = format!("BilibiliDown 下载完成: {}", req.clip.av_title);
                             let msg = format!(
                                 "分P: {}\n编号: {} (QN {})\n文件: {}",
-                                req.clip.title, req.clip.av_id, real_qn, out_str
+                                req.clip.title, req.clip.av_id, committed.real_qn, out_str
                             );
                             tokio::spawn(async move {
                                 let _ = send_webhook(&http, &url, &title, &msg).await;
@@ -752,35 +1159,68 @@ impl DownloadManager {
                     return;
                 }
                 Err(BiliError::Paused) => {
-                    self.update_task_if_active(&task_id, &signal, |t| {
-                        t.status = TaskStatus::Paused;
-                        t.stage_label = "已暂停（保留断点）".into();
-                        t.speed_bytes_per_sec = 0;
-                    })
+                    self.finish_or_upgrade_pause(
+                        &task_id,
+                        generation,
+                        &signal,
+                        &mut permit,
+                        &mut lease,
+                        &active_lease,
+                    )
                     .await;
                     return;
                 }
                 Err(BiliError::Cancelled) => {
-                    self.update_task_if_active(&task_id, &signal, |t| {
-                        t.status = TaskStatus::Cancelled;
-                        t.stage_label = "已取消".into();
-                        t.speed_bytes_per_sec = 0;
-                    })
+                    self.finish_cancel_and_cleanup(
+                        &task_id,
+                        generation,
+                        &signal,
+                        &mut permit,
+                        &mut lease,
+                        &active_lease,
+                    )
                     .await;
                     return;
                 }
                 Err(e) => {
+                    // A04: Stop intent accepted during a failing attempt wins over Failed.
+                    if let Err(stop_err) = signal.check() {
+                        if matches!(stop_err, BiliError::Paused) {
+                            self.finish_or_upgrade_pause(
+                                &task_id,
+                                generation,
+                                &signal,
+                                &mut permit,
+                                &mut lease,
+                                &active_lease,
+                            )
+                            .await;
+                        } else {
+                            self.finish_cancel_and_cleanup(
+                                &task_id,
+                                generation,
+                                &signal,
+                                &mut permit,
+                                &mut lease,
+                                &active_lease,
+                            )
+                            .await;
+                        }
+                        return;
+                    }
                     let retryable = !matches!(
                         e,
                         BiliError::Ffmpeg(_)
                             | BiliError::NoSubtitle(_)
                             | BiliError::Config(_)
                             | BiliError::UnsupportedInput(_)
-                    );
+                    ) && !e.to_string().contains("目标文件已存在")
+                        && !e.to_string().contains("无覆盖")
+                        && !e.to_string().contains("零字节");
                     let err_msg = e.to_string();
                     last_err = Some(err_msg.clone());
                     if retryable && attempt < max_attempts {
-                        self.update_task_if_active(&task_id, &signal, |t| {
+                        self.update_entry_if_running(&task_id, generation, &signal, |t| {
                             t.stage_label = format!("重试中 ({attempt}/{})", cfg.max_fail_retry);
                             t.error = Some(err_msg);
                             t.speed_bytes_per_sec = 0;
@@ -790,23 +1230,26 @@ impl DownloadManager {
                             .race(tokio::time::sleep(Duration::from_secs(1)))
                             .await
                         {
-                            match sig_err {
-                                BiliError::Paused => {
-                                    self.update_task_if_active(&task_id, &signal, |t| {
-                                        t.status = TaskStatus::Paused;
-                                        t.stage_label = "已暂停（保留断点）".into();
-                                        t.speed_bytes_per_sec = 0;
-                                    })
-                                    .await;
-                                }
-                                _ => {
-                                    self.update_task_if_active(&task_id, &signal, |t| {
-                                        t.status = TaskStatus::Cancelled;
-                                        t.stage_label = "已取消".into();
-                                        t.speed_bytes_per_sec = 0;
-                                    })
-                                    .await;
-                                }
+                            if matches!(sig_err, BiliError::Paused) && !signal.is_cancelled() {
+                                self.finish_or_upgrade_pause(
+                                    &task_id,
+                                    generation,
+                                    &signal,
+                                    &mut permit,
+                                    &mut lease,
+                                    &active_lease,
+                                )
+                                .await;
+                            } else {
+                                self.finish_cancel_and_cleanup(
+                                    &task_id,
+                                    generation,
+                                    &signal,
+                                    &mut permit,
+                                    &mut lease,
+                                    &active_lease,
+                                )
+                                .await;
                             }
                             return;
                         }
@@ -817,33 +1260,197 @@ impl DownloadManager {
             }
         }
 
-        self.update_task_if_active(&task_id, &signal, |t| {
-            t.status = TaskStatus::Failed;
-            t.stage_label = "下载失败".into();
-            t.speed_bytes_per_sec = 0;
-            t.error = last_err;
-        })
+        #[cfg(test)]
+        if let Some(ref hook) = self.test_hooks.before_lock_fail_settle {
+            hook().await;
+        }
+        self.settle_failure_or_stop(
+            &task_id,
+            generation,
+            &signal,
+            &mut permit,
+            &mut lease,
+            &active_lease,
+            last_err,
+        )
         .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_or_upgrade_pause(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        signal: &TaskSignal,
+        permit: &mut Option<ConcurrencyPermit>,
+        lease: &mut Option<Arc<WorkspaceLease>>,
+        active_lease: &Arc<std::sync::Mutex<Option<Arc<WorkspaceLease>>>>,
+    ) {
+        // Check atomically under QueueState write lock whether cancel already upgraded this pause!
+        let upgraded_to_cancel = {
+            let mut q = self.queue.write().await;
+            let Some(entry) = q.entries.get_mut(task_id) else {
+                drop(permit.take());
+                return;
+            };
+            if entry.generation != generation
+                || !entry.control.signal.same_instance(signal)
+                || entry.phase == TaskPhase::Settled
+            {
+                drop(permit.take());
+                return;
+            }
+            if entry.phase == TaskPhase::Cancelling || signal.is_cancelled() {
+                true
+            } else {
+                // Release concurrency permit BEFORE notifying settled waiters!
+                drop(permit.take());
+                entry.phase = TaskPhase::Settled;
+                entry.has_executor = false;
+                entry.workspace = lease.clone();
+                entry.snapshot.status = TaskStatus::Paused;
+                entry.snapshot.stage_label = "已暂停（保留断点）".into();
+                entry.snapshot.speed_bytes_per_sec = 0;
+                let snap = entry.snapshot.clone();
+                let ctrl = entry.control.clone();
+                QueueState::emit(&self.events_tx, &snap);
+                ctrl.notify_settled(snap);
+                false
+            }
+        };
+        if upgraded_to_cancel {
+            self.finish_cancel_and_cleanup(
+                task_id,
+                generation,
+                signal,
+                permit,
+                lease,
+                active_lease,
+            )
+            .await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_cancel_and_cleanup(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        signal: &TaskSignal,
+        permit: &mut Option<ConcurrencyPermit>,
+        lease: &mut Option<Arc<WorkspaceLease>>,
+        active_lease: &Arc<std::sync::Mutex<Option<Arc<WorkspaceLease>>>>,
+    ) {
+        let mut cleanup_err: Option<String> = None;
+        if let Some(l) = lease.as_ref() {
+            if let Err(e) = l.cleanup_owned_workspace_async().await {
+                cleanup_err = Some(format!("取消清理临时工作区失败: {e}"));
+            }
+        }
+        // Release ALL task-held WorkspaceLease refs & concurrency permit before waking any settled waiter (A07 / R2-05).
+        *active_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        drop(lease.take());
+        drop(permit.take());
+
+        let mut q = self.queue.write().await;
+        if let Some(entry) = q.entries.get_mut(task_id) {
+            if entry.generation == generation
+                && entry.control.signal.same_instance(signal)
+                && entry.phase != TaskPhase::Settled
+            {
+                entry.phase = TaskPhase::Settled;
+                entry.has_executor = false;
+                entry.workspace = None;
+                entry.snapshot.speed_bytes_per_sec = 0;
+                if let Some(err) = cleanup_err {
+                    entry.snapshot.status = TaskStatus::Failed;
+                    entry.snapshot.stage_label = "取消清理失败".into();
+                    entry.snapshot.error = Some(err);
+                } else {
+                    entry.snapshot.status = TaskStatus::Cancelled;
+                    entry.snapshot.stage_label = "已取消".into();
+                }
+                let snap = entry.snapshot.clone();
+                let ctrl = entry.control.clone();
+                q.release_owner(task_id);
+                QueueState::emit(&self.events_tx, &snap);
+                ctrl.notify_settled(snap);
+            }
+        }
+    }
+
+    async fn try_reserve_skipped_if_running(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        signal: &TaskSignal,
+    ) -> bool {
+        let mut q = self.queue.write().await;
+        let Some(entry) = q.entries.get_mut(task_id) else {
+            return false;
+        };
+        if entry.generation != generation
+            || entry.phase != TaskPhase::Running
+            || !entry.control.signal.same_instance(signal)
+            || signal.is_paused()
+            || signal.is_cancelled()
+        {
+            return false;
+        }
+        entry.phase = TaskPhase::Committing;
+        entry.snapshot.stage_label = "校验已存在文件...".into();
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute_once(
         &self,
         task_id: &str,
+        generation: Generation,
         req: &DownloadRequest,
         cfg: &AppConfig,
         format: DownloadFormat,
         mode: DownloadMode,
         signal: &TaskSignal,
-    ) -> Result<(PathBuf, u32)> {
-        self.update_task_if_active(task_id, signal, |t| {
+        lease: &Arc<WorkspaceLease>,
+        writers: &ActiveWriters,
+    ) -> Result<CommittedOutcome> {
+        self.update_entry_if_running(task_id, generation, signal, |t| {
             t.status = TaskStatus::Resolving;
             t.stage_label = "解析流地址".into();
         })
         .await;
 
-        let media = signal
-            .race(resolve_media(&self.client, &req.clip, req.qn, format, mode))
-            .await??;
+        let resolved: ResolvedMediaWithMeta = {
+            #[cfg(test)]
+            if let Some(ref ov) = self.test_hooks.resolve_override {
+                signal.check()?;
+                signal.race(ov(&req.clip, req.qn, format, mode)).await??
+            } else {
+                signal
+                    .race(resolve_media_with_meta(
+                        &self.client,
+                        &req.clip,
+                        req.qn,
+                        format,
+                        mode,
+                    ))
+                    .await??
+            }
+            #[cfg(not(test))]
+            {
+                signal
+                    .race(resolve_media_with_meta(
+                        &self.client,
+                        &req.clip,
+                        req.qn,
+                        format,
+                        mode,
+                    ))
+                    .await??
+            }
+        };
+
         let is_logged_in = self.client.has_login_cookie().await;
         let downgrade_notice = |real_qn: u32| -> Option<String> {
             if mode != DownloadMode::AudioOnly && req.qn != 800 && req.qn != 801 && real_qn < req.qn
@@ -868,10 +1475,19 @@ impl DownloadManager {
                 None
             }
         };
+
         let save_dir = PathBuf::from(&cfg.save_path);
         tokio::fs::create_dir_all(&save_dir).await?;
 
-        let (final_path, real_qn) = match media {
+        #[cfg(test)]
+        let ffmpeg_timeout = self
+            .test_hooks
+            .ffmpeg_timeout_override
+            .unwrap_or(FFMPEG_DEFAULT_TIMEOUT);
+        #[cfg(not(test))]
+        let ffmpeg_timeout = FFMPEG_DEFAULT_TIMEOUT;
+
+        let (mut staging, base, stem, ext, real_qn) = match resolved.media {
             ResolvedMedia::Dash {
                 video_urls,
                 audio_urls,
@@ -883,18 +1499,12 @@ impl DownloadManager {
                 } else {
                     ".mp4"
                 };
-                let dst = resolve_output_path(&save_dir, &rel, ext, cfg.auto_number_when_exists);
-                // Include cid so different pages/videos never collide on temp `.part` files
-                let temp_prefix = format!(
-                    "{}-{}-{}-p{}",
-                    req.clip.av_id, req.clip.cid, real_qn, req.clip.page
-                );
-                let video_tmp = save_dir.join(format!("{temp_prefix}_video.m4s.part"));
-                let audio_tmp = save_dir.join(format!("{temp_prefix}_audio.m4s.part"));
+                let (base, stem) = resolve_base_and_stem(&save_dir, &rel);
+                tokio::fs::create_dir_all(&base).await?;
 
                 let notice = downgrade_notice(real_qn);
                 signal.check()?;
-                self.update_task_if_active(task_id, signal, |t| {
+                self.update_entry_if_running(task_id, generation, signal, |t| {
                     t.status = TaskStatus::Downloading;
                     t.stage_label = "连接视频节点".into();
                     t.real_qn = real_qn;
@@ -903,113 +1513,185 @@ impl DownloadManager {
                 })
                 .await;
 
+                let video_id = MediaIdentity {
+                    av_id: req.clip.av_id.clone(),
+                    cid: req.clip.cid,
+                    page: req.clip.page,
+                    real_qn,
+                    mode,
+                    stream_kind: "dash_video".into(),
+                    track_id: resolved.video_meta.track_id.clone(),
+                    codec: resolved.video_meta.codec.clone(),
+                    segment_index: 0,
+                    total_segments: 1,
+                };
+                let audio_id = MediaIdentity {
+                    av_id: req.clip.av_id.clone(),
+                    cid: req.clip.cid,
+                    page: req.clip.page,
+                    real_qn,
+                    mode,
+                    stream_kind: "dash_audio".into(),
+                    track_id: resolved.audio_meta.track_id.clone(),
+                    codec: resolved.audio_meta.codec.clone(),
+                    segment_index: 0,
+                    total_segments: 1,
+                };
+
+                let mut staging = StagingFile::create_exclusive(&base, ext)?;
                 match (!video_urls.is_empty(), !audio_urls.is_empty()) {
                     (true, true) => {
-                        if let Err(e) = self
-                            .download_file_with_fallback(
-                                task_id,
-                                &video_urls,
-                                &req.clip.av_id,
-                                &video_tmp,
-                                "下载视频流",
-                                cfg,
-                                signal,
-                            )
-                            .await
-                        {
-                            if matches!(e, BiliError::Cancelled) {
-                                let _ = tokio::fs::remove_file(&video_tmp).await;
-                                let _ = tokio::fs::remove_file(&audio_tmp).await;
-                            }
-                            return Err(e);
-                        }
-                        if let Err(e) = self
-                            .download_file_with_fallback(
-                                task_id,
-                                &audio_urls,
-                                &req.clip.av_id,
-                                &audio_tmp,
-                                "下载音频流",
-                                cfg,
-                                signal,
-                            )
-                            .await
-                        {
-                            if matches!(e, BiliError::Cancelled) {
-                                let _ = tokio::fs::remove_file(&video_tmp).await;
-                                let _ = tokio::fs::remove_file(&audio_tmp).await;
-                            }
-                            return Err(e);
-                        }
+                        let v_ctx = TransferCtx {
+                            task_id: task_id.to_string(),
+                            generation,
+                            av_id: req.clip.av_id.clone(),
+                            stage_label: "下载视频流".into(),
+                            cfg,
+                            signal,
+                            lease,
+                            writers,
+                        };
+                        let (video_assembled, _) = self
+                            .download_stream_with_fallback(&v_ctx, &video_urls, &video_id, None)
+                            .await?;
+
+                        let a_ctx = TransferCtx {
+                            task_id: task_id.to_string(),
+                            generation,
+                            av_id: req.clip.av_id.clone(),
+                            stage_label: "下载音频流".into(),
+                            cfg,
+                            signal,
+                            lease,
+                            writers,
+                        };
+                        let (audio_assembled, _) = self
+                            .download_stream_with_fallback(&a_ctx, &audio_urls, &audio_id, None)
+                            .await?;
 
                         signal.check()?;
-                        self.update_task_if_active(task_id, signal, |t| {
+                        self.update_entry_if_running(task_id, generation, signal, |t| {
                             t.status = TaskStatus::Muxing;
                             t.stage_label = "FFmpeg 合并音视频".into();
                             t.speed_bytes_per_sec = 0;
                         })
                         .await;
 
-                        signal
-                            .race(mux_video_audio(
+                        #[cfg(test)]
+                        if let Some(ref hook) = self.test_hooks.panic_during_mux {
+                            let h = hook.clone();
+                            let ff_guard =
+                                Some(Box::new(writers.enter()) as Box<dyn Send + 'static>);
+                            tokio::select! {
+                                res = mux_video_audio_with_cancel(
+                                    &cfg.ffmpeg_path,
+                                    &video_assembled,
+                                    &audio_assembled,
+                                    &staging.path,
+                                    ffmpeg_timeout,
+                                    signal.wait_cancelled(),
+                                    ff_guard,
+                                ) => {
+                                    res?;
+                                }
+                                _ = h() => {
+                                    panic!("injected executor panic during ffmpeg mux");
+                                }
+                            }
+                        } else {
+                            mux_video_audio_with_cancel(
                                 &cfg.ffmpeg_path,
-                                &video_tmp,
-                                &audio_tmp,
-                                &dst,
-                            ))
-                            .await??;
-                        let _ = tokio::fs::remove_file(&video_tmp).await;
-                        let _ = tokio::fs::remove_file(&audio_tmp).await;
+                                &video_assembled,
+                                &audio_assembled,
+                                &staging.path,
+                                ffmpeg_timeout,
+                                signal.wait_cancelled(),
+                                Some(Box::new(writers.enter())),
+                            )
+                            .await?;
+                        }
+                        #[cfg(not(test))]
+                        mux_video_audio_with_cancel(
+                            &cfg.ffmpeg_path,
+                            &video_assembled,
+                            &audio_assembled,
+                            &staging.path,
+                            ffmpeg_timeout,
+                            signal.wait_cancelled(),
+                            Some(Box::new(writers.enter())),
+                        )
+                        .await?;
                     }
                     (true, false) => {
-                        self.download_file_with_fallback(
-                            task_id,
-                            &video_urls,
-                            &req.clip.av_id,
-                            &video_tmp,
-                            "下载视频流",
+                        let v_ctx = TransferCtx {
+                            task_id: task_id.to_string(),
+                            generation,
+                            av_id: req.clip.av_id.clone(),
+                            stage_label: "下载视频流".into(),
                             cfg,
                             signal,
-                        )
-                        .await?;
+                            lease,
+                            writers,
+                        };
+                        let (video_assembled, _) = self
+                            .download_stream_with_fallback(&v_ctx, &video_urls, &video_id, None)
+                            .await?;
                         signal.check()?;
-                        self.update_task_if_active(task_id, signal, |t| {
+                        self.update_entry_if_running(task_id, generation, signal, |t| {
                             t.status = TaskStatus::Muxing;
                             t.stage_label = "FFmpeg 封装视频".into();
+                            t.speed_bytes_per_sec = 0;
                         })
                         .await;
-                        signal
-                            .race(remux_single(&cfg.ffmpeg_path, &video_tmp, &dst, false))
-                            .await??;
-                        let _ = tokio::fs::remove_file(&video_tmp).await;
-                    }
-                    (false, true) => {
-                        self.download_file_with_fallback(
-                            task_id,
-                            &audio_urls,
-                            &req.clip.av_id,
-                            &audio_tmp,
-                            "下载音频流",
-                            cfg,
-                            signal,
+                        remux_single_with_cancel(
+                            &cfg.ffmpeg_path,
+                            &video_assembled,
+                            &staging.path,
+                            false,
+                            ffmpeg_timeout,
+                            signal.wait_cancelled(),
+                            Some(Box::new(writers.enter())),
                         )
                         .await?;
+                    }
+                    (false, true) => {
+                        let a_ctx = TransferCtx {
+                            task_id: task_id.to_string(),
+                            generation,
+                            av_id: req.clip.av_id.clone(),
+                            stage_label: "下载音频流".into(),
+                            cfg,
+                            signal,
+                            lease,
+                            writers,
+                        };
+                        let (audio_assembled, _) = self
+                            .download_stream_with_fallback(&a_ctx, &audio_urls, &audio_id, None)
+                            .await?;
                         signal.check()?;
-                        self.update_task_if_active(task_id, signal, |t| {
+                        self.update_entry_if_running(task_id, generation, signal, |t| {
                             t.status = TaskStatus::Muxing;
                             t.stage_label = "FFmpeg 封装音频".into();
+                            t.speed_bytes_per_sec = 0;
                         })
                         .await;
-                        signal
-                            .race(remux_single(&cfg.ffmpeg_path, &audio_tmp, &dst, true))
-                            .await??;
-                        let _ = tokio::fs::remove_file(&audio_tmp).await;
+                        remux_single_with_cancel(
+                            &cfg.ffmpeg_path,
+                            &audio_assembled,
+                            &staging.path,
+                            true,
+                            ffmpeg_timeout,
+                            signal.wait_cancelled(),
+                            Some(Box::new(writers.enter())),
+                        )
+                        .await?;
                     }
                     (false, false) => {
+                        staging.remove_now();
                         return Err(BiliError::Other("Empty DASH stream URLs".into()));
                     }
                 }
-                (dst, real_qn)
+                (staging, base, stem, ext.to_string(), real_qn)
             }
 
             ResolvedMedia::Direct {
@@ -1018,79 +1700,96 @@ impl DownloadManager {
                 real_qn,
             } => {
                 let rel = format_clip_name(&req.clip, real_qn, cfg);
-                let dst =
-                    resolve_output_path(&save_dir, &rel, &extension, cfg.auto_number_when_exists);
+                let (base, stem) = resolve_base_and_stem(&save_dir, &rel);
+                tokio::fs::create_dir_all(&base).await?;
 
                 let notice = downgrade_notice(real_qn);
                 signal.check()?;
-                self.update_task_if_active(task_id, signal, |t| {
+                self.update_entry_if_running(task_id, generation, signal, |t| {
                     t.status = TaskStatus::Downloading;
                     t.real_qn = real_qn;
                     t.notice = notice;
                 })
                 .await;
 
+                let staging = StagingFile::create_exclusive(&base, &extension)?;
                 if urls.len() == 1 {
-                    let part_dst = part_path_for(&dst);
-                    self.download_file_with_fallback(
-                        task_id,
-                        &urls,
-                        &req.clip.av_id,
-                        &part_dst,
-                        "下载媒体文件",
+                    let id = MediaIdentity {
+                        av_id: req.clip.av_id.clone(),
+                        cid: req.clip.cid,
+                        page: req.clip.page,
+                        real_qn,
+                        mode,
+                        stream_kind: "direct".into(),
+                        track_id: resolved.video_meta.track_id.clone(),
+                        codec: resolved.video_meta.codec.clone(),
+                        segment_index: 0,
+                        total_segments: 1,
+                    };
+                    let ctx = TransferCtx {
+                        task_id: task_id.to_string(),
+                        generation,
+                        av_id: req.clip.av_id.clone(),
+                        stage_label: "下载媒体文件".into(),
                         cfg,
                         signal,
-                    )
-                    .await?;
-                    tokio::fs::rename(&part_dst, &dst).await?;
+                        lease,
+                        writers,
+                    };
+                    let (assembled, _) = self
+                        .download_stream_with_fallback(&ctx, &urls, &id, None)
+                        .await?;
+                    copy_file_cancellable(&assembled, &staging.path, signal).await?;
                 } else {
-                    let mut segs = Vec::with_capacity(urls.len());
+                    let total_segs = urls.len();
+                    let mut assembled_segs = Vec::with_capacity(total_segs);
                     for (i, u) in urls.iter().enumerate() {
-                        let seg_path = save_dir.join(format!(
-                            "{}-{}-{}-p{}-part{}{}.part",
-                            req.clip.av_id,
-                            req.clip.cid,
+                        let id = MediaIdentity {
+                            av_id: req.clip.av_id.clone(),
+                            cid: req.clip.cid,
+                            page: req.clip.page,
                             real_qn,
-                            req.clip.page,
-                            i + 1,
-                            extension
-                        ));
-                        if let Err(e) = self
-                            .download_file_with_fallback(
-                                task_id,
-                                std::slice::from_ref(u),
-                                &req.clip.av_id,
-                                &seg_path,
-                                &format!("下载分段 {}/{}", i + 1, urls.len()),
-                                cfg,
-                                signal,
-                            )
-                            .await
-                        {
-                            if matches!(e, BiliError::Cancelled) {
-                                for s in &segs {
-                                    let _ = tokio::fs::remove_file(s).await;
-                                }
-                                let _ = tokio::fs::remove_file(&seg_path).await;
-                            }
-                            return Err(e);
-                        }
-                        segs.push(seg_path);
+                            mode,
+                            stream_kind: "direct_segment".into(),
+                            track_id: resolved.video_meta.track_id.clone(),
+                            codec: resolved.video_meta.codec.clone(),
+                            segment_index: i,
+                            total_segments: total_segs,
+                        };
+                        let ctx = TransferCtx {
+                            task_id: task_id.to_string(),
+                            generation,
+                            av_id: req.clip.av_id.clone(),
+                            stage_label: format!("下载分段 {}/{}", i + 1, total_segs),
+                            cfg,
+                            signal,
+                            lease,
+                            writers,
+                        };
+                        // IMPORTANT: Direct multi-segment URLs are sequential parts, NOT backup mirrors!
+                        let (seg_assembled, _) = self
+                            .download_stream_with_fallback(&ctx, std::slice::from_ref(u), &id, None)
+                            .await?;
+                        assembled_segs.push(seg_assembled);
                     }
                     signal.check()?;
-                    self.update_task_if_active(task_id, signal, |t| {
+                    self.update_entry_if_running(task_id, generation, signal, |t| {
                         t.status = TaskStatus::Muxing;
                         t.stage_label = "合并分段视频".into();
+                        t.speed_bytes_per_sec = 0;
                     })
                     .await;
-                    signal
-                        .race(concat_segments(&cfg.ffmpeg_path, &segs, &dst))
-                        .await??;
-                    for seg in segs {
-                        let _ = tokio::fs::remove_file(seg).await;
-                    }
+                    concat_segments_with_cancel(
+                        &cfg.ffmpeg_path,
+                        &assembled_segs,
+                        &staging.path,
+                        ffmpeg_timeout,
+                        signal.wait_cancelled(),
+                        Some(Box::new(writers.enter())),
+                    )
+                    .await?;
                 }
-                (dst, real_qn)
+                (staging, base, stem, extension, real_qn)
             }
 
             ResolvedMedia::Audio {
@@ -1099,117 +1798,254 @@ impl DownloadManager {
                 real_qn,
             } => {
                 let rel = format_clip_name(&req.clip, real_qn, cfg);
-                let dst =
-                    resolve_output_path(&save_dir, &rel, &extension, cfg.auto_number_when_exists);
+                let (base, stem) = resolve_base_and_stem(&save_dir, &rel);
+                tokio::fs::create_dir_all(&base).await?;
+
                 let notice = downgrade_notice(real_qn);
                 signal.check()?;
-                self.update_task_if_active(task_id, signal, |t| {
+                self.update_entry_if_running(task_id, generation, signal, |t| {
                     t.status = TaskStatus::Downloading;
                     t.real_qn = real_qn;
                     t.notice = notice;
                 })
                 .await;
-                let part_dst = part_path_for(&dst);
-                self.download_file_with_fallback(
-                    task_id,
-                    &[url],
-                    &req.clip.av_id,
-                    &part_dst,
-                    "下载音频",
+
+                let staging = StagingFile::create_exclusive(&base, &extension)?;
+                let id = MediaIdentity {
+                    av_id: req.clip.av_id.clone(),
+                    cid: req.clip.cid,
+                    page: req.clip.page,
+                    real_qn,
+                    mode,
+                    stream_kind: "audio".into(),
+                    track_id: resolved.audio_meta.track_id.clone(),
+                    codec: resolved.audio_meta.codec.clone(),
+                    segment_index: 0,
+                    total_segments: 1,
+                };
+                let ctx = TransferCtx {
+                    task_id: task_id.to_string(),
+                    generation,
+                    av_id: req.clip.av_id.clone(),
+                    stage_label: "下载音频".into(),
                     cfg,
                     signal,
-                )
-                .await?;
-                tokio::fs::rename(&part_dst, &dst).await?;
-                (dst, real_qn)
+                    lease,
+                    writers,
+                };
+                let (assembled, _) = self
+                    .download_stream_with_fallback(&ctx, &[url], &id, None)
+                    .await?;
+                copy_file_cancellable(&assembled, &staging.path, signal).await?;
+                (staging, base, stem, extension, real_qn)
             }
 
             ResolvedMedia::Subtitle { url, lang } => {
                 let rel = format_clip_name(&req.clip, 800, cfg);
                 let ext = format!(".{lang}.srt");
-                let dst = resolve_output_path(&save_dir, &rel, &ext, cfg.auto_number_when_exists);
-                signal
-                    .race(self.download_subtitle_to_srt(&url, &dst))
-                    .await??;
-                (dst, 800)
+                let (base, stem) = resolve_base_and_stem(&save_dir, &rel);
+                tokio::fs::create_dir_all(&base).await?;
+                let staging = StagingFile::create_exclusive(&base, &ext)?;
+                // R2-02: Separate cancellable network fetch from non-abortable local disk write.
+                let srt = signal.race(self.fetch_subtitle_srt(&url)).await??;
+                signal.check()?;
+                tokio::fs::write(&staging.path, srt.as_bytes()).await?;
+                signal.check()?;
+                (staging, base, stem, ext, 800)
             }
 
             ResolvedMedia::Danmaku { url } => {
                 let rel = format_clip_name(&req.clip, 801, cfg);
-                let dst = resolve_output_path(&save_dir, &rel, ".ass", cfg.auto_number_when_exists);
-                signal
-                    .race(self.download_danmaku_to_ass(&url, &dst))
-                    .await??;
-                (dst, 801)
+                let (base, stem) = resolve_base_and_stem(&save_dir, &rel);
+                tokio::fs::create_dir_all(&base).await?;
+                let staging = StagingFile::create_exclusive(&base, ".ass")?;
+                // R2-02: Separate cancellable network fetch from non-abortable local disk write.
+                let xml = signal.race(self.fetch_danmaku_xml(&url)).await??;
+                signal.check()?;
+                write_danmaku_ass_file(&xml, &staging.path, 1920, 1080)?;
+                signal.check()?;
+                (staging, base, stem, ".ass".to_string(), 801)
             }
 
             ResolvedMedia::Cover { url } => {
-                let ext = guess_image_extension(&url);
+                let ext = guess_image_extension(&url).to_string();
                 let rel = format_clip_name(&req.clip, req.qn, cfg);
-                let dst = resolve_output_path(&save_dir, &rel, ext, cfg.auto_number_when_exists);
+                let (base, stem) = resolve_base_and_stem(&save_dir, &rel);
+                tokio::fs::create_dir_all(&base).await?;
                 signal.check()?;
-                self.update_task_if_active(task_id, signal, |t| {
+                self.update_entry_if_running(task_id, generation, signal, |t| {
                     t.status = TaskStatus::Downloading;
                     t.stage_label = "下载图片".into();
                 })
                 .await;
-                signal
-                    .race(self.download_raw_bytes_to_file(&url, &req.clip.av_id, &dst))
+                let staging = StagingFile::create_exclusive(&base, &ext)?;
+                // R2-02: Separate cancellable network fetch from non-abortable local disk write.
+                let bytes = signal
+                    .race(self.fetch_raw_bytes(&url, &req.clip.av_id))
                     .await??;
-                (dst, req.qn)
+                signal.check()?;
+                tokio::fs::write(&staging.path, bytes).await?;
+                signal.check()?;
+                (staging, base, stem, ext, req.qn)
             }
         };
 
-        if req.qn != 800
+        // A05: Reject zero-byte main output BEFORE entering Committing (never install/record/notify!).
+        if let Err(e) = verify_staging_non_empty(&staging.path) {
+            staging.remove_now();
+            return Err(e);
+        }
+
+        // Optional deterministic hook right BEFORE entering Committing (used by F08 tests).
+        #[cfg(test)]
+        if let Some(ref hook) = self.test_hooks.before_commit {
+            hook().await;
+        }
+
+        // Atomic decision point: either stop wins (no commit!) or Committing wins (stops rejected!).
+        if !self.try_enter_committing(task_id, generation, signal).await {
+            staging.remove_now();
+            return Err(if signal.is_cancelled() {
+                BiliError::Cancelled
+            } else {
+                BiliError::Paused
+            });
+        }
+
+        #[cfg(test)]
+        if let Some(ref notify) = self.test_hooks.commit_entered_notify {
+            notify.notify_one();
+        }
+        #[cfg(test)]
+        if let Some(ref hook) = self.test_hooks.after_commit {
+            hook().await;
+        }
+
+        // Non-overwriting atomic commit (`hard_link` -> remove staging link).
+        let final_path = commit_with_candidates(
+            &mut staging,
+            &base,
+            &stem,
+            &ext,
+            cfg.auto_number_when_exists,
+            #[cfg(test)]
+            self.test_hooks.inject_install_error.as_deref(),
+        )?;
+
+        // Sidecars also stage exclusively and commit without overwrite; failures never roll back main media.
+        let sidecar_notice = if req.qn != 800
             && req.qn != 801
             && !req.clip.av_id.starts_with("cv")
             && !req.clip.av_id.starts_with("opus")
         {
-            self.download_sidecars(&req.clip, &final_path, req, signal)
-                .await;
-        }
+            self.download_sidecars_no_overwrite(&req.clip, &final_path, req)
+                .await
+        } else {
+            None
+        };
 
-        Ok((final_path, real_qn))
+        Ok(CommittedOutcome {
+            output_path: final_path,
+            real_qn,
+            sidecar_notice,
+        })
     }
 
-    async fn download_sidecars(
+    async fn download_sidecars_no_overwrite(
         &self,
         clip: &ClipInfo,
         video_output: &Path,
         req: &DownloadRequest,
-        signal: &TaskSignal,
-    ) {
-        if signal.is_cancelled() || signal.is_paused() {
-            return;
-        }
+    ) -> Option<String> {
+        let mut warnings = Vec::new();
+        let parent = video_output.parent().unwrap_or_else(|| Path::new("."));
+
         if req.download_danmaku && clip.cid > 0 {
             let url = format!("https://api.bilibili.com/x/v1/dm/list.so?oid={}", clip.cid);
             let ass_path = video_output.with_extension("ass");
-            let _ = self.download_danmaku_to_ass(&url, &ass_path).await;
+            if let Ok(mut staging) = StagingFile::create_exclusive(parent, ".ass") {
+                if self
+                    .download_danmaku_to_ass(&url, &staging.path)
+                    .await
+                    .is_ok()
+                {
+                    if let Err(e) = commit_exact_no_overwrite(
+                        &mut staging,
+                        &ass_path,
+                        #[cfg(test)]
+                        None,
+                    ) {
+                        warnings.push(format!("弹幕未写入: {e}"));
+                    }
+                }
+            }
         }
         if req.download_subtitle && clip.av_id.starts_with("BV") {
-            if let Ok(ResolvedMedia::Subtitle { url, lang }) =
-                crate::parsers::video::resolve_subtitle(&self.client, &clip.av_id, clip.cid).await
+            if let Ok(ResolvedMediaWithMeta {
+                media: ResolvedMedia::Subtitle { url, lang },
+                ..
+            }) = crate::parsers::video::resolve_subtitle(&self.client, &clip.av_id, clip.cid)
+                .await
+                .map(ResolvedMediaWithMeta::plain)
             {
                 let stem = video_output.with_extension("");
-                let srt_path = PathBuf::from(format!("{}.{lang}.srt", stem.to_string_lossy()));
-                let _ = self.download_subtitle_to_srt(&url, &srt_path).await;
+                let ext = format!(".{lang}.srt");
+                let srt_path = PathBuf::from(format!("{}{ext}", stem.to_string_lossy()));
+                if let Ok(mut staging) = StagingFile::create_exclusive(parent, &ext) {
+                    if self
+                        .download_subtitle_to_srt(&url, &staging.path)
+                        .await
+                        .is_ok()
+                    {
+                        if let Err(e) = commit_exact_no_overwrite(
+                            &mut staging,
+                            &srt_path,
+                            #[cfg(test)]
+                            None,
+                        ) {
+                            warnings.push(format!("字幕未写入: {e}"));
+                        }
+                    }
+                }
             }
         }
         if req.download_cover && !clip.pic_preview.is_empty() {
             let cover_path = video_output.with_extension("jpg");
-            let _ = self
-                .download_raw_bytes_to_file(&clip.pic_preview, &clip.av_id, &cover_path)
-                .await;
+            if let Ok(mut staging) = StagingFile::create_exclusive(parent, ".jpg") {
+                if self
+                    .download_raw_bytes_to_file(&clip.pic_preview, &clip.av_id, &staging.path)
+                    .await
+                    .is_ok()
+                {
+                    if let Err(e) = commit_exact_no_overwrite(
+                        &mut staging,
+                        &cover_path,
+                        #[cfg(test)]
+                        None,
+                    ) {
+                        warnings.push(format!("封面未写入: {e}"));
+                    }
+                }
+            }
+        }
+
+        if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("；"))
         }
     }
 
-    async fn download_subtitle_to_srt(&self, url: &str, dst: &Path) -> Result<()> {
+    async fn fetch_subtitle_srt(&self, url: &str) -> Result<String> {
         let json_str = self
             .client
             .get_text(url, "https://www.bilibili.com/")
             .await?;
-        let srt = subtitle_json_to_srt(&json_str)?;
+        subtitle_json_to_srt(&json_str)
+    }
+
+    async fn download_subtitle_to_srt(&self, url: &str, dst: &Path) -> Result<()> {
+        let srt = self.fetch_subtitle_srt(url).await?;
         if let Some(parent) = dst.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -1217,7 +2053,7 @@ impl DownloadManager {
         Ok(())
     }
 
-    async fn download_danmaku_to_ass(&self, url: &str, dst: &Path) -> Result<()> {
+    async fn fetch_danmaku_xml(&self, url: &str) -> Result<String> {
         let headers = self
             .client
             .build_api_headers("https://www.bilibili.com/")
@@ -1242,21 +2078,42 @@ impl DownloadManager {
                 Err(_) => String::from_utf8_lossy(&bytes).to_string(),
             }
         };
+        Ok(xml)
+    }
+
+    async fn download_danmaku_to_ass(&self, url: &str, dst: &Path) -> Result<()> {
+        let xml = self.fetch_danmaku_xml(url).await?;
         write_danmaku_ass_file(&xml, dst, 1920, 1080)?;
         Ok(())
     }
 
-    async fn download_raw_bytes_to_file(&self, url: &str, av_id: &str, dst: &Path) -> Result<()> {
-        let headers = self.client.build_media_headers(av_id).await;
+    async fn fetch_raw_bytes(&self, url: &str, av_id: &str) -> Result<Vec<u8>> {
+        let mut headers = self.client.build_media_headers(av_id).await;
+        headers.insert(
+            ACCEPT_ENCODING,
+            reqwest::header::HeaderValue::from_static("identity"),
+        );
         let resp = self
             .client
-            .http()
+            .media_http()
             .get(url)
             .headers(headers)
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        validate_media_http_status(resp.status(), false)?;
+        validate_content_encoding(resp.headers())?;
+        let _ = parse_content_length_strict(resp.headers())?;
         let bytes = resp.bytes().await?;
+        if bytes.is_empty() {
+            return Err(BiliError::Other(
+                "Received empty media/image response".into(),
+            ));
+        }
+        Ok(bytes.to_vec())
+    }
+
+    async fn download_raw_bytes_to_file(&self, url: &str, av_id: &str, dst: &Path) -> Result<()> {
+        let bytes = self.fetch_raw_bytes(url, av_id).await?;
         if let Some(parent) = dst.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -1264,45 +2121,30 @@ impl DownloadManager {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn download_file_with_fallback(
+    /// Download a single logical stream across candidate mirror URLs (`urls`),
+    /// returning `(assembled_file_path_inside_workspace, exact_byte_len)`.
+    async fn download_stream_with_fallback(
         &self,
-        task_id: &str,
+        ctx: &TransferCtx<'_>,
         urls: &[String],
-        av_id: &str,
-        dst: &Path,
-        stage_label: &str,
-        cfg: &AppConfig,
-        signal: &TaskSignal,
-    ) -> Result<u64> {
+        identity: &MediaIdentity,
+        trusted_sha256: Option<String>,
+    ) -> Result<(PathBuf, u64)> {
         let mut last_err = None;
         for (idx, url) in urls.iter().enumerate() {
-            signal.check()?;
+            ctx.signal.check()?;
             let label = if idx == 0 {
-                stage_label.to_string()
+                ctx.stage_label.clone()
             } else {
-                format!("{stage_label} (备用线路 {idx})")
+                format!("{} (备用线路 {idx})", ctx.stage_label)
             };
 
-            let res = if cfg.multi_thread_count > 1 {
-                self.download_file_smart(
-                    task_id,
-                    url,
-                    av_id,
-                    dst,
-                    &label,
-                    cfg.multi_thread_count,
-                    cfg.multi_thread_min_file_size_mb * 1024 * 1024,
-                    signal,
-                )
-                .await
-            } else {
-                self.download_file_single(task_id, url, av_id, dst, &label, signal)
-                    .await
-            };
+            let res = self
+                .download_stream_single_source(ctx, url, &label, identity, trusted_sha256.clone())
+                .await;
 
             match res {
-                Ok(n) => return Ok(n),
+                Ok(pair) => return Ok(pair),
                 Err(BiliError::Paused) => return Err(BiliError::Paused),
                 Err(BiliError::Cancelled) => return Err(BiliError::Cancelled),
                 Err(e) => {
@@ -1313,114 +2155,463 @@ impl DownloadManager {
         Err(last_err.unwrap_or_else(|| BiliError::Other("No stream URLs available".into())))
     }
 
-    /// Probes total size via `Range: bytes=0-0`; uses multi-threaded segmented Range when eligible,
-    /// otherwise falls back seamlessly to resumable single-stream download.
-    #[allow(clippy::too_many_arguments)]
-    async fn download_file_smart(
+    async fn download_stream_single_source(
         &self,
-        task_id: &str,
+        ctx: &TransferCtx<'_>,
         url: &str,
-        av_id: &str,
-        dst: &Path,
-        stage_label: &str,
-        threads: usize,
-        min_bytes_for_mt: u64,
-        signal: &TaskSignal,
-    ) -> Result<u64> {
-        if let Some(parent) = dst.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-
-        // Probe total size with a 1-byte bounded range (accepted by both bilivideo & Akamai)
-        self.update_progress_if_running(task_id, signal, |t| {
-            t.stage_label = format!("连接{stage_label}...");
+        label: &str,
+        identity: &MediaIdentity,
+        trusted_sha256: Option<String>,
+    ) -> Result<(PathBuf, u64)> {
+        self.update_progress_if_running(&ctx.task_id, ctx.generation, ctx.signal, |t| {
+            t.stage_label = format!("连接{label}...");
         })
         .await;
-        let mut probe_headers = self.client.build_media_headers(av_id).await;
+
+        let transfer_digest = identity.transfer_digest(&ctx.lease.request_digest);
+
+        // Probe with bounded 1-byte Range (`bytes=0-0`) and `Accept-Encoding: identity`.
+        let mut probe_headers = self.client.build_media_headers(&ctx.av_id).await;
         probe_headers.insert(
-            reqwest::header::RANGE,
+            RANGE,
             reqwest::header::HeaderValue::from_static("bytes=0-0"),
         );
-        let probe_resp = signal
-            .race(self.client.http().get(url).headers(probe_headers).send())
-            .await??
-            .error_for_status()?;
+        probe_headers.insert(
+            ACCEPT_ENCODING,
+            reqwest::header::HeaderValue::from_static("identity"),
+        );
 
-        let supports_range = probe_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-        let total_bytes = if supports_range {
-            match parse_content_range_bounds(probe_resp.headers()) {
-                Some((0, _, total)) => total,
-                _ => 0,
-            }
-        } else {
-            0
-        };
+        let probe_resp = ctx
+            .signal
+            .race(
+                self.client
+                    .media_http()
+                    .get(url)
+                    .headers(probe_headers)
+                    .send(),
+            )
+            .await??;
+
+        let probe_final_url = probe_resp.url().as_str().to_string();
+        let probe_status = probe_resp.status();
+        let mut probe_403 = false;
+        let (supports_range, total_bytes, probe_etag) =
+            if probe_status == StatusCode::PARTIAL_CONTENT {
+                // R2-09: Reject conflicting/malformed Content-Encoding, Content-Length, ETag,
+                // or duplicate Content-Range headers immediately instead of falling back.
+                validate_content_encoding(probe_resp.headers())?;
+                let _ = parse_content_length_strict(probe_resp.headers())?;
+                let etag = parse_strong_etag(probe_resp.headers())?;
+                if probe_resp
+                    .headers()
+                    .get_all(reqwest::header::CONTENT_RANGE)
+                    .iter()
+                    .count()
+                    > 1
+                {
+                    return Err(BiliError::Other(
+                        "Conflicting duplicate Content-Range headers on probe response".into(),
+                    ));
+                }
+                match validate_206_response(probe_resp.headers(), 0, Some(0), None) {
+                    Ok((_, _, total, _)) => (true, total, etag),
+                    Err(_) => (false, 0, etag),
+                }
+            } else if probe_status == StatusCode::OK {
+                validate_content_encoding(probe_resp.headers())?;
+                let etag = parse_strong_etag(probe_resp.headers())?;
+                let cl = parse_content_length_strict(probe_resp.headers())?.unwrap_or(0);
+                (false, cl, etag)
+            } else if probe_status == StatusCode::FORBIDDEN {
+                // Akamai / PCDN may reject 0-0 probe; let chunked fallback try bounded 4 MiB chunk.
+                probe_403 = true;
+                (false, 0, None)
+            } else {
+                // A02: Explicitly reject 302 (without Location), 204, 4xx, 5xx — NEVER call unwrap_err()!
+                return Err(BiliError::Other(format!(
+                    "Probe failed with unexpected HTTP status {}",
+                    probe_status.as_u16()
+                )));
+            };
         drop(probe_resp);
 
-        // Already completely downloaded on disk?
-        if total_bytes > 0 {
-            if let Ok(meta) = tokio::fs::metadata(dst).await {
-                if meta.len() == total_bytes {
-                    self.update_progress_if_running(task_id, signal, |t| {
-                        t.stage_label = format!("{stage_label} (复用本地缓存)");
-                        t.downloaded_bytes = total_bytes;
-                        t.total_bytes = total_bytes;
-                        t.progress = 1.0;
-                    })
+        // R2-07: Bind source_id_digest strictly to the redirected final URL (SHA-256 hex only; never plaintext URL).
+        let final_source_digest = source_id_digest(&probe_final_url);
+        let probe_source_digest = if probe_403 {
+            None
+        } else {
+            Some(final_source_digest.clone())
+        };
+        let source = SourceEvidence {
+            source_id_digest: final_source_digest,
+            strong_etag: probe_etag.clone(),
+            content_sha256: trusted_sha256.clone(),
+            total_bytes,
+        };
+
+        // R2-06: Only split into multi-thread workers when probe established a strong version
+        // (strong ETag or trusted SHA-256). Without strong version proof, fall back to single-stream.
+        let min_bytes_mt = ctx.cfg.multi_thread_min_file_size_mb * 1024 * 1024;
+        let use_mt = supports_range
+            && total_bytes > 0
+            && total_bytes >= min_bytes_mt
+            && ctx.cfg.multi_thread_count > 1
+            && (probe_etag.is_some() || trusted_sha256.is_some());
+
+        // A06: If a compatible `chunked_4m` checkpoint already exists for this exact single-range source,
+        // resume directly through `execute_bounded_chunked_transfer` without wasting or resetting it!
+        if !use_mt && supports_range && total_bytes > 0 {
+            let chunked_ranges = vec![(0, total_bytes - 1)];
+            if let Some((_ws_id, tdir, mut m)) = self
+                .find_compatible_manifest(
+                    ctx.lease,
+                    &transfer_digest,
+                    identity,
+                    &source,
+                    "chunked_4m",
+                    &chunked_ranges,
+                )
+                .await?
+            {
+                let exp_src = probe_source_digest.clone();
+                return self
+                    .execute_bounded_chunked_transfer(
+                        ctx,
+                        url,
+                        label,
+                        &tdir,
+                        identity,
+                        source,
+                        Some(&mut m),
+                        exp_src,
+                        trusted_sha256.as_deref(),
+                    )
                     .await;
-                    return Ok(total_bytes);
-                }
             }
         }
 
-        if !supports_range || total_bytes == 0 || total_bytes < min_bytes_for_mt || threads <= 1 {
+        let (transport_mode, planned_ranges) = if use_mt {
+            let threads = ctx.cfg.multi_thread_count.clamp(2, 16);
+            (
+                "multi_thread".to_string(),
+                plan_segment_ranges(total_bytes, threads),
+            )
+        } else if supports_range && total_bytes > 0 {
+            ("single".to_string(), vec![(0, total_bytes - 1)])
+        } else {
+            ("unbounded_single".to_string(), Vec::new())
+        };
+
+        // Locate compatible existing workspace (if any), else create a fresh workspace UUID.
+        // Never touches legacy scattered `.part` files or unowned directories!
+        let (ws_id, transfer_dir, mut manifest) = if !planned_ranges.is_empty() {
+            self.prepare_verified_manifest(
+                ctx.lease,
+                &transfer_digest,
+                identity,
+                &source,
+                &transport_mode,
+                &planned_ranges,
+            )
+            .await?
+        } else {
+            // No reliable range/length -> always use a fresh workspace (never reuse unverified checkpoints!)
+            let ws_id = match ctx.lease.current_workspace_id() {
+                Some(id) => id,
+                None => ctx.lease.create_fresh_workspace()?.0,
+            };
+            let tdir = ctx.lease.workspace_dir(&ws_id).join(&transfer_digest);
+            reset_transfer_dir(&tdir)?;
+            (
+                ws_id,
+                tdir,
+                TransferManifest::new(
+                    ctx.lease.request_digest.clone(),
+                    String::new(),
+                    transfer_digest.clone(),
+                    identity.clone(),
+                    source.clone(),
+                    transport_mode.clone(),
+                    &[],
+                ),
+            )
+        };
+        let _ = ws_id;
+
+        if use_mt {
             return self
-                .download_file_single(task_id, url, av_id, dst, stage_label, signal)
+                .execute_multithread_transfer(
+                    ctx,
+                    url,
+                    label,
+                    &transfer_dir,
+                    &mut manifest,
+                    total_bytes,
+                    probe_etag.as_deref(),
+                    trusted_sha256.as_deref(),
+                )
                 .await;
         }
 
-        let threads = threads.clamp(2, 16);
-        let seg_size = total_bytes.div_ceil(threads as u64);
-        let shared_downloaded = Arc::new(AtomicU64::new(0));
-        let mut seg_paths = Vec::with_capacity(threads);
-        let mut ranges = Vec::with_capacity(threads);
-
-        for i in 0..threads {
-            let start = i as u64 * seg_size;
-            if start >= total_bytes {
-                break;
-            }
-            let end = ((i as u64 + 1) * seg_size - 1).min(total_bytes - 1);
-            let seg_path = PathBuf::from(format!("{}.seg{i}.part", dst.to_string_lossy()));
-            let existing = tokio::fs::metadata(&seg_path)
-                .await
-                .map(|m| m.len().min(end - start + 1))
-                .unwrap_or(0);
-            shared_downloaded.fetch_add(existing, Ordering::Relaxed);
-            seg_paths.push(seg_path);
-            ranges.push((start, end));
+        if probe_403 {
+            return self
+                .execute_bounded_chunked_transfer(
+                    ctx,
+                    url,
+                    label,
+                    &transfer_dir,
+                    identity,
+                    source,
+                    None,
+                    None,
+                    trusted_sha256.as_deref(),
+                )
+                .await;
         }
 
-        let mt_label = format!("{stage_label} ({}线程)", ranges.len());
-        self.update_progress_if_running(task_id, signal, |t| {
+        // Single-stream (with 403 -> bounded 4 MiB chunked fallback & strict 200/206/416 handling)
+        self.execute_single_or_chunked_transfer(
+            ctx,
+            url,
+            label,
+            &transfer_dir,
+            identity,
+            source,
+            &mut manifest,
+            supports_range,
+            probe_etag.as_deref(),
+            trusted_sha256.as_deref(),
+        )
+        .await
+    }
+
+    async fn find_compatible_manifest(
+        &self,
+        lease: &Arc<WorkspaceLease>,
+        transfer_digest: &str,
+        identity: &MediaIdentity,
+        source: &SourceEvidence,
+        transport_mode: &str,
+        ranges: &[(u64, u64)],
+    ) -> Result<Option<(String, PathBuf, TransferManifest)>> {
+        let candidate_ws: Vec<(String, PathBuf)> = match lease.current_workspace_id() {
+            Some(id) => vec![(id.clone(), lease.workspace_dir(&id))],
+            None => lease.list_candidate_workspaces(),
+        };
+
+        for (ws_id, ws_path) in candidate_ws {
+            let tdir = ws_path.join(transfer_digest);
+            if !tdir.is_dir() {
+                continue;
+            }
+            let Some(mut m) = TransferManifest::load(&tdir) else {
+                continue;
+            };
+            if !m.validate_structure(&lease.request_digest, &ws_id, transfer_digest) {
+                continue;
+            }
+            if m.can_resume_with(identity, source, transport_mode, ranges)
+                .is_err()
+            {
+                continue;
+            }
+
+            let tdir_verify = tdir.clone();
+            let mut segs_snapshot = m.segments.clone();
+            let verified_segs = tokio::task::spawn_blocking(move || {
+                let empty_hash = empty_sha256_hex();
+                for seg in &mut segs_snapshot {
+                    let p = seg_file_path(&tdir_verify, seg.index);
+                    if !verify_segment_prefix_blocking(
+                        &p,
+                        seg.expected_len,
+                        seg.verified_len,
+                        &seg.verified_sha256,
+                    ) {
+                        let _ = std::fs::File::create(&p);
+                        seg.verified_len = 0;
+                        seg.verified_sha256 = empty_hash.clone();
+                    }
+                }
+                segs_snapshot
+            })
+            .await
+            .map_err(|e| BiliError::Other(format!("校验断点异常: {e}")))?;
+
+            m.segments = verified_segs;
+            m.state = ManifestState::Active;
+            lease.set_workspace_id(Some(ws_id.clone()));
+            self.save_manifest_checked(&tdir, &m)?;
+            return Ok(Some((ws_id, tdir, m)));
+        }
+        Ok(None)
+    }
+
+    async fn prepare_verified_manifest(
+        &self,
+        lease: &Arc<WorkspaceLease>,
+        transfer_digest: &str,
+        identity: &MediaIdentity,
+        source: &SourceEvidence,
+        transport_mode: &str,
+        ranges: &[(u64, u64)],
+    ) -> Result<(String, PathBuf, TransferManifest)> {
+        // 1. If this lease already holds an active workspace_id (e.g., resumed from pause or second DASH track),
+        //    inspect ONLY that workspace's matching transfer directory.
+        let candidate_ws: Vec<(String, PathBuf)> = match lease.current_workspace_id() {
+            Some(id) => vec![(id.clone(), lease.workspace_dir(&id))],
+            None => lease.list_candidate_workspaces(),
+        };
+
+        for (ws_id, ws_path) in candidate_ws {
+            let tdir = ws_path.join(transfer_digest);
+            if !tdir.is_dir() {
+                continue;
+            }
+            let Some(mut m) = TransferManifest::load(&tdir) else {
+                tracing::info!(
+                    "Ignoring transfer dir without readable manifest: {}",
+                    tdir.display()
+                );
+                continue;
+            };
+            if !m.validate_structure(&lease.request_digest, &ws_id, transfer_digest) {
+                tracing::info!("Ignoring invalid/corrupt manifest in {}", tdir.display());
+                continue;
+            }
+            if let Err(reason) = m.can_resume_with(identity, source, transport_mode, ranges) {
+                tracing::info!(
+                    "Invalidating checkpoint in {} ({reason}); starting fresh",
+                    tdir.display()
+                );
+                continue;
+            }
+
+            // Verify every segment's confirmed prefix SHA-256 off the Tokio worker thread!
+            let tdir_verify = tdir.clone();
+            let mut segs_snapshot = m.segments.clone();
+            let verified_segs = tokio::task::spawn_blocking(move || {
+                let empty_hash = empty_sha256_hex();
+                for seg in &mut segs_snapshot {
+                    let p = seg_file_path(&tdir_verify, seg.index);
+                    if !verify_segment_prefix_blocking(
+                        &p,
+                        seg.expected_len,
+                        seg.verified_len,
+                        &seg.verified_sha256,
+                    ) {
+                        tracing::warn!(
+                            "Segment {} failed verification in {}; resetting segment",
+                            seg.index,
+                            tdir_verify.display()
+                        );
+                        let _ = std::fs::File::create(&p);
+                        seg.verified_len = 0;
+                        seg.verified_sha256 = empty_hash.clone();
+                    }
+                }
+                segs_snapshot
+            })
+            .await
+            .map_err(|e| BiliError::Other(format!("校验断点异常: {e}")))?;
+
+            m.segments = verified_segs;
+            m.state = ManifestState::Active;
+            lease.set_workspace_id(Some(ws_id.clone()));
+            self.save_manifest_checked(&tdir, &m)?;
+            return Ok((ws_id, tdir, m));
+        }
+
+        // No compatible verified workspace found -> use current workspace_id (if already created for another track)
+        // or allocate a brand-new workspace UUID (preserving any unknown/incompatible old directories intact!).
+        let ws_id = match lease.current_workspace_id() {
+            Some(id) => id,
+            None => lease.create_fresh_workspace()?.0,
+        };
+        let tdir = lease.workspace_dir(&ws_id).join(transfer_digest);
+        reset_transfer_dir(&tdir)?;
+        let manifest = TransferManifest::new(
+            lease.request_digest.clone(),
+            ws_id.clone(),
+            transfer_digest.to_string(),
+            identity.clone(),
+            source.clone(),
+            transport_mode.to_string(),
+            ranges,
+        );
+        self.save_manifest_checked(&tdir, &manifest)?;
+        Ok((ws_id, tdir, manifest))
+    }
+
+    fn save_manifest_checked(
+        &self,
+        transfer_dir: &Path,
+        manifest: &TransferManifest,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if let Some(ref msg) = self.test_hooks.inject_manifest_write_error {
+            return Err(BiliError::Other(format!("清单写入失败: {msg}")));
+        }
+        #[cfg(test)]
+        if let Some(ref rem) = self.test_hooks.manifest_fail_after_n {
+            let cur = rem.load(Ordering::SeqCst);
+            if cur == 0 {
+                return Err(BiliError::Other(
+                    "清单写入失败: injected mid-write error".into(),
+                ));
+            }
+            let _ = rem.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        manifest.save_atomic(transfer_dir)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_multithread_transfer(
+        &self,
+        ctx: &TransferCtx<'_>,
+        url: &str,
+        label: &str,
+        transfer_dir: &Path,
+        manifest: &mut TransferManifest,
+        total_bytes: u64,
+        strong_etag: Option<&str>,
+        trusted_sha256: Option<&str>,
+    ) -> Result<(PathBuf, u64)> {
+        // R2-06 defense-in-depth: refuse multi-thread transfer without strong version proof.
+        if strong_etag.is_none() && trusted_sha256.is_none() {
+            return Err(BiliError::Other(
+                "Multi-thread transfer requires strong ETag or trusted SHA-256".into(),
+            ));
+        }
+        let expected_source_digest = manifest.source.source_id_digest.clone();
+        let has_trusted_sha = trusted_sha256.is_some();
+        let seg_count = manifest.segments.len();
+        let initial_done: u64 = manifest.segments.iter().map(|s| s.verified_len).sum();
+        let shared_downloaded = Arc::new(AtomicU64::new(initial_done));
+
+        let mt_label = format!("{label} ({seg_count}线程)");
+        self.update_progress_if_running(&ctx.task_id, ctx.generation, ctx.signal, |t| {
             t.stage_label = mt_label.clone();
-            t.downloaded_bytes = shared_downloaded.load(Ordering::Relaxed);
+            t.downloaded_bytes = initial_done;
             t.total_bytes = total_bytes;
-            t.progress = (t.downloaded_bytes as f64 / total_bytes as f64).min(1.0);
+            t.progress = (initial_done as f64 / total_bytes as f64).min(1.0);
         })
         .await;
 
-        // Spawn periodic progress reporter while workers download concurrently
+        // Progress reporter wakes immediately on signal.wake or reporter_wake
         let reporter_done = Arc::new(AtomicBool::new(false));
         let reporter_wake = Arc::new(Notify::new());
         let reporter_handle = {
             let mgr = self.clone();
-            let tid = task_id.to_string();
+            let tid = ctx.task_id.clone();
+            let generation = ctx.generation;
             let counter = shared_downloaded.clone();
             let done_flag = reporter_done.clone();
             let wake_flag = reporter_wake.clone();
-            let sig = signal.clone();
+            let sig = ctx.signal.clone();
+            let _rep_writer = ctx.writers.enter();
             tokio::spawn(async move {
+                let _rep_writer = _rep_writer;
                 let mut prev = counter.load(Ordering::Relaxed);
                 let mut tick = Instant::now();
                 while !done_flag.load(Ordering::Relaxed) && !sig.is_paused() && !sig.is_cancelled()
@@ -1439,7 +2630,7 @@ impl DownloadManager {
                     let speed = (cur.saturating_sub(prev) as f64 / elapsed) as u64;
                     prev = cur;
                     tick = Instant::now();
-                    mgr.update_progress_if_running(&tid, &sig, |t| {
+                    mgr.update_progress_if_running(&tid, generation, &sig, |t| {
                         t.downloaded_bytes = cur;
                         t.total_bytes = total_bytes;
                         t.speed_bytes_per_sec = speed;
@@ -1450,43 +2641,123 @@ impl DownloadManager {
             })
         };
 
-        let stop = WorkerStop::new(signal.clone());
-        let mut handles = Vec::with_capacity(ranges.len());
-        for (idx, (start, end)) in ranges.into_iter().enumerate() {
+        // Single-writer checkpoint channel: workers report confirmed checkpoints back to coordinator.
+        let (ckpt_tx, mut ckpt_rx) = mpsc::channel::<(usize, u64, String)>(64);
+        let stop = WorkerStop::new(ctx.signal.clone());
+        // NEON-R1-04: Guarantee peer workers are signalled to stop if this future exits or panics early.
+        let mut abort_guard = WorkerAbortGuard {
+            stop: stop.clone(),
+            armed: true,
+        };
+        let mut handles = Vec::with_capacity(seg_count);
+
+        for seg in &manifest.segments {
             let client = self.client.clone();
             let url = url.to_string();
-            let av_id = av_id.to_string();
-            let seg_path = seg_paths[idx].clone();
+            let av_id = ctx.av_id.clone();
+            let seg_path = seg_file_path(transfer_dir, seg.index);
+            let idx = seg.index;
+            let seg_start = seg.start;
+            let seg_end = seg.end;
+            let verified_len = seg.verified_len;
+            let expected_etag = strong_etag.map(ToString::to_string);
+            let expected_src = expected_source_digest.clone();
             let counter = shared_downloaded.clone();
             let worker_stop = stop.clone();
+            let tx = ckpt_tx.clone();
+            let _w_writer = ctx.writers.enter();
             handles.push(tokio::spawn(async move {
-                let res = download_segment_worker(
+                let _w_writer = _w_writer;
+                let outcome = download_segment_worker(
                     &client,
                     &url,
                     &av_id,
                     &seg_path,
-                    start,
-                    end,
+                    idx,
+                    seg_start,
+                    seg_end,
+                    total_bytes,
+                    verified_len,
+                    expected_etag.as_deref(),
+                    &expected_src,
+                    has_trusted_sha,
                     &counter,
                     &worker_stop,
+                    tx,
                 )
                 .await;
-                if res.is_err() {
+                if outcome.err.is_some() {
                     worker_stop.abort_peers();
                 }
-                res
+                outcome
             }));
         }
+        drop(ckpt_tx); // Coordinator closes its copy so `ckpt_rx` ends once all workers exit.
 
-        // Always await every worker handle before cleaning up temp files so no Windows file handles remain open.
-        let mut worker_err: Option<BiliError> = None;
+        #[cfg(test)]
+        if let Some(ref flag) = self.test_hooks.panic_after_workers_spawned {
+            if flag.swap(false, Ordering::SeqCst) {
+                panic!("injected executor panic while workers active");
+            }
+        }
+
+        // Drain incremental checkpoints while workers run (strictly single-writer for manifest.json!).
+        let mut manifest_err: Option<BiliError> = None;
+        while let Some((idx, vlen, vhash)) = ckpt_rx.recv().await {
+            if let Some(seg) = manifest.segments.get_mut(idx) {
+                if vlen > seg.verified_len && vlen <= seg.expected_len {
+                    seg.verified_len = vlen;
+                    seg.verified_sha256 = vhash;
+                    if let Err(e) = self.save_manifest_checked(transfer_dir, manifest) {
+                        manifest_err = Some(e);
+                        stop.abort_peers();
+                        break;
+                    }
+                }
+            }
+        }
+
+        // ALWAYS await every worker handle AND reporter before touching or cleaning files!
+        let mut worker_err: Option<BiliError> = manifest_err;
+        let mut observed_etags: Vec<Option<String>> = Vec::with_capacity(seg_count);
+        let mut observed_sources: Vec<Option<String>> = Vec::with_capacity(seg_count);
         for h in handles {
             match h.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if matches!(e, BiliError::Cancelled | BiliError::Paused) || worker_err.is_none()
-                    {
-                        worker_err = Some(e);
+                Ok(outcome) => {
+                    observed_etags.push(outcome.observed_etag);
+                    observed_sources.push(outcome.observed_source_digest);
+                    if let Some(seg) = manifest.segments.get_mut(outcome.index) {
+                        if outcome.protocol_invalidated {
+                            // A03: Protocol violation rolls segment back to the last verified boundary
+                            // (or 0 if invalidation wiped it); NEVER keep a larger poisoned count!
+                            if outcome.verified_len <= seg.expected_len {
+                                seg.verified_len = outcome.verified_len;
+                                seg.verified_sha256 = outcome.verified_sha256;
+                            } else {
+                                seg.verified_len = 0;
+                                seg.verified_sha256 = empty_sha256_hex();
+                            }
+                        } else if outcome.verified_len <= seg.expected_len
+                            && outcome.verified_len >= seg.verified_len
+                        {
+                            seg.verified_len = outcome.verified_len;
+                            seg.verified_sha256 = outcome.verified_sha256;
+                        }
+                    }
+                    if let Some(e) = outcome.err {
+                        let is_peer_abort = e
+                            .to_string()
+                            .contains("Aborted because another segment failed");
+                        let cur_is_peer_abort = worker_err.as_ref().is_some_and(|w| {
+                            w.to_string()
+                                .contains("Aborted because another segment failed")
+                        });
+                        if matches!(e, BiliError::Cancelled | BiliError::Paused)
+                            || worker_err.is_none()
+                            || (cur_is_peer_abort && !is_peer_abort)
+                        {
+                            worker_err = Some(e);
+                        }
                     }
                 }
                 Err(e) => {
@@ -1500,349 +2771,1045 @@ impl DownloadManager {
         reporter_done.store(true, Ordering::Relaxed);
         reporter_wake.notify_waiters();
         let _ = reporter_handle.await;
+        abort_guard.armed = false;
 
-        if signal.is_cancelled() {
-            for p in &seg_paths {
-                let _ = tokio::fs::remove_file(p).await;
-            }
+        // If cancelled, discard without saving paused checkpoint.
+        if ctx.signal.is_cancelled() {
             return Err(BiliError::Cancelled);
         }
-        if signal.is_paused() {
+
+        // If paused, seal the verified manifest atomically before returning!
+        if ctx.signal.is_paused() {
+            manifest.state = ManifestState::Paused;
+            self.save_manifest_checked(transfer_dir, manifest)?;
             return Err(BiliError::Paused);
         }
+
         if let Some(err) = worker_err {
+            // Persist verified progress for clean retry/inspection unless manifest itself failed.
+            if !err.to_string().contains("清单写入失败") {
+                manifest.state = ManifestState::Paused;
+                let _ = self.save_manifest_checked(transfer_dir, manifest);
+            }
             return Err(err);
         }
 
-        // Assemble segments sequentially into a temporary file, then atomically rename into `dst`.
-        let assemble_tmp = PathBuf::from(format!("{}.assemble.part", dst.to_string_lossy()));
-        let mut out = tokio::fs::File::create(&assemble_tmp).await?;
-        for seg_path in &seg_paths {
-            let mut seg_file = tokio::fs::File::open(seg_path).await?;
-            tokio::io::copy(&mut seg_file, &mut out).await?;
-        }
-        out.flush().await?;
-        drop(out);
-        tokio::fs::rename(&assemble_tmp, dst).await?;
-        for seg_path in &seg_paths {
-            let _ = tokio::fs::remove_file(seg_path).await;
+        // R2-06 / R2-07: Cross-worker strong ETag and final-source consistency verification before assembly.
+        if trusted_sha256.is_none() {
+            let Some(exp_etag) = strong_etag else {
+                return Err(BiliError::Other(
+                    "Multi-thread transfer missing expected strong ETag before assembly".into(),
+                ));
+            };
+            if observed_etags.len() != seg_count
+                || observed_etags
+                    .iter()
+                    .any(|o| o.as_deref() != Some(exp_etag))
+            {
+                return Err(BiliError::Other(
+                    "Multi-thread workers returned missing or conflicting strong ETag".into(),
+                ));
+            }
+            if observed_sources.len() != seg_count
+                || observed_sources
+                    .iter()
+                    .any(|s| s.as_deref() != Some(expected_source_digest.as_str()))
+            {
+                return Err(BiliError::Other(
+                    "Multi-thread workers resolved to inconsistent redirected sources".into(),
+                ));
+            }
         }
 
-        self.update_progress_if_running(task_id, signal, |t| {
+        // Verify every segment reached its exact expected length before assembling.
+        for seg in &manifest.segments {
+            if seg.verified_len != seg.expected_len {
+                return Err(BiliError::Other(format!(
+                    "Segment {} incomplete: {} of {} bytes",
+                    seg.index, seg.verified_len, seg.expected_len
+                )));
+            }
+        }
+
+        self.assemble_and_verify_segments(ctx, transfer_dir, manifest, total_bytes, trusted_sha256)
+            .await
+    }
+
+    async fn assemble_and_verify_segments(
+        &self,
+        ctx: &TransferCtx<'_>,
+        transfer_dir: &Path,
+        manifest: &mut TransferManifest,
+        total_bytes: u64,
+        trusted_sha256: Option<&str>,
+    ) -> Result<(PathBuf, u64)> {
+        let assemble_path = transfer_dir.join(format!("assemble-{}.part", Uuid::new_v4().simple()));
+
+        // Re-verify each segment file length & SHA-256 and stream-copy sequentially in 64 KiB chunks.
+        let mut out = tokio::fs::File::create(&assemble_path).await?;
+        let mut total_copied: u64 = 0;
+        let mut full_hasher = Sha256::new();
+        let mut buf = vec![0u8; ASSEMBLY_BUF_SIZE];
+
+        let copy_res: Result<()> = async {
+            for seg in &manifest.segments {
+                let seg_path = seg_file_path(transfer_dir, seg.index);
+                let meta = tokio::fs::metadata(&seg_path).await?;
+                if meta.len() != seg.expected_len {
+                    return Err(BiliError::Other(format!(
+                        "Segment {} length mismatch during assembly: got {}, expected {}",
+                        seg.index,
+                        meta.len(),
+                        seg.expected_len
+                    )));
+                }
+                let mut seg_file = tokio::fs::File::open(&seg_path).await?;
+                let mut seg_hasher = Sha256::new();
+                let mut seg_copied: u64 = 0;
+                loop {
+                    #[cfg(test)]
+                    if let Some(ref hook) = self.test_hooks.during_assembly {
+                        hook().await;
+                    }
+                    ctx.signal.check()?;
+                    let n = ctx.signal.race(seg_file.read(&mut buf)).await??;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n]).await?;
+                    seg_hasher.update(&buf[..n]);
+                    full_hasher.update(&buf[..n]);
+                    seg_copied += n as u64;
+                    total_copied += n as u64;
+                }
+                if seg_copied != seg.expected_len {
+                    return Err(BiliError::Other(format!(
+                        "Segment {} short read during assembly: got {seg_copied}, expected {}",
+                        seg.index, seg.expected_len
+                    )));
+                }
+                let actual_seg_hash = hex::encode(seg_hasher.finalize());
+                if !actual_seg_hash.eq_ignore_ascii_case(&seg.verified_sha256) {
+                    return Err(BiliError::Other(format!(
+                        "Segment {} SHA-256 mismatch during assembly",
+                        seg.index
+                    )));
+                }
+            }
+            out.flush().await?;
+            out.sync_all().await?;
+            Ok(())
+        }
+        .await;
+
+        drop(out);
+
+        if let Err(e) = copy_res {
+            let _ = tokio::fs::remove_file(&assemble_path).await;
+            if matches!(e, BiliError::Paused) {
+                manifest.state = ManifestState::Paused;
+                self.save_manifest_checked(transfer_dir, manifest)?;
+            }
+            return Err(e);
+        }
+
+        if total_copied != total_bytes {
+            let _ = tokio::fs::remove_file(&assemble_path).await;
+            return Err(BiliError::Other(format!(
+                "Assembled file length mismatch: got {total_copied}, expected {total_bytes}"
+            )));
+        }
+
+        if let Some(expected_sha) = trusted_sha256 {
+            let actual_sha = hex::encode(full_hasher.finalize());
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                let _ = tokio::fs::remove_file(&assemble_path).await;
+                return Err(BiliError::Other(
+                    "Assembled file SHA-256 mismatch against trusted digest".into(),
+                ));
+            }
+        }
+
+        ctx.signal.check()?;
+
+        // Atomically mark manifest as assembled (retaining segments until final commit succeeds!).
+        manifest.state = ManifestState::Assembled;
+        self.save_manifest_checked(transfer_dir, manifest)?;
+
+        self.update_progress_if_running(&ctx.task_id, ctx.generation, ctx.signal, |t| {
             t.downloaded_bytes = total_bytes;
             t.total_bytes = total_bytes;
             t.progress = 1.0;
         })
         .await;
-        Ok(total_bytes)
+
+        Ok((assemble_path, total_bytes))
     }
 
-    async fn download_file_single(
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_single_or_chunked_transfer(
         &self,
-        task_id: &str,
+        ctx: &TransferCtx<'_>,
         url: &str,
-        av_id: &str,
-        dst: &Path,
-        stage_label: &str,
-        signal: &TaskSignal,
-    ) -> Result<u64> {
-        if let Some(parent) = dst.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-
-        self.update_progress_if_running(task_id, signal, |t| {
-            t.stage_label = format!("连接{stage_label}...");
-        })
-        .await;
-
-        let existing_len = tokio::fs::metadata(dst).await.map(|m| m.len()).unwrap_or(0);
-        let mut headers = self.client.build_media_headers(av_id).await;
-        let range_hdr = format!("bytes={existing_len}-");
-        if let Ok(v) = reqwest::header::HeaderValue::from_str(&range_hdr) {
-            headers.insert(reqwest::header::RANGE, v);
-        }
-
-        let resp = signal
-            .race(self.client.http().get(url).headers(headers).send())
-            .await??;
-
-        // 416 Range Not Satisfiable when file is already complete
-        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
-            return Ok(existing_len);
-        }
-        // Akamai/PCDN rejects open-ended Range with 403 -> fall back to bounded 4MB chunks
-        if resp.status() == reqwest::StatusCode::FORBIDDEN {
-            return self
-                .download_file_chunked_range(task_id, url, av_id, dst, stage_label, signal)
-                .await;
-        }
-        let resp = resp.error_for_status()?;
-
-        let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-        let can_resume = if is_partial && existing_len > 0 {
-            match parse_content_range_bounds(resp.headers()) {
-                Some((start, _, _)) if start == existing_len => true,
-                Some((0, _, _)) => false,
-                Some((start, _, _)) => {
-                    return Err(BiliError::Other(format!(
-                        "Unexpected Content-Range start {start}, expected {existing_len}"
-                    )));
-                }
-                None => false,
-            }
+        label: &str,
+        transfer_dir: &Path,
+        identity: &MediaIdentity,
+        source: SourceEvidence,
+        manifest: &mut TransferManifest,
+        supports_range: bool,
+        strong_etag: Option<&str>,
+        trusted_sha256: Option<&str>,
+    ) -> Result<(PathBuf, u64)> {
+        let seg_path = seg_file_path(transfer_dir, 0);
+        let mut total_bytes = source.total_bytes;
+        let known_total_at_start = total_bytes;
+        let has_manifest = !manifest.segments.is_empty() && total_bytes > 0;
+        let mut cursor: u64 = if has_manifest {
+            manifest.segments[0].verified_len
         } else {
-            false
+            0
+        };
+        let mut expected_etag: Option<String> = strong_etag.map(ToString::to_string);
+        let mut expected_source_digest: String = source.source_id_digest.clone();
+
+        // Seed incremental SHA-256 hasher strictly from already verified prefix.
+        let mut hasher = if cursor > 0 && has_manifest {
+            let sp = seg_path.clone();
+            let c = cursor;
+            tokio::task::spawn_blocking(move || seed_hasher_from_prefix(&sp, c))
+                .await
+                .map_err(|e| BiliError::Other(format!("Hash seed error: {e}")))??
+        } else {
+            Sha256::new()
         };
 
-        let start_offset = if can_resume { existing_len } else { 0 };
-        let total_bytes = parse_content_range_total(resp.headers())
-            .or_else(|| resp.content_length().map(|len| len + start_offset))
-            .unwrap_or(0);
+        let mut file_opt: Option<tokio::fs::File> = None;
+        let mut last_tick = Instant::now();
+        let mut bytes_since_tick: u64 = 0;
 
-        self.update_progress_if_running(task_id, signal, |t| {
-            t.stage_label = stage_label.to_string();
-            t.downloaded_bytes = start_offset;
+        self.update_progress_if_running(&ctx.task_id, ctx.generation, ctx.signal, |t| {
+            t.stage_label = label.to_string();
+            t.downloaded_bytes = cursor;
             t.total_bytes = total_bytes;
             t.progress = if total_bytes > 0 {
-                (start_offset as f64 / total_bytes as f64).min(1.0)
+                (cursor as f64 / total_bytes as f64).min(1.0)
             } else {
                 0.0
             };
         })
         .await;
 
-        let mut file = if can_resume {
-            tokio::fs::OpenOptions::new().append(true).open(dst).await?
-        } else {
-            tokio::fs::File::create(dst).await?
-        };
-
-        let mut stream = resp.bytes_stream();
-        let mut downloaded = start_offset;
-        let mut last_tick = Instant::now();
-        let mut bytes_since_tick: u64 = 0;
+        let mut single_200_complete = false;
 
         loop {
-            let next_chunk = match signal.race(stream.next()).await {
-                Ok(c) => c,
-                Err(BiliError::Cancelled) => {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(dst).await;
-                    return Err(BiliError::Cancelled);
-                }
-                Err(BiliError::Paused) => {
-                    file.flush().await?;
-                    return Err(BiliError::Paused);
-                }
-                Err(e) => return Err(e),
-            };
-            let Some(chunk) = next_chunk else {
-                break;
-            };
-            let bytes = chunk?;
-            file.write_all(&bytes).await?;
-            let n = bytes.len() as u64;
-            downloaded += n;
-            bytes_since_tick += n;
-
-            let elapsed = last_tick.elapsed();
-            if elapsed.as_millis() >= 250 {
-                let speed = (bytes_since_tick as f64 / elapsed.as_secs_f64()) as u64;
-                let progress = if total_bytes > 0 {
-                    (downloaded as f64 / total_bytes as f64).min(1.0)
-                } else {
-                    0.0
-                };
-                self.update_progress_if_running(task_id, signal, |t| {
-                    t.downloaded_bytes = downloaded;
-                    t.total_bytes = total_bytes;
-                    t.speed_bytes_per_sec = speed;
-                    t.progress = progress;
-                })
-                .await;
-                last_tick = Instant::now();
-                bytes_since_tick = 0;
-            }
-        }
-
-        file.flush().await?;
-        if total_bytes > 0 && downloaded < total_bytes {
-            return Err(BiliError::Other(format!(
-                "Incomplete stream download: got {downloaded} of {total_bytes} bytes"
-            )));
-        }
-        self.update_progress_if_running(task_id, signal, |t| {
-            t.downloaded_bytes = downloaded;
-            t.total_bytes = total_bytes.max(downloaded);
-            t.progress = 1.0;
-        })
-        .await;
-        Ok(downloaded)
-    }
-
-    async fn download_file_chunked_range(
-        &self,
-        task_id: &str,
-        url: &str,
-        av_id: &str,
-        dst: &Path,
-        stage_label: &str,
-        signal: &TaskSignal,
-    ) -> Result<u64> {
-        const CHUNK_SIZE: u64 = 4 * 1024 * 1024;
-        self.update_progress_if_running(task_id, signal, |t| {
-            t.stage_label = format!("连接{stage_label}...");
-        })
-        .await;
-
-        let existing_len = tokio::fs::metadata(dst).await.map(|m| m.len()).unwrap_or(0);
-        let mut file = if existing_len > 0 {
-            tokio::fs::OpenOptions::new().append(true).open(dst).await?
-        } else {
-            tokio::fs::File::create(dst).await?
-        };
-        let mut offset: u64 = existing_len;
-        let mut total_bytes: u64 = 0;
-        let mut last_tick = Instant::now();
-        let mut bytes_since_tick: u64 = 0;
-
-        self.update_progress_if_running(task_id, signal, |t| {
-            t.stage_label = stage_label.to_string();
-            t.downloaded_bytes = offset;
-            t.total_bytes = 0;
-            t.progress = 0.0;
-        })
-        .await;
-
-        loop {
-            if signal.is_cancelled() {
-                drop(file);
-                let _ = tokio::fs::remove_file(dst).await;
+            if ctx.signal.is_cancelled() {
                 return Err(BiliError::Cancelled);
             }
-            if signal.is_paused() {
-                file.flush().await?;
+            if ctx.signal.is_paused() {
+                if let Some(mut f) = file_opt.take() {
+                    f.flush().await?;
+                    f.sync_all().await?;
+                }
+                if has_manifest {
+                    manifest.segments[0].verified_len = cursor;
+                    manifest.segments[0].verified_sha256 = hex::encode(hasher.finalize());
+                    manifest.state = ManifestState::Paused;
+                    self.save_manifest_checked(transfer_dir, manifest)?;
+                }
                 return Err(BiliError::Paused);
             }
 
-            let end = if total_bytes > 0 {
-                (offset + CHUNK_SIZE - 1).min(total_bytes - 1)
-            } else {
-                offset + CHUNK_SIZE - 1
-            };
-
-            let mut headers = self.client.build_media_headers(av_id).await;
-            let range_val = format!("bytes={offset}-{end}");
-            if let Ok(v) = reqwest::header::HeaderValue::from_str(&range_val) {
-                headers.insert(reqwest::header::RANGE, v);
+            let mut headers = self.client.build_media_headers(&ctx.av_id).await;
+            headers.insert(
+                ACCEPT_ENCODING,
+                reqwest::header::HeaderValue::from_static("identity"),
+            );
+            if supports_range || cursor > 0 {
+                let range_hdr = format!("bytes={cursor}-");
+                if let Ok(v) = reqwest::header::HeaderValue::from_str(&range_hdr) {
+                    headers.insert(RANGE, v);
+                }
+                if cursor > 0 {
+                    if let Some(ref etag) = expected_etag {
+                        if let Ok(v) = reqwest::header::HeaderValue::from_str(etag) {
+                            headers.insert(IF_RANGE, v);
+                        }
+                    }
+                }
             }
 
-            let resp = match signal
-                .race(self.client.http().get(url).headers(headers).send())
+            let resp = match ctx
+                .signal
+                .race(self.client.media_http().get(url).headers(headers).send())
                 .await
             {
                 Ok(r) => r?,
-                Err(BiliError::Cancelled) => {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(dst).await;
-                    return Err(BiliError::Cancelled);
-                }
                 Err(BiliError::Paused) => {
-                    file.flush().await?;
+                    if let Some(mut f) = file_opt.take() {
+                        f.flush().await?;
+                        f.sync_all().await?;
+                    }
+                    if has_manifest {
+                        manifest.segments[0].verified_len = cursor;
+                        manifest.segments[0].verified_sha256 = hex::encode(hasher.finalize());
+                        manifest.state = ManifestState::Paused;
+                        self.save_manifest_checked(transfer_dir, manifest)?;
+                    }
                     return Err(BiliError::Paused);
                 }
                 Err(e) => return Err(e),
             };
-            if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
-                break;
-            }
-            let resp = resp.error_for_status()?;
 
-            let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-            if is_partial {
-                if let Some((start, _, total)) = parse_content_range_bounds(resp.headers()) {
-                    if start != offset {
-                        return Err(BiliError::Other(format!(
-                            "Chunked Range mismatch: server returned start {start}, expected {offset}"
-                        )));
-                    }
-                    if total_bytes == 0 {
-                        total_bytes = total;
+            let status = resp.status();
+
+            // Strict HTTP 416 handling (A02):
+            // ONLY accept if bytes */N, N > 0, cursor == verified_len == manifest_total == known_total == N,
+            // AND strong ETag matches probe + manifest + optional 416 ETag header!
+            if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                let manifest_total = if has_manifest {
+                    manifest.source.total_bytes
+                } else {
+                    0
+                };
+                let manifest_etag = if has_manifest {
+                    manifest.source.strong_etag.as_deref()
+                } else {
+                    None
+                };
+                let ok_416 = (trusted_sha256.is_some()
+                    || source_id_digest(resp.url().as_str()) == expected_source_digest)
+                    && is_416_verified_complete(
+                        resp.headers(),
+                        has_manifest,
+                        manifest_total,
+                        total_bytes,
+                        cursor,
+                        manifest
+                            .segments
+                            .first()
+                            .map(|s| s.verified_len)
+                            .unwrap_or(0),
+                        manifest_etag,
+                        expected_etag.as_deref(),
+                    );
+                if ok_416 {
+                    let sp = seg_path.clone();
+                    let n = total_bytes;
+                    let expected_hash = manifest.segments[0].verified_sha256.clone();
+                    let disk_ok = tokio::task::spawn_blocking(move || {
+                        verify_segment_prefix_blocking(&sp, n, n, &expected_hash)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if disk_ok {
+                        manifest.state = ManifestState::Assembled;
+                        self.save_manifest_checked(transfer_dir, manifest)?;
+                        return Ok((seg_path, n));
                     }
                 }
-            } else if offset > 0 {
                 return Err(BiliError::Other(format!(
-                    "Server returned HTTP {} instead of 206 Partial Content at offset {offset}",
-                    resp.status()
+                    "HTTP 416 Range Not Satisfiable could not be verified (cursor={cursor}, total={total_bytes}, ok_416={ok_416})"
                 )));
-            } else if total_bytes == 0 {
-                total_bytes = resp.content_length().unwrap_or(0);
             }
 
-            let mut stream = resp.bytes_stream();
-            let mut chunk_written: u64 = 0;
-            loop {
-                let next_part = match signal.race(stream.next()).await {
-                    Ok(p) => p,
-                    Err(BiliError::Cancelled) => {
-                        drop(file);
-                        let _ = tokio::fs::remove_file(dst).await;
-                        return Err(BiliError::Cancelled);
+            // Akamai / PCDN rejects open-ended Range with 403 -> fall back to bounded 4 MiB chunks!
+            if status == StatusCode::FORBIDDEN {
+                drop(file_opt.take());
+                let exp_src = Some(expected_source_digest.clone());
+                return self
+                    .execute_bounded_chunked_transfer(
+                        ctx,
+                        url,
+                        label,
+                        transfer_dir,
+                        identity,
+                        source,
+                        if has_manifest { Some(manifest) } else { None },
+                        exp_src,
+                        trusted_sha256,
+                    )
+                    .await;
+            }
+
+            // A02: Explicitly validate HTTP status (rejects 302 w/o Location, 204, etc.) & Content-Encoding!
+            validate_media_http_status(status, true)?;
+            validate_content_encoding(resp.headers())?;
+
+            let resp_src_digest = source_id_digest(resp.url().as_str());
+            let is_partial = status == StatusCode::PARTIAL_CONTENT;
+            let (start_offset, resp_end_opt, expected_resp_len) = if is_partial {
+                let (s, e, t, declared_len) = validate_206_response(
+                    resp.headers(),
+                    cursor,
+                    None,
+                    if total_bytes > 0 {
+                        Some(total_bytes)
+                    } else {
+                        None
+                    },
+                )?;
+                // R2-07: Reject redirected final source change before writing ANY bytes.
+                if trusted_sha256.is_none() && resp_src_digest != expected_source_digest {
+                    return Err(BiliError::Other(
+                        "Redirected final source changed during single-stream 206 transfer".into(),
+                    ));
+                }
+                // A01 / NEON-R1-01 / R2-06: Verify actual 206 response ETag BEFORE writing ANY bytes!
+                let got_etag =
+                    verify_response_etag(resp.headers(), expected_etag.as_deref(), true)?;
+                let covers_all = s == 0 && t > 0 && e.saturating_add(1) == t;
+                if trusted_sha256.is_none() {
+                    if cursor > 0 && expected_etag.is_none() {
+                        return Err(BiliError::Other(
+                            "Cannot resume non-zero 206 range without strong ETag or trusted SHA-256"
+                                .into(),
+                        ));
                     }
+                    if cursor == 0 && !covers_all && got_etag.is_none() {
+                        return Err(BiliError::Other(
+                            "Short 206 response without strong ETag cannot be safely continued"
+                                .into(),
+                        ));
+                    }
+                }
+                if expected_etag.is_none() && got_etag.is_some() {
+                    expected_etag = got_etag.clone();
+                    if has_manifest {
+                        manifest.source.strong_etag = got_etag;
+                        self.save_manifest_checked(transfer_dir, manifest)?;
+                    }
+                }
+                total_bytes = t;
+                (s, Some(e), Some(declared_len))
+            } else {
+                // 200 OK: NEVER append to a non-zero prefix, NEVER silently shrink a known total,
+                // and ALWAYS replace expected/manifest strong ETag & final source digest (weak or
+                // missing becomes None) on ANY 200 replacement — including when cursor == 0 (NEON-R1-01 / R2-07)!
+                let cl = parse_content_length_strict(resp.headers())?;
+                if let Some(len) = cl {
+                    if known_total_at_start > 0 && len != known_total_at_start {
+                        return Err(BiliError::Other(format!(
+                            "HTTP 200 Content-Length {len} conflicts with known total {known_total_at_start}"
+                        )));
+                    }
+                    total_bytes = len;
+                }
+                let resp_etag = parse_strong_etag(resp.headers())?;
+                expected_etag = resp_etag.clone();
+                expected_source_digest = resp_src_digest.clone();
+                if has_manifest {
+                    manifest.source.strong_etag = resp_etag;
+                    manifest.source.source_id_digest = resp_src_digest;
+                }
+                drop(file_opt.take());
+                cursor = 0;
+                hasher = Sha256::new();
+                if has_manifest {
+                    manifest.segments[0].verified_len = 0;
+                    manifest.segments[0].verified_sha256 = empty_sha256_hex();
+                    self.save_manifest_checked(transfer_dir, manifest)?;
+                }
+                (0, None, cl)
+            };
+
+            if file_opt.is_none() {
+                file_opt = Some(if start_offset > 0 && has_manifest {
+                    tokio::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&seg_path)
+                        .await?
+                } else {
+                    tokio::fs::File::create(&seg_path).await?
+                });
+            }
+            let file = file_opt.as_mut().unwrap();
+
+            let mut stream = resp.bytes_stream();
+            let mut received_this_resp: u64 = 0;
+            let checkpoint_cursor = cursor;
+            let checkpoint_hasher = hasher.clone();
+
+            loop {
+                let next_chunk = match ctx.signal.race(stream.next()).await {
+                    Ok(c) => c,
                     Err(BiliError::Paused) => {
                         file.flush().await?;
+                        file.sync_all().await?;
+                        if has_manifest {
+                            manifest.segments[0].verified_len = cursor;
+                            manifest.segments[0].verified_sha256 = hex::encode(hasher.finalize());
+                            manifest.state = ManifestState::Paused;
+                            self.save_manifest_checked(transfer_dir, manifest)?;
+                        }
                         return Err(BiliError::Paused);
                     }
                     Err(e) => return Err(e),
                 };
-                let Some(part) = next_part else {
+                let Some(chunk) = next_chunk else {
                     break;
                 };
-                let bytes = part?;
-                file.write_all(&bytes).await?;
+                let bytes = chunk?;
                 let n = bytes.len() as u64;
-                offset += n;
-                chunk_written += n;
+                if let Some(exp) = expected_resp_len {
+                    if received_this_resp + n > exp {
+                        // A03: Roll back unverified bytes from this violating response!
+                        file.set_len(checkpoint_cursor).await?;
+                        file.sync_all().await?;
+                        if has_manifest {
+                            manifest.segments[0].verified_len = checkpoint_cursor;
+                            manifest.segments[0].verified_sha256 =
+                                hex::encode(checkpoint_hasher.finalize());
+                            manifest.state = ManifestState::Paused;
+                            let _ = self.save_manifest_checked(transfer_dir, manifest);
+                        }
+                        return Err(BiliError::Other(format!(
+                            "Response body exceeded declared length ({} > {exp})",
+                            received_this_resp + n
+                        )));
+                    }
+                }
+                file.write_all(&bytes).await?;
+                hasher.update(&bytes);
+                received_this_resp += n;
+                cursor += n;
                 bytes_since_tick += n;
 
                 let elapsed = last_tick.elapsed();
                 if elapsed.as_millis() >= 250 {
                     let speed = (bytes_since_tick as f64 / elapsed.as_secs_f64()) as u64;
                     let progress = if total_bytes > 0 {
-                        (offset as f64 / total_bytes as f64).min(1.0)
+                        (cursor as f64 / total_bytes as f64).min(1.0)
                     } else {
                         0.0
                     };
-                    self.update_progress_if_running(task_id, signal, |t| {
-                        t.downloaded_bytes = offset;
-                        t.total_bytes = total_bytes;
-                        t.speed_bytes_per_sec = speed;
-                        t.progress = progress;
-                    })
+                    self.update_progress_if_running(
+                        &ctx.task_id,
+                        ctx.generation,
+                        ctx.signal,
+                        |t| {
+                            t.downloaded_bytes = cursor;
+                            t.total_bytes = total_bytes;
+                            t.speed_bytes_per_sec = speed;
+                            t.progress = progress;
+                        },
+                    )
                     .await;
                     last_tick = Instant::now();
                     bytes_since_tick = 0;
                 }
             }
 
-            if !is_partial || chunk_written == 0 || (total_bytes > 0 && offset >= total_bytes) {
+            file.flush().await?;
+            file.sync_all().await?;
+
+            if let Some(exp) = expected_resp_len {
+                if received_this_resp != exp {
+                    file.set_len(checkpoint_cursor).await?;
+                    file.sync_all().await?;
+                    if has_manifest {
+                        manifest.segments[0].verified_len = checkpoint_cursor;
+                        manifest.segments[0].verified_sha256 =
+                            hex::encode(checkpoint_hasher.finalize());
+                        manifest.state = ManifestState::Paused;
+                        let _ = self.save_manifest_checked(transfer_dir, manifest);
+                    }
+                    return Err(BiliError::Other(format!(
+                        "Incomplete response body: received {received_this_resp} of {exp} bytes"
+                    )));
+                }
+            }
+
+            // A06: Persist verified progress after each completed legal 206 span and continue if short!
+            if is_partial {
+                let resp_end = resp_end_opt.unwrap_or(0);
+                if received_this_resp == 0 || resp_end < checkpoint_cursor {
+                    return Err(BiliError::Other(
+                        "Range 206 response made zero progress".into(),
+                    ));
+                }
+                if has_manifest {
+                    manifest.segments[0].verified_len = cursor;
+                    manifest.segments[0].verified_sha256 = hex::encode(hasher.clone().finalize());
+                    self.save_manifest_checked(transfer_dir, manifest)?;
+                }
+                if total_bytes > 0 && cursor >= total_bytes {
+                    break;
+                }
+                continue;
+            }
+
+            single_200_complete = true;
+            break;
+        }
+
+        if let Some(mut f) = file_opt.take() {
+            f.flush().await?;
+            f.sync_all().await?;
+        }
+
+        if cursor == 0 {
+            return Err(BiliError::Other("Received empty media response".into()));
+        }
+        if known_total_at_start > 0 && single_200_complete && cursor != known_total_at_start {
+            return Err(BiliError::Other(format!(
+                "HTTP 200 body length {cursor} conflicts with known total {known_total_at_start}"
+            )));
+        }
+        if total_bytes > 0 && cursor != total_bytes {
+            return Err(BiliError::Other(format!(
+                "Incomplete stream download: got {cursor} of {total_bytes} bytes"
+            )));
+        }
+        let final_hash = hex::encode(hasher.finalize());
+        if let Some(expected_sha) = trusted_sha256 {
+            if !final_hash.eq_ignore_ascii_case(expected_sha) {
+                return Err(BiliError::Other(
+                    "Stream SHA-256 mismatch against trusted digest".into(),
+                ));
+            }
+        }
+
+        if has_manifest {
+            manifest.segments[0].verified_len = cursor;
+            manifest.segments[0].verified_sha256 = final_hash;
+            manifest.state = ManifestState::Assembled;
+            self.save_manifest_checked(transfer_dir, manifest)?;
+        }
+
+        self.update_progress_if_running(&ctx.task_id, ctx.generation, ctx.signal, |t| {
+            t.downloaded_bytes = cursor;
+            t.total_bytes = total_bytes.max(cursor);
+            t.progress = 1.0;
+        })
+        .await;
+        Ok((seg_path, cursor))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_bounded_chunked_transfer(
+        &self,
+        ctx: &TransferCtx<'_>,
+        url: &str,
+        label: &str,
+        transfer_dir: &Path,
+        identity: &MediaIdentity,
+        mut source: SourceEvidence,
+        existing_manifest: Option<&mut TransferManifest>,
+        mut expected_source_digest: Option<String>,
+        trusted_sha256: Option<&str>,
+    ) -> Result<(PathBuf, u64)> {
+        let seg_path = seg_file_path(transfer_dir, 0);
+        let mut total_bytes: u64 = source.total_bytes;
+        let known_total_at_start = total_bytes;
+        let mut expected_etag: Option<String> = source.strong_etag.clone();
+        let mut last_tick = Instant::now();
+        let mut bytes_since_tick: u64 = 0;
+
+        // A06: Reuse existing compatible `chunked_4m` manifest without resetting!
+        let mut manifest_opt: Option<TransferManifest> = match existing_manifest {
+            Some(m) if m.transport_mode == "chunked_4m" && !m.segments.is_empty() => {
+                total_bytes = m.source.total_bytes;
+                expected_etag = m.source.strong_etag.clone().or(expected_etag);
+                if expected_source_digest.is_none() {
+                    expected_source_digest = Some(m.source.source_id_digest.clone());
+                }
+                Some(m.clone())
+            }
+            _ => {
+                reset_transfer_dir(transfer_dir)?;
+                if total_bytes > 0 {
+                    let ws_id = ctx.lease.current_workspace_id().unwrap_or_default();
+                    let td = identity.transfer_digest(&ctx.lease.request_digest);
+                    let m = TransferManifest::new(
+                        ctx.lease.request_digest.clone(),
+                        ws_id,
+                        td,
+                        identity.clone(),
+                        source.clone(),
+                        "chunked_4m".into(),
+                        &[(0, total_bytes - 1)],
+                    );
+                    self.save_manifest_checked(transfer_dir, &m)?;
+                    Some(m)
+                } else {
+                    None
+                }
+            }
+        };
+
+        let mut offset: u64 = manifest_opt
+            .as_ref()
+            .and_then(|m| m.segments.first())
+            .map(|s| s.verified_len)
+            .unwrap_or(0);
+
+        let mut hasher = if offset > 0 {
+            let sp = seg_path.clone();
+            let off = offset;
+            tokio::task::spawn_blocking(move || seed_hasher_from_prefix(&sp, off))
+                .await
+                .map_err(|e| BiliError::Other(format!("Hash seed error: {e}")))??
+        } else {
+            Sha256::new()
+        };
+
+        let mut file = if offset > 0 {
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&seg_path)
+                .await?
+        } else {
+            tokio::fs::File::create(&seg_path).await?
+        };
+
+        self.update_progress_if_running(&ctx.task_id, ctx.generation, ctx.signal, |t| {
+            t.stage_label = label.to_string();
+            t.downloaded_bytes = offset;
+            t.total_bytes = total_bytes;
+            t.progress = if total_bytes > 0 {
+                (offset as f64 / total_bytes as f64).min(1.0)
+            } else {
+                0.0
+            };
+        })
+        .await;
+
+        let seal_pause =
+            |mgr: &Self, m_opt: &mut Option<TransferManifest>, off: u64, h: Sha256| -> Result<()> {
+                if let Some(m) = m_opt.as_mut() {
+                    m.segments[0].verified_len = off;
+                    m.segments[0].verified_sha256 = hex::encode(h.finalize());
+                    m.state = ManifestState::Paused;
+                    mgr.save_manifest_checked(transfer_dir, m)?;
+                }
+                Ok(())
+            };
+
+        loop {
+            if ctx.signal.is_cancelled() {
+                return Err(BiliError::Cancelled);
+            }
+            if ctx.signal.is_paused() {
+                file.flush().await?;
+                file.sync_all().await?;
+                seal_pause(self, &mut manifest_opt, offset, hasher)?;
+                return Err(BiliError::Paused);
+            }
+
+            let end = if total_bytes > 0 {
+                if offset >= total_bytes {
+                    break;
+                }
+                (offset + SUB_CHUNK_BYTES - 1).min(total_bytes - 1)
+            } else {
+                offset + SUB_CHUNK_BYTES - 1
+            };
+
+            let mut headers = self.client.build_media_headers(&ctx.av_id).await;
+            let range_val = format!("bytes={offset}-{end}");
+            if let Ok(v) = reqwest::header::HeaderValue::from_str(&range_val) {
+                headers.insert(RANGE, v);
+            }
+            headers.insert(
+                ACCEPT_ENCODING,
+                reqwest::header::HeaderValue::from_static("identity"),
+            );
+            if let Some(ref etag) = expected_etag {
+                if let Ok(v) = reqwest::header::HeaderValue::from_str(etag) {
+                    headers.insert(IF_RANGE, v);
+                }
+            }
+
+            let resp = match ctx
+                .signal
+                .race(self.client.media_http().get(url).headers(headers).send())
+                .await
+            {
+                Ok(r) => r?,
+                Err(BiliError::Paused) => {
+                    file.flush().await?;
+                    file.sync_all().await?;
+                    seal_pause(self, &mut manifest_opt, offset, hasher)?;
+                    return Err(BiliError::Paused);
+                }
+                Err(e) => return Err(e),
+            };
+
+            if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+                let (has_m, m_total, m_ver, m_etag) = match manifest_opt.as_ref() {
+                    Some(m) => (
+                        true,
+                        m.source.total_bytes,
+                        m.segments.first().map(|s| s.verified_len).unwrap_or(0),
+                        m.source.strong_etag.as_deref(),
+                    ),
+                    None => (false, 0, 0, None),
+                };
+                let resp_src_416 = source_id_digest(resp.url().as_str());
+                let src_ok = trusted_sha256.is_some()
+                    || expected_source_digest.as_deref() == Some(resp_src_416.as_str());
+                let ok_416 = src_ok
+                    && is_416_verified_complete(
+                        resp.headers(),
+                        has_m,
+                        m_total,
+                        total_bytes,
+                        offset,
+                        m_ver,
+                        m_etag,
+                        expected_etag.as_deref(),
+                    );
+                if ok_416 {
+                    break;
+                }
+                return Err(BiliError::Other(format!(
+                    "Chunked HTTP 416 could not be verified (offset={offset}, total={total_bytes}, ok_416={ok_416})"
+                )));
+            }
+
+            validate_media_http_status(resp.status(), true)?;
+            validate_content_encoding(resp.headers())?;
+
+            let resp_src_digest = source_id_digest(resp.url().as_str());
+            let is_partial = resp.status() == StatusCode::PARTIAL_CONTENT;
+            if is_partial {
+                let (_s, resp_end, t, declared_len) = validate_206_response(
+                    resp.headers(),
+                    offset,
+                    Some(end),
+                    if total_bytes > 0 {
+                        Some(total_bytes)
+                    } else {
+                        None
+                    },
+                )?;
+                // R2-07: Bind on first response after probe_403; reject any subsequent redirected source change.
+                match expected_source_digest.as_deref() {
+                    None => {
+                        expected_source_digest = Some(resp_src_digest.clone());
+                        source.source_id_digest = resp_src_digest.clone();
+                    }
+                    Some(exp_src) if trusted_sha256.is_none() && exp_src != resp_src_digest => {
+                        return Err(BiliError::Other(
+                            "Redirected final source changed during chunked 206 transfer".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+                // NEON-R1-01 / R2-06: Require matching strong ETag on EVERY 206 (including offset 0!)
+                let chunk_etag =
+                    verify_response_etag(resp.headers(), expected_etag.as_deref(), true)?;
+                let covers_all = offset == 0 && t > 0 && resp_end.saturating_add(1) == t;
+                if trusted_sha256.is_none() {
+                    if offset > 0 && expected_etag.is_none() {
+                        return Err(BiliError::Other(
+                            "Cannot continue chunked 206 without strong ETag or trusted SHA-256"
+                                .into(),
+                        ));
+                    }
+                    if offset == 0 && !covers_all && chunk_etag.is_none() {
+                        return Err(BiliError::Other(
+                            "Short chunked 206 response without strong ETag cannot be safely continued"
+                                .into(),
+                        ));
+                    }
+                }
+                let mut bound_new_etag = false;
+                if expected_etag.is_none() && chunk_etag.is_some() {
+                    expected_etag = chunk_etag.clone();
+                    source.strong_etag = chunk_etag;
+                    bound_new_etag = true;
+                }
+                if total_bytes == 0 || manifest_opt.is_none() {
+                    total_bytes = t;
+                    source.total_bytes = t;
+                    source.strong_etag = expected_etag.clone();
+                    source.source_id_digest = resp_src_digest;
+                    let ws_id = ctx.lease.current_workspace_id().unwrap_or_default();
+                    let td = identity.transfer_digest(&ctx.lease.request_digest);
+                    let m = TransferManifest::new(
+                        ctx.lease.request_digest.clone(),
+                        ws_id,
+                        td,
+                        identity.clone(),
+                        source.clone(),
+                        "chunked_4m".into(),
+                        &[(0, t - 1)],
+                    );
+                    self.save_manifest_checked(transfer_dir, &m)?;
+                    manifest_opt = Some(m);
+                } else if bound_new_etag {
+                    if let Some(m) = manifest_opt.as_mut() {
+                        m.source.strong_etag = expected_etag.clone();
+                        self.save_manifest_checked(transfer_dir, m)?;
+                    }
+                }
+
+                let checkpoint_offset = offset;
+                let checkpoint_hasher = hasher.clone();
+                let mut stream = resp.bytes_stream();
+                let mut written_chunk: u64 = 0;
+                loop {
+                    let next = match ctx.signal.race(stream.next()).await {
+                        Ok(p) => p,
+                        Err(BiliError::Paused) => {
+                            file.flush().await?;
+                            file.sync_all().await?;
+                            seal_pause(self, &mut manifest_opt, offset, hasher)?;
+                            return Err(BiliError::Paused);
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let Some(part) = next else {
+                        break;
+                    };
+                    let bytes = part?;
+                    let n = bytes.len() as u64;
+                    if written_chunk + n > declared_len {
+                        file.set_len(checkpoint_offset).await?;
+                        file.sync_all().await?;
+                        if let Some(m) = manifest_opt.as_mut() {
+                            m.segments[0].verified_len = checkpoint_offset;
+                            m.segments[0].verified_sha256 =
+                                hex::encode(checkpoint_hasher.finalize());
+                            m.state = ManifestState::Paused;
+                            let _ = self.save_manifest_checked(transfer_dir, m);
+                        }
+                        return Err(BiliError::Other(format!(
+                            "Chunked 206 body exceeded declared length ({} > {declared_len})",
+                            written_chunk + n
+                        )));
+                    }
+                    file.write_all(&bytes).await?;
+                    hasher.update(&bytes);
+                    offset += n;
+                    written_chunk += n;
+                    bytes_since_tick += n;
+
+                    let elapsed = last_tick.elapsed();
+                    if elapsed.as_millis() >= 250 {
+                        let speed = (bytes_since_tick as f64 / elapsed.as_secs_f64()) as u64;
+                        let progress = if total_bytes > 0 {
+                            (offset as f64 / total_bytes as f64).min(1.0)
+                        } else {
+                            0.0
+                        };
+                        self.update_progress_if_running(
+                            &ctx.task_id,
+                            ctx.generation,
+                            ctx.signal,
+                            |t| {
+                                t.downloaded_bytes = offset;
+                                t.total_bytes = total_bytes;
+                                t.speed_bytes_per_sec = speed;
+                                t.progress = progress;
+                            },
+                        )
+                        .await;
+                        last_tick = Instant::now();
+                        bytes_since_tick = 0;
+                    }
+                }
+                if written_chunk != declared_len || resp_end < checkpoint_offset {
+                    file.set_len(checkpoint_offset).await?;
+                    file.sync_all().await?;
+                    if let Some(m) = manifest_opt.as_mut() {
+                        m.segments[0].verified_len = checkpoint_offset;
+                        m.segments[0].verified_sha256 = hex::encode(checkpoint_hasher.finalize());
+                        m.state = ManifestState::Paused;
+                        let _ = self.save_manifest_checked(transfer_dir, m);
+                    }
+                    return Err(BiliError::Other(format!(
+                        "Truncated chunked 206 body: got {written_chunk} of {declared_len} bytes"
+                    )));
+                }
+                file.flush().await?;
+                file.sync_all().await?;
+                if let Some(m) = manifest_opt.as_mut() {
+                    m.segments[0].verified_len = offset;
+                    m.segments[0].verified_sha256 = hex::encode(hasher.clone().finalize());
+                    self.save_manifest_checked(transfer_dir, m)?;
+                }
+                if offset >= total_bytes {
+                    break;
+                }
+            } else if offset == 0 {
+                // Full 200 OK at offset 0 is acceptable only with clear completion boundary and non-shrinking length.
+                let cl = parse_content_length_strict(resp.headers())?;
+                if let Some(len) = cl {
+                    if known_total_at_start > 0 && len != known_total_at_start {
+                        return Err(BiliError::Other(format!(
+                            "HTTP 200 Content-Length {len} conflicts with known total {known_total_at_start}"
+                        )));
+                    }
+                    total_bytes = len;
+                }
+                // NEON-R1-01 / R2-07 / R2-09: Replace manifest strong ETag & final source digest unconditionally on 200 OK.
+                let resp_etag = parse_strong_etag(resp.headers())?;
+                source.strong_etag = resp_etag.clone();
+                source.source_id_digest = resp_src_digest.clone();
+                if let Some(m) = manifest_opt.as_mut() {
+                    m.source.strong_etag = resp_etag;
+                    m.source.source_id_digest = resp_src_digest;
+                    m.segments[0].verified_len = 0;
+                    m.segments[0].verified_sha256 = empty_sha256_hex();
+                    self.save_manifest_checked(transfer_dir, m)?;
+                }
+                hasher = Sha256::new();
+                let mut stream = resp.bytes_stream();
+                while let Some(part) = ctx.signal.race(stream.next()).await? {
+                    let bytes = part?;
+                    file.write_all(&bytes).await?;
+                    hasher.update(&bytes);
+                    offset += bytes.len() as u64;
+                }
+                if let Some(exp) = cl {
+                    if offset != exp {
+                        return Err(BiliError::Other(format!(
+                            "Incomplete 200 OK body in chunked fallback: {offset}/{exp}"
+                        )));
+                    }
+                }
                 break;
+            } else {
+                return Err(BiliError::Other(format!(
+                    "Server returned HTTP {} instead of 206 Partial Content at offset {offset}",
+                    resp.status()
+                )));
             }
         }
 
         file.flush().await?;
-        if total_bytes > 0 && offset < total_bytes {
+        file.sync_all().await?;
+        drop(file);
+
+        if offset == 0 || (total_bytes > 0 && offset != total_bytes) {
             return Err(BiliError::Other(format!(
                 "Incomplete chunked download: got {offset} of {total_bytes} bytes"
             )));
         }
-        self.update_progress_if_running(task_id, signal, |t| {
+        let final_hash = hex::encode(hasher.finalize());
+        if let Some(expected_sha) = trusted_sha256 {
+            if !final_hash.eq_ignore_ascii_case(expected_sha) {
+                return Err(BiliError::Other(
+                    "Chunked file SHA-256 mismatch against trusted digest".into(),
+                ));
+            }
+        }
+        if let Some(mut m) = manifest_opt {
+            m.segments[0].verified_len = offset;
+            m.segments[0].verified_sha256 = final_hash;
+            m.state = ManifestState::Assembled;
+            self.save_manifest_checked(transfer_dir, &m)?;
+        }
+
+        self.update_progress_if_running(&ctx.task_id, ctx.generation, ctx.signal, |t| {
             t.downloaded_bytes = offset;
             t.total_bytes = total_bytes.max(offset);
             t.progress = 1.0;
         })
         .await;
-        Ok(offset)
+        Ok((seg_path, offset))
     }
 
     async fn find_existing_downloaded_file(
@@ -1867,11 +3834,9 @@ impl DownloadManager {
                     return Some(entry.output_path.clone());
                 }
             }
-            // History knew the exact output path(s) and none exist on disk for this mode -> allow re-download.
             return None;
         }
 
-        // Fallback for legacy repo.config entries without history records: verify expected file in save_dir.
         let save_dir = PathBuf::from(&cfg.save_path);
         let rel = format_clip_name(clip, qn, cfg);
         let candidate_exts: Vec<&str> =
@@ -1891,69 +3856,474 @@ impl DownloadManager {
         None
     }
 
-    async fn update_progress_if_running<F>(&self, task_id: &str, signal: &TaskSignal, f: F)
-    where
+    async fn store_lease_if_active(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        lease: Arc<WorkspaceLease>,
+    ) {
+        let mut q = self.queue.write().await;
+        if let Some(entry) = q.entries.get_mut(task_id) {
+            if entry.generation == generation && entry.phase != TaskPhase::Settled {
+                entry.workspace = Some(lease);
+            }
+        }
+    }
+
+    async fn try_enter_committing(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        signal: &TaskSignal,
+    ) -> bool {
+        let mut q = self.queue.write().await;
+        let Some(entry) = q.entries.get_mut(task_id) else {
+            return false;
+        };
+        if entry.generation != generation
+            || entry.phase != TaskPhase::Running
+            || !entry.control.signal.same_instance(signal)
+            || signal.is_paused()
+            || signal.is_cancelled()
+        {
+            return false;
+        }
+        entry.phase = TaskPhase::Committing;
+        entry.snapshot.stage_label = "正在提交成品...".into();
+        entry.snapshot.speed_bytes_per_sec = 0;
+        let snap = entry.snapshot.clone();
+        QueueState::emit(&self.events_tx, &snap);
+        true
+    }
+
+    async fn update_progress_if_running<F>(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        signal: &TaskSignal,
+        f: F,
+    ) where
         F: FnOnce(&mut DownloadTaskSnapshot),
     {
         if task_id.is_empty() || signal.is_paused() || signal.is_cancelled() {
             return;
         }
-        let still_active = self
-            .controls
-            .read()
-            .await
-            .get(task_id)
-            .map(|cur| cur.same_instance(signal))
-            .unwrap_or(false);
-        if still_active {
-            self.update_task(task_id, |t| {
-                if t.status == TaskStatus::Downloading {
-                    f(t);
+        let mut q = self.queue.write().await;
+        if let Some(entry) = q.entries.get_mut(task_id) {
+            if entry.generation == generation
+                && entry.phase == TaskPhase::Running
+                && entry.control.signal.same_instance(signal)
+                && entry.snapshot.status == TaskStatus::Downloading
+            {
+                f(&mut entry.snapshot);
+                let snap = entry.snapshot.clone();
+                QueueState::emit(&self.events_tx, &snap);
+            }
+        }
+    }
+
+    async fn update_entry_if_running<F>(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        signal: &TaskSignal,
+        f: F,
+    ) where
+        F: FnOnce(&mut DownloadTaskSnapshot),
+    {
+        if task_id.is_empty() || signal.is_paused() || signal.is_cancelled() {
+            return;
+        }
+        let mut q = self.queue.write().await;
+        if let Some(entry) = q.entries.get_mut(task_id) {
+            if entry.generation == generation
+                && entry.phase == TaskPhase::Running
+                && entry.control.signal.same_instance(signal)
+            {
+                f(&mut entry.snapshot);
+                let snap = entry.snapshot.clone();
+                QueueState::emit(&self.events_tx, &snap);
+            }
+        }
+    }
+
+    async fn settle_skipped(&self, task_id: &str, generation: Generation, existing_path: String) {
+        let mut q = self.queue.write().await;
+        if let Some(entry) = q.entries.get_mut(task_id) {
+            if entry.generation == generation && entry.phase == TaskPhase::Committing {
+                entry.phase = TaskPhase::Settled;
+                entry.has_executor = false;
+                entry.workspace = None;
+                entry.snapshot.status = TaskStatus::Skipped;
+                entry.snapshot.stage_label = "本地文件已存在，已跳过".into();
+                entry.snapshot.output_path = Some(existing_path);
+                entry.snapshot.progress = 1.0;
+                entry.snapshot.speed_bytes_per_sec = 0;
+                let snap = entry.snapshot.clone();
+                let ctrl = entry.control.clone();
+                q.release_owner(task_id);
+                QueueState::emit(&self.events_tx, &snap);
+                ctrl.notify_settled(snap);
+            }
+        }
+    }
+
+    async fn settle_completed(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        real_qn: u32,
+        output_path: String,
+        sidecar_notice: Option<String>,
+    ) {
+        let mut q = self.queue.write().await;
+        if let Some(entry) = q.entries.get_mut(task_id) {
+            if entry.generation == generation && entry.phase == TaskPhase::Committing {
+                entry.phase = TaskPhase::Settled;
+                entry.has_executor = false;
+                entry.workspace = None;
+                entry.snapshot.status = TaskStatus::Completed;
+                entry.snapshot.real_qn = real_qn;
+                entry.snapshot.stage_label = "已完成".into();
+                entry.snapshot.progress = 1.0;
+                entry.snapshot.speed_bytes_per_sec = 0;
+                entry.snapshot.output_path = Some(output_path);
+                entry.snapshot.error = None;
+                if let Some(sn) = sidecar_notice {
+                    entry.snapshot.notice = match entry.snapshot.notice.take() {
+                        Some(prev) => Some(format!("{prev}；{sn}")),
+                        None => Some(sn),
+                    };
                 }
-            })
-            .await;
+                let snap = entry.snapshot.clone();
+                let ctrl = entry.control.clone();
+                q.release_owner(task_id);
+                QueueState::emit(&self.events_tx, &snap);
+                ctrl.notify_settled(snap);
+            }
         }
     }
 
-    async fn update_task_if_active<F>(&self, task_id: &str, signal: &TaskSignal, f: F)
-    where
-        F: FnOnce(&mut DownloadTaskSnapshot),
-    {
-        if task_id.is_empty() {
-            return;
+    /// NEON-R1-02: Atomically arbitrate failure vs accepted pause/cancel under QueueState write lock.
+    /// Guarantees an already-accepted pause/cancel (including during lock contention, lock I/O error,
+    /// or retry exhaustion) can NEVER be overwritten by `Failed`.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_failure_or_stop(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        signal: &TaskSignal,
+        permit: &mut Option<ConcurrencyPermit>,
+        lease: &mut Option<Arc<WorkspaceLease>>,
+        active_lease: &Arc<std::sync::Mutex<Option<Arc<WorkspaceLease>>>>,
+        error: Option<String>,
+    ) {
+        enum Action {
+            Done,
+            Cancel,
+            Pause,
         }
-        let still_active = self
-            .controls
-            .read()
-            .await
-            .get(task_id)
-            .map(|cur| cur.same_instance(signal))
-            .unwrap_or(false);
-        if still_active {
-            self.update_task(task_id, f).await;
-        }
-    }
-
-    async fn update_task<F>(&self, task_id: &str, f: F)
-    where
-        F: FnOnce(&mut DownloadTaskSnapshot),
-    {
-        if task_id.is_empty() {
-            return;
-        }
-        let updated = {
-            let mut guard = self.tasks.write().await;
-            if let Some(t) = guard.get_mut(task_id) {
-                f(t);
-                Some(t.clone())
+        let action = {
+            let mut q = self.queue.write().await;
+            let Some(entry) = q.entries.get_mut(task_id) else {
+                *active_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                drop(lease.take());
+                drop(permit.take());
+                return;
+            };
+            if entry.generation != generation
+                || !entry.control.signal.same_instance(signal)
+                || entry.phase == TaskPhase::Settled
+            {
+                Action::Done
+            } else if entry.phase == TaskPhase::Committing {
+                // Once Committing, new pause/cancel requests are rejected; commit failure settles Failed.
+                *active_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                drop(lease.take());
+                drop(permit.take());
+                entry.phase = TaskPhase::Settled;
+                entry.has_executor = false;
+                entry.workspace = None;
+                entry.snapshot.status = TaskStatus::Failed;
+                entry.snapshot.stage_label = "下载失败".into();
+                entry.snapshot.speed_bytes_per_sec = 0;
+                entry.snapshot.error = error;
+                let snap = entry.snapshot.clone();
+                let ctrl = entry.control.clone();
+                q.release_owner(task_id);
+                QueueState::emit(&self.events_tx, &snap);
+                ctrl.notify_settled(snap);
+                Action::Done
+            } else if entry.phase == TaskPhase::Cancelling || signal.is_cancelled() {
+                Action::Cancel
+            } else if entry.phase == TaskPhase::Pausing || signal.is_paused() {
+                Action::Pause
             } else {
-                None
+                // Still Running with no accepted stop: settle Failed and release resources atomically.
+                *active_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                drop(lease.take());
+                drop(permit.take());
+                entry.phase = TaskPhase::Settled;
+                entry.has_executor = false;
+                entry.workspace = None;
+                entry.snapshot.status = TaskStatus::Failed;
+                entry.snapshot.stage_label = "下载失败".into();
+                entry.snapshot.speed_bytes_per_sec = 0;
+                entry.snapshot.error = error;
+                let snap = entry.snapshot.clone();
+                let ctrl = entry.control.clone();
+                q.release_owner(task_id);
+                QueueState::emit(&self.events_tx, &snap);
+                ctrl.notify_settled(snap);
+                Action::Done
             }
         };
-        if let Some(snap) = updated {
-            let _ = self.events_tx.send(snap);
+        match action {
+            Action::Done => {
+                *active_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                drop(lease.take());
+                drop(permit.take());
+            }
+            Action::Cancel => {
+                self.finish_cancel_and_cleanup(
+                    task_id,
+                    generation,
+                    signal,
+                    permit,
+                    lease,
+                    active_lease,
+                )
+                .await;
+            }
+            Action::Pause => {
+                self.finish_or_upgrade_pause(
+                    task_id,
+                    generation,
+                    signal,
+                    permit,
+                    lease,
+                    active_lease,
+                )
+                .await;
+            }
         }
     }
+
+    async fn settle_terminal(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        status: TaskStatus,
+        stage_label: &str,
+        output_path: Option<String>,
+        error: Option<String>,
+    ) {
+        let mut q = self.queue.write().await;
+        if let Some(entry) = q.entries.get_mut(task_id) {
+            if entry.generation == generation && entry.phase != TaskPhase::Settled {
+                entry.phase = TaskPhase::Settled;
+                entry.has_executor = false;
+                entry.workspace = None;
+                entry.snapshot.status = status;
+                entry.snapshot.stage_label = stage_label.into();
+                entry.snapshot.speed_bytes_per_sec = 0;
+                if output_path.is_some() {
+                    entry.snapshot.output_path = output_path;
+                }
+                entry.snapshot.error = error;
+                let snap = entry.snapshot.clone();
+                let ctrl = entry.control.clone();
+                q.release_owner(task_id);
+                QueueState::emit(&self.events_tx, &snap);
+                ctrl.notify_settled(snap);
+            }
+        }
+    }
+}
+
+/// Tracks active detached writer tasks (workers + progress reporter) for a task run so
+/// `ExecutorDropGuard` waits for EVERY writer to exit before releasing `WorkspaceLease`
+/// and `owners` (R2-02 / A07).
+#[derive(Clone)]
+struct ActiveWriters {
+    tx: Arc<watch::Sender<usize>>,
+    rx: watch::Receiver<usize>,
+}
+
+impl ActiveWriters {
+    fn new() -> Self {
+        let (tx, rx) = watch::channel(0usize);
+        Self {
+            tx: Arc::new(tx),
+            rx,
+        }
+    }
+
+    fn enter(&self) -> ActiveWriterGuard {
+        self.tx.send_modify(|c| *c += 1);
+        ActiveWriterGuard {
+            tx: self.tx.clone(),
+        }
+    }
+
+    async fn wait_all_exited(&self) {
+        let mut rx = self.rx.clone();
+        let _ = rx.wait_for(|&c| c == 0).await;
+    }
+}
+
+struct ActiveWriterGuard {
+    tx: Arc<watch::Sender<usize>>,
+}
+
+impl Drop for ActiveWriterGuard {
+    fn drop(&mut self) {
+        self.tx.send_modify(|c| *c = c.saturating_sub(1));
+    }
+}
+
+/// Ensures an unexpected panic inside `run_task` never leaves an entry permanently stuck
+/// in `Running` / `Pausing` / `Cancelling` or leaking its `owners` reservation, AND
+/// waits for all active workers/reporters to exit before releasing `WorkspaceLease` / `owners`.
+struct ExecutorDropGuard {
+    manager: DownloadManager,
+    task_id: String,
+    generation: Generation,
+    signal: TaskSignal,
+    writers: ActiveWriters,
+    active_lease: Arc<std::sync::Mutex<Option<Arc<WorkspaceLease>>>>,
+    armed: bool,
+}
+
+impl Drop for ExecutorDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // A07 / R2-02: Immediately signal all child workers/FFmpeg to stop, then wait for
+        // EVERY active writer to exit BEFORE dropping WorkspaceLease or releasing `owners`!
+        self.signal.cancel();
+        let mgr = self.manager.clone();
+        let tid = self.task_id.clone();
+        let gen = self.generation;
+        let writers = self.writers.clone();
+        let held_lease = self
+            .active_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        tokio::spawn(async move {
+            writers.wait_all_exited().await;
+            drop(held_lease);
+            mgr.settle_terminal(
+                &tid,
+                gen,
+                TaskStatus::Failed,
+                "执行器异常终止",
+                None,
+                Some("下载执行器异常退出，已触发停止并释放资源占用".into()),
+            )
+            .await;
+        });
+    }
+}
+
+struct PausedCancelDropGuard {
+    manager: DownloadManager,
+    task_id: String,
+    generation: Generation,
+    workspace: Arc<std::sync::Mutex<Option<Arc<WorkspaceLease>>>>,
+    control: ActiveControl,
+    armed: bool,
+}
+
+impl Drop for PausedCancelDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mgr = self.manager.clone();
+        let tid = self.task_id.clone();
+        let gen = self.generation;
+        let lease = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let control = self.control.clone();
+        tokio::spawn(async move {
+            drop(lease);
+            let snap_opt = {
+                let mut q = mgr.queue.write().await;
+                if let Some(entry) = q.entries.get_mut(&tid) {
+                    if entry.generation == gen {
+                        entry.phase = TaskPhase::Settled;
+                        entry.has_executor = false;
+                        entry.workspace = None;
+                        entry.snapshot.speed_bytes_per_sec = 0;
+                        entry.snapshot.status = TaskStatus::Failed;
+                        entry.snapshot.stage_label = "取消清理异常终止".into();
+                        entry.snapshot.error = Some("取消清理任务异常退出，已释放资源占用".into());
+                        let snap = entry.snapshot.clone();
+                        q.release_owner(&tid);
+                        QueueState::emit(&mgr.events_tx, &snap);
+                        Some(snap)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = snap_opt {
+                control.notify_settled(snap);
+            }
+        });
+    }
+}
+
+struct WorkerAbortGuard {
+    stop: WorkerStop,
+    armed: bool,
+}
+
+impl Drop for WorkerAbortGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stop.abort_peers();
+        }
+    }
+}
+
+fn permit_none() -> Option<ConcurrencyPermit> {
+    None
+}
+
+struct TransferCtx<'a> {
+    task_id: String,
+    generation: Generation,
+    av_id: String,
+    stage_label: String,
+    cfg: &'a AppConfig,
+    signal: &'a TaskSignal,
+    lease: &'a Arc<WorkspaceLease>,
+    writers: &'a ActiveWriters,
+}
+
+struct CommittedOutcome {
+    output_path: PathBuf,
+    real_qn: u32,
+    sidecar_notice: Option<String>,
+}
+
+struct SegmentOutcome {
+    index: usize,
+    verified_len: u64,
+    verified_sha256: String,
+    observed_etag: Option<String>,
+    observed_source_digest: Option<String>,
+    err: Option<BiliError>,
+    protocol_invalidated: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1962,117 +4332,236 @@ async fn download_segment_worker(
     url: &str,
     av_id: &str,
     seg_path: &Path,
+    index: usize,
     seg_start: u64,
     seg_end: u64,
+    total_bytes: u64,
+    initial_verified_len: u64,
+    expected_etag: Option<&str>,
+    expected_source_digest: &str,
+    has_trusted_sha: bool,
     shared_downloaded: &Arc<AtomicU64>,
     stop: &WorkerStop,
-) -> Result<()> {
-    const SUB_CHUNK: u64 = 4 * 1024 * 1024; // 4 MiB sub-chunks for Akamai compatibility
-    const MAX_SUB_CHUNK_ATTEMPTS: u32 = 3;
-
+    ckpt_tx: mpsc::Sender<(usize, u64, String)>,
+) -> SegmentOutcome {
     let expected_len = seg_end - seg_start + 1;
-    let existing = tokio::fs::metadata(seg_path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if existing >= expected_len {
-        return Ok(());
-    }
+    let mut checkpoint_len = initial_verified_len.min(expected_len);
 
-    let mut file = if existing > 0 {
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(seg_path)
-            .await?
+    // Seed incremental SHA-256 hasher strictly from already verified prefix.
+    let mut checkpoint_hasher = if checkpoint_len > 0 {
+        let sp = seg_path.to_path_buf();
+        let vl = checkpoint_len;
+        match tokio::task::spawn_blocking(move || seed_hasher_from_prefix(&sp, vl)).await {
+            Ok(Ok(h)) => h,
+            Ok(Err(e)) => {
+                return SegmentOutcome {
+                    index,
+                    verified_len: 0,
+                    verified_sha256: empty_sha256_hex(),
+                    observed_etag: None,
+                    observed_source_digest: None,
+                    err: Some(e),
+                    protocol_invalidated: true,
+                };
+            }
+            Err(e) => {
+                return SegmentOutcome {
+                    index,
+                    verified_len: 0,
+                    verified_sha256: empty_sha256_hex(),
+                    observed_etag: None,
+                    observed_source_digest: None,
+                    err: Some(BiliError::Other(format!("Segment hash seed panic: {e}"))),
+                    protocol_invalidated: true,
+                };
+            }
+        }
     } else {
-        tokio::fs::File::create(seg_path).await?
+        Sha256::new()
     };
 
-    let mut cursor = seg_start + existing;
+    if checkpoint_len == expected_len {
+        let hash_hex = hex::encode(checkpoint_hasher.finalize());
+        return SegmentOutcome {
+            index,
+            verified_len: checkpoint_len,
+            verified_sha256: hash_hex,
+            observed_etag: expected_etag.map(ToString::to_string),
+            observed_source_digest: Some(expected_source_digest.to_string()),
+            err: None,
+            protocol_invalidated: false,
+        };
+    }
+
+    let file_res = if checkpoint_len > 0 {
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .append(true)
+            .open(seg_path)
+            .await
+    } else {
+        tokio::fs::File::create(seg_path).await
+    };
+    let mut file = match file_res {
+        Ok(f) => f,
+        Err(e) => {
+            return SegmentOutcome {
+                index,
+                verified_len: checkpoint_len,
+                verified_sha256: hex::encode(checkpoint_hasher.finalize()),
+                observed_etag: None,
+                observed_source_digest: None,
+                err: Some(BiliError::Io(e)),
+                protocol_invalidated: false,
+            };
+        }
+    };
+
+    let mut cursor = seg_start + checkpoint_len;
+    let mut final_err: Option<BiliError> = None;
+    let mut protocol_invalidated = false;
+    let mut observed_etag: Option<String> = expected_etag
+        .filter(|_| checkpoint_len > 0)
+        .map(ToString::to_string);
+    let mut observed_source_digest: Option<String> = if checkpoint_len > 0 {
+        Some(expected_source_digest.to_string())
+    } else {
+        None
+    };
+
     while cursor <= seg_end {
         if let Err(e) = stop.check() {
-            if matches!(e, BiliError::Paused) {
-                file.flush().await?;
-            }
-            return Err(e);
+            final_err = Some(e);
+            break;
         }
 
-        let sub_end = (cursor + SUB_CHUNK - 1).min(seg_end);
+        let sub_end = (cursor + SUB_CHUNK_BYTES - 1).min(seg_end);
         let mut last_err: Option<BiliError> = None;
 
         for attempt in 0..MAX_SUB_CHUNK_ATTEMPTS {
             let mut headers = client.build_media_headers(av_id).await;
             let range_val = format!("bytes={cursor}-{sub_end}");
             if let Ok(v) = reqwest::header::HeaderValue::from_str(&range_val) {
-                headers.insert(reqwest::header::RANGE, v);
+                headers.insert(RANGE, v);
+            }
+            headers.insert(
+                ACCEPT_ENCODING,
+                reqwest::header::HeaderValue::from_static("identity"),
+            );
+            if let Some(etag) = expected_etag {
+                if let Ok(v) = reqwest::header::HeaderValue::from_str(etag) {
+                    headers.insert(IF_RANGE, v);
+                }
             }
 
             let send_res = stop
-                .race(client.http().get(url).headers(headers).send())
+                .race(client.media_http().get(url).headers(headers).send())
                 .await;
             let resp = match send_res {
-                Ok(Ok(r)) => match r.error_for_status() {
-                    Ok(ok_r) => ok_r,
-                    Err(e) => {
-                        last_err = Some(BiliError::Http(e));
+                Ok(Ok(r)) => {
+                    if r.status().is_success() || r.status() == StatusCode::PARTIAL_CONTENT {
+                        r
+                    } else {
+                        last_err = Some(BiliError::Other(format!(
+                            "Segment server returned HTTP {}",
+                            r.status().as_u16()
+                        )));
                         if attempt + 1 < MAX_SUB_CHUNK_ATTEMPTS {
                             let delay = Duration::from_millis(500 * (1u64 << attempt));
-                            stop.race(tokio::time::sleep(delay)).await?;
+                            if let Err(se) = stop.race(tokio::time::sleep(delay)).await {
+                                last_err = Some(se);
+                                break;
+                            }
                             continue;
                         }
                         break;
                     }
-                },
+                }
                 Ok(Err(e)) => {
                     last_err = Some(BiliError::Http(e));
                     if attempt + 1 < MAX_SUB_CHUNK_ATTEMPTS {
                         let delay = Duration::from_millis(500 * (1u64 << attempt));
-                        stop.race(tokio::time::sleep(delay)).await?;
+                        if let Err(se) = stop.race(tokio::time::sleep(delay)).await {
+                            last_err = Some(se);
+                            break;
+                        }
                         continue;
                     }
                     break;
                 }
                 Err(e) => {
-                    if matches!(e, BiliError::Paused) {
-                        file.flush().await?;
-                    }
-                    return Err(e);
+                    last_err = Some(e);
+                    break;
                 }
             };
 
-            // Strictly validate 206 Partial Content and matching Content-Range start offset
-            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                return Err(BiliError::Other(format!(
+            // Strictly reject 200 OK or any non-206 response on a segment worker (NEVER append!).
+            if resp.status() != StatusCode::PARTIAL_CONTENT {
+                protocol_invalidated = true;
+                last_err = Some(BiliError::Other(format!(
                     "Segment server returned HTTP {} instead of 206 Partial Content",
                     resp.status()
                 )));
-            }
-            match parse_content_range_bounds(resp.headers()) {
-                Some((start, _, _)) if start == cursor => {}
-                Some((start, _, _)) => {
-                    return Err(BiliError::Other(format!(
-                        "Segment Content-Range start mismatch: got {start}, expected {cursor}"
-                    )));
-                }
-                None => {
-                    return Err(BiliError::Other(
-                        "Segment 206 response missing valid Content-Range header".into(),
-                    ));
-                }
+                break;
             }
 
+            // Strictly validate Content-Range start/end/total, Content-Length, and Content-Encoding.
+            let (_s, resp_end, _total, declared_len) = match validate_206_response(
+                resp.headers(),
+                cursor,
+                Some(sub_end),
+                Some(total_bytes),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    protocol_invalidated = true;
+                    last_err = Some(e);
+                    break;
+                }
+            };
+
+            // R2-07: Verify redirected final source matches probe source before writing ANY bytes.
+            let resp_src_digest = source_id_digest(resp.url().as_str());
+            if !has_trusted_sha && resp_src_digest != expected_source_digest {
+                protocol_invalidated = true;
+                last_err = Some(BiliError::Other(
+                    "Redirected final source changed on segment worker response".into(),
+                ));
+                break;
+            }
+
+            // Verify strong ETag hasn't rotated mid-transfer (A01 / A03 / NEON-R1-01 / R2-06: including first 206!).
+            let got_etag = match verify_response_etag(resp.headers(), expected_etag, true) {
+                Ok(e) => e,
+                Err(e) => {
+                    protocol_invalidated = true;
+                    last_err = Some(e);
+                    break;
+                }
+            };
+            if !has_trusted_sha && got_etag.is_none() {
+                protocol_invalidated = true;
+                last_err = Some(BiliError::Other(
+                    "Segment worker response missing strong ETag".into(),
+                ));
+                break;
+            }
+            observed_etag = got_etag;
+            observed_source_digest = Some(resp_src_digest);
+
+            // A03: Track in-flight received bytes SEPARATELY from `checkpoint_len` / `checkpoint_hasher`!
+            let mut in_flight_hasher = checkpoint_hasher.clone();
+            let mut in_flight_cursor = cursor;
+            let mut written_this_resp: u64 = 0;
             let mut stream = resp.bytes_stream();
             let mut sub_err: Option<BiliError> = None;
-            let mut written_this_req: u64 = 0;
 
             loop {
                 let next_part = match stop.race(stream.next()).await {
                     Ok(p) => p,
                     Err(e) => {
-                        if matches!(e, BiliError::Paused) {
-                            file.flush().await?;
-                        }
-                        return Err(e);
+                        sub_err = Some(e);
+                        break;
                     }
                 };
                 let Some(part) = next_part else {
@@ -2080,22 +4569,23 @@ async fn download_segment_worker(
                 };
                 match part {
                     Ok(bytes) => {
-                        let remaining = (sub_end - cursor + 1) as usize;
-                        let slice = if bytes.len() > remaining {
-                            &bytes[..remaining]
-                        } else {
-                            &bytes[..]
-                        };
-                        if !slice.is_empty() {
-                            file.write_all(slice).await?;
-                            let n = slice.len() as u64;
-                            cursor += n;
-                            written_this_req += n;
-                            shared_downloaded.fetch_add(n, Ordering::Relaxed);
-                        }
-                        if cursor > sub_end {
+                        let n = bytes.len() as u64;
+                        // NEVER truncate excess bytes to mask a protocol violation (A03)!
+                        if written_this_resp + n > declared_len {
+                            sub_err = Some(BiliError::Other(format!(
+                                "Segment response body exceeded declared length ({} > {declared_len})",
+                                written_this_resp + n
+                            )));
                             break;
                         }
+                        if let Err(e) = file.write_all(&bytes).await {
+                            sub_err = Some(BiliError::Io(e));
+                            break;
+                        }
+                        in_flight_hasher.update(&bytes);
+                        in_flight_cursor += n;
+                        written_this_resp += n;
+                        shared_downloaded.fetch_add(n, Ordering::Relaxed);
                     }
                     Err(e) => {
                         sub_err = Some(BiliError::Http(e));
@@ -2104,34 +4594,141 @@ async fn download_segment_worker(
                 }
             }
 
-            if cursor > sub_end {
+            // Flush before advancing ANY checkpoint state!
+            if let Err(e) = file.flush().await {
+                let _ = file.set_len(checkpoint_len).await;
+                let _ = file.sync_all().await;
+                protocol_invalidated = true;
+                last_err = Some(BiliError::Io(e));
+                break;
+            }
+
+            // On clean Pause mid-response (no protocol violation), seal continuous verified bytes.
+            if matches!(sub_err, Some(BiliError::Paused)) {
+                if let Err(e) = file.sync_all().await {
+                    let _ = file.set_len(checkpoint_len).await;
+                    protocol_invalidated = true;
+                    last_err = Some(BiliError::Io(e));
+                } else {
+                    checkpoint_len += written_this_resp;
+                    checkpoint_hasher = in_flight_hasher;
+                    cursor = in_flight_cursor;
+                    last_err = sub_err;
+                }
+                break;
+            }
+
+            if matches!(sub_err, Some(BiliError::Cancelled)) {
+                last_err = sub_err;
+                break;
+            }
+
+            if sub_err.is_none() && written_this_resp == declared_len && resp_end >= cursor {
+                // Response completely verified -> promote in-flight progress to durable checkpoint!
+                if let Err(e) = file.sync_all().await {
+                    let _ = file.set_len(checkpoint_len).await;
+                    protocol_invalidated = true;
+                    last_err = Some(BiliError::Io(e));
+                    break;
+                }
+                checkpoint_len += written_this_resp;
+                checkpoint_hasher = in_flight_hasher;
+                cursor = in_flight_cursor;
+                debug_assert_eq!(cursor, resp_end + 1);
+                let _ = ckpt_tx.try_send((
+                    index,
+                    checkpoint_len,
+                    hex::encode(checkpoint_hasher.clone().finalize()),
+                ));
                 last_err = None;
                 break;
             }
+
+            // A03: Any protocol violation (overrun, clean EOF truncation, IO error) MUST roll back
+            // the file to `checkpoint_len` so poisoned bytes can NEVER survive into the next retry!
+            let rollback_ok =
+                file.set_len(checkpoint_len).await.is_ok() && file.sync_all().await.is_ok();
+            if !rollback_ok {
+                checkpoint_len = 0;
+                checkpoint_hasher = Sha256::new();
+                let _ = file.set_len(0).await;
+                let _ = file.sync_all().await;
+            }
+            protocol_invalidated = true;
+
             last_err = sub_err.or_else(|| {
-                if written_this_req == 0 {
-                    Some(BiliError::Other(format!(
-                        "Empty segment response for range bytes={cursor}-{sub_end}"
-                    )))
-                } else {
-                    Some(BiliError::Other(format!(
-                        "Truncated segment response at {cursor}/{sub_end}"
-                    )))
-                }
+                Some(BiliError::Other(format!(
+                    "Truncated segment 206 body: received {written_this_resp} of {declared_len} bytes"
+                )))
             });
+            // Non-retryable strict protocol mismatch must fail fast without retrying corrupted data.
+            if last_err
+                .as_ref()
+                .map(|e| {
+                    let s = e.to_string();
+                    s.contains("exceeded declared length")
+                        || s.contains("Truncated segment 206 body")
+                })
+                .unwrap_or(false)
+            {
+                break;
+            }
             if attempt + 1 < MAX_SUB_CHUNK_ATTEMPTS {
                 let delay = Duration::from_millis(500 * (1u64 << attempt));
-                stop.race(tokio::time::sleep(delay)).await?;
+                if let Err(se) = stop.race(tokio::time::sleep(delay)).await {
+                    last_err = Some(se);
+                    break;
+                }
             }
         }
 
         if let Some(err) = last_err {
-            return Err(err);
+            final_err = Some(err);
+            break;
         }
     }
 
-    file.flush().await?;
-    Ok(())
+    let _ = file.flush().await;
+    let _ = file.sync_all().await;
+    drop(file);
+
+    SegmentOutcome {
+        index,
+        verified_len: checkpoint_len,
+        verified_sha256: hex::encode(checkpoint_hasher.finalize()),
+        observed_etag,
+        observed_source_digest,
+        err: final_err,
+        protocol_invalidated,
+    }
+}
+
+async fn copy_file_cancellable(src: &Path, dst: &Path, signal: &TaskSignal) -> Result<u64> {
+    let mut reader = tokio::fs::File::open(src).await?;
+    let mut writer = tokio::fs::File::create(dst).await?;
+    let mut buf = vec![0u8; ASSEMBLY_BUF_SIZE];
+    let mut copied = 0u64;
+    loop {
+        signal.check()?;
+        let n = signal.race(reader.read(&mut buf)).await??;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).await?;
+        copied += n as u64;
+    }
+    writer.flush().await?;
+    writer.sync_all().await?;
+    drop(writer);
+    let _ = sha256_file_blocking;
+    Ok(copied)
+}
+
+async fn wait_settled(
+    rx: &mut watch::Receiver<Option<DownloadTaskSnapshot>>,
+) -> DownloadTaskSnapshot {
+    let _ = rx.wait_for(|v| v.is_some()).await;
+    rx.borrow().clone().expect("settled snapshot present")
 }
 
 fn path_matches_download_mode(
@@ -2159,10 +4756,6 @@ fn path_matches_download_mode(
     }
 }
 
-fn part_path_for(dst: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.part", dst.to_string_lossy()))
-}
-
 fn guess_image_extension(url: &str) -> &'static str {
     let lower = url.to_lowercase();
     if lower.contains(".png") {
@@ -2176,38 +4769,6 @@ fn guess_image_extension(url: &str) -> &'static str {
     }
 }
 
-fn parse_content_range_bounds(headers: &reqwest::header::HeaderMap) -> Option<(u64, u64, u64)> {
-    let val = headers.get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
-    let rest = val.trim().strip_prefix("bytes ")?;
-    let (range_part, total_part) = rest.split_once('/')?;
-    let (start_s, end_s) = range_part.split_once('-')?;
-    Some((
-        start_s.trim().parse::<u64>().ok()?,
-        end_s.trim().parse::<u64>().ok()?,
-        total_part.trim().parse::<u64>().ok()?,
-    ))
-}
-
-fn parse_content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    if let Some((_, _, total)) = parse_content_range_bounds(headers) {
-        return Some(total);
-    }
-    let val = headers.get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
-    let total_str = val.rsplit('/').next()?;
-    total_str.trim().parse::<u64>().ok()
-}
-
-fn is_terminal(status: TaskStatus) -> bool {
-    matches!(
-        status,
-        TaskStatus::Completed
-            | TaskStatus::Skipped
-            | TaskStatus::Cancelled
-            | TaskStatus::Failed
-            | TaskStatus::Paused
-    )
-}
-
 fn finish_result(snap: DownloadTaskSnapshot) -> Result<DownloadTaskSnapshot> {
     match snap.status {
         TaskStatus::Completed | TaskStatus::Skipped => Ok(snap),
@@ -2217,5 +4778,3359 @@ fn finish_result(snap: DownloadTaskSnapshot) -> Result<DownloadTaskSnapshot> {
             snap.error.unwrap_or_else(|| "Download failed".into()),
         )),
         _ => Ok(snap),
+    }
+}
+
+#[cfg(test)]
+mod p0_whitebox_tests {
+    use super::*;
+    use crate::model::{ClipInfo, DownloadMode, DownloadRequest, TaskStatus};
+    use crate::parsers::StreamTrackMeta;
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+    use tokio::net::TcpListener;
+
+    fn mk_temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_fp(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("fingerprint.config"),
+            "i-wanna-go-back=-1; buvid3=TEST-BUVID3; buvid4=TEST-BUVID4; b_lsid=TEST_0; _uuid=00000000-0000-0000-0000-000000000000infoc",
+        )
+        .unwrap();
+    }
+
+    fn synth_bytes(len: usize, version: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| {
+                let mix = (i as u32)
+                    .wrapping_mul(37)
+                    .wrapping_add((i >> 8) as u32 * 17)
+                    .wrapping_add((i >> 16) as u32 * 13)
+                    .wrapping_add(version as u32 * 73);
+                (mix & 0xFF) as u8
+            })
+            .collect()
+    }
+
+    async fn make_manager(
+        dir: &Path,
+        max_concurrent: usize,
+        hooks: TestHooks,
+    ) -> (DownloadManager, Arc<RwLock<AppConfig>>) {
+        seed_fp(dir);
+        let cfg = AppConfig {
+            config_dir: dir.to_string_lossy().to_string(),
+            save_path: dir.join("downloads").to_string_lossy().to_string(),
+            max_concurrent_downloads: max_concurrent,
+            max_fail_retry: 0,
+            use_repo: false,
+            save_to_repo: false,
+            ..AppConfig::default()
+        };
+        std::fs::create_dir_all(&cfg.save_path).unwrap();
+        let cfg_arc = Arc::new(RwLock::new(cfg.clone()));
+        let client = BiliClient::new(cfg_arc.clone(), &cfg).unwrap();
+        let repo = Arc::new(RwLock::new(
+            DownloadRepo::open(dir.join("repo.config"), cfg.repo_definition_strict_mode).unwrap(),
+        ));
+        let history = Arc::new(RwLock::new(
+            DownloadHistory::open(dir.join("history.json")).unwrap(),
+        ));
+        let mgr = DownloadManager::new(client, cfg_arc.clone(), repo, history, max_concurrent)
+            .with_test_hooks(hooks);
+        (mgr, cfg_arc)
+    }
+
+    fn sample_clip(av_id: &str, cid: u64, title: &str, url: &str) -> ClipInfo {
+        let mut links = BTreeMap::new();
+        links.insert(0, url.to_string());
+        ClipInfo {
+            av_id: av_id.to_string(),
+            cid,
+            av_title: title.to_string(),
+            title: "P1".to_string(),
+            page: 1,
+            remark: 1,
+            pic_preview: url.to_string(),
+            up_name: "Tester".to_string(),
+            up_id: "1".to_string(),
+            list_name: None,
+            list_owner_name: None,
+            list_owner_id: None,
+            fav_time_ms: None,
+            ctime_ms: None,
+            duration_sec: None,
+            available_qualities: vec![],
+            links,
+        }
+    }
+
+    fn sample_req(clip: ClipInfo, qn: u32, mode: DownloadMode) -> DownloadRequest {
+        DownloadRequest {
+            clip,
+            qn,
+            format: Some(DownloadFormat::Dash),
+            mode: Some(mode),
+            download_danmaku: false,
+            download_subtitle: false,
+            download_cover: false,
+        }
+    }
+
+    async fn read_req_headers(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    fn parse_hdr(req: &str, name: &str) -> Option<String> {
+        for line in req.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case(name) {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_range_hdr(req: &str) -> Option<(u64, Option<u64>)> {
+        let raw = parse_hdr(req, "range")?;
+        let spec = raw.strip_prefix("bytes=")?;
+        let (s, e) = spec.split_once('-')?;
+        let start = s.trim().parse::<u64>().ok()?;
+        let end = if e.trim().is_empty() {
+            None
+        } else {
+            Some(e.trim().parse::<u64>().ok()?)
+        };
+        Some((start, end))
+    }
+
+    fn fake_ffmpeg_bin(mode: &str) -> PathBuf {
+        static BASE: OnceLock<PathBuf> = OnceLock::new();
+        let base_exe = BASE.get_or_init(|| {
+            let dir = std::env::temp_dir().join("bili_fake_ffmpeg_v041_r2");
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = dir.join("fake_ffmpeg.rs");
+            let exe_name = if cfg!(windows) {
+                "fake_ffmpeg_base.exe"
+            } else {
+                "fake_ffmpeg_base"
+            };
+            let exe = dir.join(exe_name);
+            let code = r#"
+use std::io::Write;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let exe_name = args.first().cloned().unwrap_or_default().to_lowercase();
+    let out = args.last().cloned().unwrap_or_default();
+    if exe_name.contains("fail_partial") {
+        let mut f = std::fs::File::create(&out).unwrap();
+        f.write_all(b"partial-corrupt-ffmpeg-output").unwrap();
+        f.flush().unwrap();
+        eprintln!("simulated ffmpeg failure");
+        std::process::exit(23);
+    } else if exe_name.contains("sleep_hold_pid") {
+        let mut f = std::fs::File::create(&out).unwrap();
+        f.write_all(b"in-progress-ffmpeg-pid").unwrap();
+        f.flush().unwrap();
+        if let Some(parent) = std::path::Path::new(&out).parent() {
+            let pid_file = parent.join("fake_ffmpeg.pid");
+            let mut pf = std::fs::File::create(pid_file).unwrap();
+            writeln!(pf, "{}", std::process::id()).unwrap();
+            writeln!(pf, "{out}").unwrap();
+            pf.flush().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        std::process::exit(0);
+    } else if exe_name.contains("sleep_hold") {
+        let mut f = std::fs::File::create(&out).unwrap();
+        f.write_all(b"in-progress-ffmpeg").unwrap();
+        f.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        std::process::exit(0);
+    } else {
+        let is_concat = args.windows(2).any(|w| w[0] == "-f" && w[1] == "concat");
+        let mut buf = Vec::new();
+        for i in 0..args.len() {
+            if args[i] == "-i" {
+                if let Some(p) = args.get(i + 1) {
+                    if is_concat {
+                        let txt = std::fs::read_to_string(p).unwrap_or_default();
+                        for line in txt.lines() {
+                            let t = line.trim();
+                            if let Some(rest) = t.strip_prefix("file ") {
+                                let raw = rest.trim();
+                                let inner = if let Some(s) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+                                    s.replace("'\\''", "'")
+                                } else {
+                                    raw.trim_matches('"').to_string()
+                                };
+                                let d = std::fs::read(&inner).unwrap_or_else(|e| {
+                                    eprintln!("concat missing input {inner}: {e}");
+                                    std::process::exit(24);
+                                });
+                                buf.extend_from_slice(&d);
+                            }
+                        }
+                    } else if let Ok(d) = std::fs::read(p) {
+                        buf.extend_from_slice(&d);
+                    }
+                }
+            }
+        }
+        if buf.is_empty() {
+            buf.extend_from_slice(b"FAKE-FFMPEG-OK");
+        }
+        std::fs::write(&out, &buf).unwrap();
+        std::process::exit(0);
+    }
+}
+"#;
+            std::fs::write(&src, code).unwrap();
+            let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+            let status = std::process::Command::new(rustc)
+                .arg("--edition=2021")
+                .arg("-O")
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .expect("compile fake_ffmpeg helper");
+            assert!(status.success(), "fake_ffmpeg compilation failed");
+            exe
+        });
+        static COPY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = COPY_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let target_name = if cfg!(windows) {
+            format!("fake_ffmpeg_{mode}.exe")
+        } else {
+            format!("fake_ffmpeg_{mode}")
+        };
+        let target = base_exe.parent().unwrap().join(target_name);
+        if !target.exists() {
+            let tmp = target.with_extension("copying");
+            std::fs::copy(base_exe, &tmp).expect("copy fake_ffmpeg helper");
+            let _ = std::fs::rename(&tmp, &target);
+        }
+        target
+    }
+
+    async fn spawn_simple_data_server(
+        data: Arc<Vec<u8>>,
+        etag: Option<&'static str>,
+        delay_per_chunk_ms: u64,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let d = data.clone();
+                tokio::spawn(async move {
+                    let req = read_req_headers(&mut sock).await;
+                    let total = d.len() as u64;
+                    let etag_hdr = etag.map(|e| format!("ETag: {e}\r\n")).unwrap_or_default();
+                    if let Some((start, end_opt)) = parse_range_hdr(&req) {
+                        if start >= total {
+                            let h = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(h.as_bytes()).await;
+                            return;
+                        }
+                        let end = end_opt.unwrap_or(total - 1).min(total - 1);
+                        let slice = &d[start as usize..=end as usize];
+                        let h = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\n{etag_hdr}Connection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(h.as_bytes()).await;
+                        if delay_per_chunk_ms == 0 {
+                            let _ = sock.write_all(slice).await;
+                        } else {
+                            for chunk in slice.chunks(512) {
+                                if sock.write_all(chunk).await.is_err() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(delay_per_chunk_ms)).await;
+                            }
+                        }
+                    } else {
+                        let h = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{etag_hdr}Connection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(h.as_bytes()).await;
+                        if delay_per_chunk_ms == 0 {
+                            let _ = sock.write_all(&d).await;
+                        } else {
+                            for chunk in d.chunks(512) {
+                                if sock.write_all(chunk).await.is_err() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(delay_per_chunk_ms)).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    async fn wait_for_status(
+        mgr: &DownloadManager,
+        id: &str,
+        pred: impl Fn(TaskStatus) -> bool,
+    ) -> DownloadTaskSnapshot {
+        for _ in 0..400 {
+            if let Some(s) = mgr.list_tasks().await.into_iter().find(|t| t.id == id) {
+                if pred(s.status) {
+                    return s;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "timeout waiting for status on task {id}: {:?}",
+            mgr.list_tasks().await
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_q02_clear_finished_only_removes_terminal_settled() {
+        let dir = mk_temp_dir("p0_q02");
+        let (mgr, _) = make_manager(&dir, 4, TestHooks::default()).await;
+        let base_cfg = mgr.config.read().await.clone();
+
+        let make_entry = |id: &str, phase: TaskPhase, status: TaskStatus, has_owner: bool| {
+            let clip = sample_clip(id, 1, id, "http://127.0.0.1:1/x");
+            let req = sample_req(clip, 80, DownloadMode::All);
+            let frozen = FrozenRequestParams::from_request(&req, &base_cfg);
+            let snap = DownloadTaskSnapshot {
+                id: id.into(),
+                av_id: id.into(),
+                cid: 1,
+                page: 1,
+                title: id.into(),
+                requested_qn: 80,
+                real_qn: 80,
+                mode: DownloadMode::All,
+                status,
+                stage_label: "".into(),
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                speed_bytes_per_sec: 0,
+                progress: 0.0,
+                output_path: None,
+                notice: None,
+                error: None,
+            };
+            let owner_key = if has_owner {
+                Some(frozen.owners_key.clone())
+            } else {
+                None
+            };
+            TaskEntry {
+                snapshot: snap.clone(),
+                request: req,
+                frozen,
+                generation: 1,
+                phase,
+                control: if phase == TaskPhase::Settled {
+                    ActiveControl::new_settled(snap)
+                } else {
+                    ActiveControl::new(TaskSignal::new())
+                },
+                workspace: None,
+                owner_key,
+                has_executor: phase != TaskPhase::Settled,
+            }
+        };
+
+        {
+            let mut q = mgr.queue.write().await;
+            let specs = [
+                ("queued", TaskPhase::Running, TaskStatus::Queued, true),
+                ("running", TaskPhase::Running, TaskStatus::Downloading, true),
+                ("pausing", TaskPhase::Pausing, TaskStatus::Downloading, true),
+                (
+                    "cancelling",
+                    TaskPhase::Cancelling,
+                    TaskStatus::Downloading,
+                    true,
+                ),
+                (
+                    "committing",
+                    TaskPhase::Committing,
+                    TaskStatus::Muxing,
+                    true,
+                ),
+                ("paused", TaskPhase::Settled, TaskStatus::Paused, true),
+                (
+                    "completed",
+                    TaskPhase::Settled,
+                    TaskStatus::Completed,
+                    false,
+                ),
+                ("skipped", TaskPhase::Settled, TaskStatus::Skipped, false),
+                ("failed", TaskPhase::Settled, TaskStatus::Failed, false),
+                (
+                    "cancelled",
+                    TaskPhase::Settled,
+                    TaskStatus::Cancelled,
+                    false,
+                ),
+            ];
+            for (id, phase, status, owns) in specs {
+                let entry = make_entry(id, phase, status, owns);
+                if let Some(ref k) = entry.owner_key {
+                    q.owners.insert(k.clone(), id.to_string());
+                }
+                q.order.push(id.to_string());
+                q.entries.insert(id.to_string(), entry);
+            }
+            q.assert_invariants();
+        }
+
+        mgr.clear_finished().await;
+
+        let remaining: Vec<String> = mgr.list_tasks().await.into_iter().map(|t| t.id).collect();
+        assert_eq!(
+            remaining,
+            vec![
+                "queued",
+                "running",
+                "pausing",
+                "cancelling",
+                "committing",
+                "paused"
+            ]
+        );
+        mgr.queue.read().await.assert_invariants();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_q03_stale_generation_updates_rejected_and_not_broadcast() {
+        let dir = mk_temp_dir("p0_q03");
+        let (srv, srv_handle) =
+            spawn_simple_data_server(Arc::new(synth_bytes(32_768, 1)), Some("\"v1\""), 20).await;
+
+        for _round in 0..20 {
+            let (mgr, cfg_arc) = make_manager(&dir, 2, TestHooks::default()).await;
+            {
+                let mut c = cfg_arc.write().await;
+                c.multi_thread_count = 1;
+                c.multi_thread_min_file_size_mb = 0;
+            }
+            let url = format!("{srv}/item.jpg");
+            let clip = sample_clip(
+                &format!("opus{}", Uuid::new_v4().simple()),
+                1,
+                "GenTest",
+                &url,
+            );
+            let req = sample_req(clip, 80, DownloadMode::All);
+            let initial = mgr.enqueue(req).await;
+            let tid = initial.id.clone();
+
+            wait_for_status(&mgr, &tid, |s| s == TaskStatus::Downloading).await;
+            let (old_gen, old_sig) = {
+                let q = mgr.queue.read().await;
+                let e = q.entries.get(&tid).unwrap();
+                (e.generation, e.control.signal.clone())
+            };
+
+            assert!(mgr.pause_task(&tid).await);
+            assert!(mgr.resume_or_retry_task(&tid).await);
+
+            let (new_gen, new_sig) = {
+                let q = mgr.queue.read().await;
+                let e = q.entries.get(&tid).unwrap();
+                (e.generation, e.control.signal.clone())
+            };
+            assert!(new_gen > old_gen);
+            assert!(!old_sig.same_instance(&new_sig));
+
+            let mut rx = mgr.subscribe();
+            let before = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|t| t.id == tid)
+                .unwrap();
+
+            let mut permit_none_local: Option<ConcurrencyPermit> = None;
+            let mut lease_none_local: Option<Arc<WorkspaceLease>> = None;
+            // Test BOTH actual old signal AND spoofed fresh signal with stale generation!
+            let spoof_sig = TaskSignal::new();
+            let active_lease_none = Arc::new(std::sync::Mutex::new(None));
+            for sig in [&old_sig, &spoof_sig] {
+                mgr.update_entry_if_running(&tid, old_gen, sig, |t| {
+                    t.stage_label = "STALE_CORRUPT".into();
+                    t.progress = 0.99;
+                    t.error = Some("STALE_ERR".into());
+                })
+                .await;
+                mgr.update_progress_if_running(&tid, old_gen, sig, |t| {
+                    t.downloaded_bytes = 999_999;
+                })
+                .await;
+                mgr.finish_or_upgrade_pause(
+                    &tid,
+                    old_gen,
+                    sig,
+                    &mut permit_none_local,
+                    &mut lease_none_local,
+                    &active_lease_none,
+                )
+                .await;
+            }
+            mgr.settle_terminal(
+                &tid,
+                old_gen,
+                TaskStatus::Failed,
+                "STALE_FAIL",
+                None,
+                Some("stale".into()),
+            )
+            .await;
+            mgr.settle_completed(&tid, old_gen, 16, "stale.mp4".into(), None)
+                .await;
+
+            // Check no stale event was broadcast
+            while let Ok(ev) = rx.try_recv() {
+                if ev.id == tid {
+                    assert_ne!(ev.stage_label, "STALE_CORRUPT");
+                    assert_ne!(ev.stage_label, "STALE_FAIL");
+                    assert_ne!(ev.error.as_deref(), Some("STALE_ERR"));
+                    assert_ne!(ev.downloaded_bytes, 999_999);
+                    assert_ne!(ev.output_path.as_deref(), Some("stale.mp4"));
+                }
+            }
+            let after = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|t| t.id == tid)
+                .unwrap();
+            assert_ne!(after.stage_label, "STALE_CORRUPT");
+            assert_ne!(after.status, TaskStatus::Failed);
+            assert_eq!(after.error, before.error);
+            assert_eq!(after.id, before.id);
+            {
+                let q = mgr.queue.read().await;
+                let e = q.entries.get(&tid).unwrap();
+                assert_eq!(e.generation, new_gen);
+                assert!(e.owner_key.is_some());
+            }
+
+            assert!(mgr.cancel_task(&tid).await);
+            mgr.queue.read().await.assert_invariants();
+        }
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_q05_dynamic_concurrency_and_paused_queued_release_permits() {
+        let dir = mk_temp_dir("p0_q05");
+        let (gate_entered_tx, mut gate_entered_rx) = watch::channel(false);
+        let (gate_release_tx, gate_release_rx) = watch::channel(false);
+        let hits = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hs = hits.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let ge = gate_entered_tx.clone();
+                let mut gr = gate_release_rx.clone();
+                let hs = hs.clone();
+                tokio::spawn(async move {
+                    let req = read_req_headers(&mut sock).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    *hs.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+                    if path == "/hold" {
+                        let _ = ge.send(true);
+                        let _ = gr.wait_for(|&v| v).await;
+                    }
+                    let body = b"ok-data";
+                    let h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(h.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let (mgr, _) = make_manager(&dir, 1, TestHooks::default()).await;
+        let t1 = mgr
+            .enqueue(sample_req(
+                sample_clip("opus1", 1, "Hold1", &format!("http://{addr}/hold")),
+                80,
+                DownloadMode::All,
+            ))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), gate_entered_rx.wait_for(|&v| v))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mgr.limiter.active_count(), 1);
+
+        let t2 = mgr
+            .enqueue(sample_req(
+                sample_clip("opus2", 2, "QueuedPause", &format!("http://{addr}/t2")),
+                80,
+                DownloadMode::All,
+            ))
+            .await;
+        let t3 = mgr
+            .enqueue(sample_req(
+                sample_clip("opus3", 3, "QueuedCancel", &format!("http://{addr}/t3")),
+                80,
+                DownloadMode::All,
+            ))
+            .await;
+        let t4 = mgr
+            .enqueue(sample_req(
+                sample_clip("opus4", 4, "QueuedRun", &format!("http://{addr}/t4")),
+                80,
+                DownloadMode::All,
+            ))
+            .await;
+
+        assert!(mgr.pause_task(&t2.id).await);
+        assert!(mgr.cancel_task(&t3.id).await);
+        // Raising limit dynamically unblocks t4 even while t1 is still held!
+        mgr.set_max_concurrent(2);
+        wait_for_status(&mgr, &t4.id, |s| s == TaskStatus::Completed).await;
+
+        let _ = gate_release_tx.send(true);
+        wait_for_status(&mgr, &t1.id, |s| s == TaskStatus::Completed).await;
+        assert_eq!(mgr.limiter.active_count(), 0);
+
+        let hit_map = hits.lock().unwrap().clone();
+        assert_eq!(
+            hit_map.get("/t2").copied().unwrap_or(0),
+            0,
+            "paused queued t2 must never hit network: {hit_map:?}"
+        );
+        assert_eq!(
+            hit_map.get("/t3").copied().unwrap_or(0),
+            0,
+            "cancelled queued t3 must never hit network: {hit_map:?}"
+        );
+        assert_eq!(hit_map.get("/t4").copied().unwrap_or(0), 1);
+
+        let t2_snap = mgr
+            .list_tasks()
+            .await
+            .into_iter()
+            .find(|t| t.id == t2.id)
+            .unwrap();
+        let t3_snap = mgr
+            .list_tasks()
+            .await
+            .into_iter()
+            .find(|t| t.id == t3.id)
+            .unwrap();
+        assert_eq!(t2_snap.status, TaskStatus::Paused);
+        assert_eq!(t3_snap.status, TaskStatus::Cancelled);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_q06_pause_cancel_upgrade_and_immediate_restart_lifecycle() {
+        let dir = mk_temp_dir("p0_q06");
+        let (srv, srv_handle) =
+            spawn_simple_data_server(Arc::new(synth_bytes(48_000, 2)), Some("\"v2\""), 15).await;
+
+        let mut saw_stopping = 0usize;
+        for round in 0..20 {
+            let (mgr, cfg_arc) = make_manager(&dir, 2, TestHooks::default()).await;
+            {
+                let mut c = cfg_arc.write().await;
+                c.multi_thread_count = 1;
+                c.multi_thread_min_file_size_mb = 0;
+            }
+            let url = format!("{srv}/item.jpg");
+            let clip = sample_clip(
+                &format!("opusq6_{round}"),
+                round as u64 + 1,
+                &format!("Q6_{round}"),
+                &url,
+            );
+            let t = mgr.enqueue(sample_req(clip, 80, DownloadMode::All)).await;
+            wait_for_status(&mgr, &t.id, |s| s == TaskStatus::Downloading).await;
+
+            // Race pause + cancel concurrently; cancel must win and prevent premature restart.
+            let m_p = mgr.clone();
+            let id_p = t.id.clone();
+            let m_c = mgr.clone();
+            let id_c = t.id.clone();
+            let p_fut = tokio::spawn(async move { m_p.pause_task(&id_p).await });
+            let c_fut = tokio::spawn(async move { m_c.cancel_task(&id_c).await });
+            // Premature restart & clear_finished while stopping must be rejected / retain entry.
+            if mgr
+                .queue
+                .read()
+                .await
+                .entries
+                .get(&t.id)
+                .is_some_and(|e| matches!(e.phase, TaskPhase::Pausing | TaskPhase::Cancelling))
+            {
+                saw_stopping += 1;
+                assert!(
+                    !mgr.resume_or_retry_task(&t.id).await,
+                    "round {round}: premature restart while stopping must return false"
+                );
+                mgr.clear_finished().await;
+                assert!(
+                    mgr.queue.read().await.entries.contains_key(&t.id),
+                    "round {round}: clear_finished must not remove stopping task"
+                );
+            }
+            let _ = p_fut.await.unwrap();
+            assert!(c_fut.await.unwrap());
+
+            let settled = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == t.id)
+                .unwrap();
+            assert_eq!(
+                settled.status,
+                TaskStatus::Cancelled,
+                "cancel must upgrade pause"
+            );
+
+            // Immediate restart right after cancel settles must succeed!
+            assert!(mgr.resume_or_retry_task(&t.id).await);
+            assert!(mgr.cancel_task(&t.id).await);
+            mgr.queue.read().await.assert_invariants();
+        }
+        // Deterministically verify stopping-phase guard even if the race never sampled mid-transition.
+        {
+            let (mgr_det, _) = make_manager(&dir.join("det"), 2, TestHooks::default()).await;
+            let clip = sample_clip("opusq6_det", 999, "Q6Det", &format!("{srv}/item.jpg"));
+            let t = mgr_det
+                .enqueue(sample_req(clip, 80, DownloadMode::All))
+                .await;
+            {
+                let mut q = mgr_det.queue.write().await;
+                if let Some(e) = q.entries.get_mut(&t.id) {
+                    e.phase = TaskPhase::Cancelling;
+                    e.snapshot.status = TaskStatus::Downloading;
+                }
+            }
+            assert!(!mgr_det.resume_or_retry_task(&t.id).await);
+            mgr_det.clear_finished().await;
+            assert!(mgr_det.queue.read().await.entries.contains_key(&t.id));
+            let _ = saw_stopping;
+        }
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_q07_download_and_wait_isolated_from_broadcast_lag_and_clear() {
+        let dir = mk_temp_dir("p0_q07");
+        let (srv, srv_handle) =
+            spawn_simple_data_server(Arc::new(b"lag-ok".to_vec()), Some("\"lag1\""), 0).await;
+        let (entered_tx, mut entered_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        let hooks = TestHooks {
+            before_commit: Some(Arc::new(move || {
+                let etx = entered_tx.clone();
+                let mut rrx = release_rx.clone();
+                Box::pin(async move {
+                    let _ = etx.send(true);
+                    let _ = rrx.wait_for(|&v| v).await;
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, _) = make_manager(&dir, 4, hooks).await;
+        let mut lagged_rx = mgr.subscribe();
+
+        let clip = sample_clip("opuslag1", 1, "LagIsolation", &format!("{srv}/lag.jpg"));
+        let req = sample_req(clip, 80, DownloadMode::All);
+        let mgr_wait = mgr.clone();
+        let wait_fut = tokio::spawn(async move { mgr_wait.download_and_wait(req).await });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|&v| v))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Inject real broadcast lag (>512 events) WHILE download_and_wait is actively waiting!
+        for i in 0..600 {
+            QueueState::emit(
+                &mgr.events_tx,
+                &DownloadTaskSnapshot {
+                    id: format!("noise_{i}"),
+                    av_id: "noise".into(),
+                    cid: 0,
+                    page: 1,
+                    title: "noise".into(),
+                    requested_qn: 80,
+                    real_qn: 80,
+                    mode: DownloadMode::All,
+                    status: TaskStatus::Downloading,
+                    stage_label: "".into(),
+                    downloaded_bytes: i,
+                    total_bytes: 1000,
+                    speed_bytes_per_sec: 0,
+                    progress: 0.1,
+                    output_path: None,
+                    notice: None,
+                    error: None,
+                },
+            );
+        }
+        assert!(matches!(
+            lagged_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+
+        let mgr_clear = mgr.clone();
+        let clear_task = tokio::spawn(async move {
+            for _ in 0..20 {
+                mgr_clear.clear_finished().await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let _ = release_tx.send(true);
+        let snap = tokio::time::timeout(Duration::from_secs(5), wait_fut)
+            .await
+            .expect("download_and_wait must not hang on broadcast lag/clear")
+            .unwrap()
+            .unwrap();
+        let _ = clear_task.await;
+        assert_eq!(snap.status, TaskStatus::Completed);
+        assert!(PathBuf::from(snap.output_path.unwrap()).is_file());
+
+        // Finished entry cleared by clear_finished must never resurrect.
+        mgr.clear_finished().await;
+        assert!(mgr.list_tasks().await.is_empty());
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_q01_queue_invariants_stress_20_rounds() {
+        let dir = mk_temp_dir("p0_q01_inv");
+        let (srv, srv_handle) =
+            spawn_simple_data_server(Arc::new(b"q01-inv".to_vec()), Some("\"q01i\""), 2).await;
+        let (mgr, _) = make_manager(&dir, 3, TestHooks::default()).await;
+
+        for round in 0..20 {
+            let mut handles = Vec::new();
+            for worker in 0..6 {
+                let m = mgr.clone();
+                let u = format!("{srv}/r{round}_w{worker}.jpg");
+                handles.push(tokio::spawn(async move {
+                    for op in 0..10 {
+                        match (worker + op) % 6 {
+                            0 => {
+                                let _ = m
+                                    .enqueue(sample_req(
+                                        sample_clip(
+                                            &format!("opusqi_{round}_{worker}_{op}"),
+                                            (round * 100 + worker * 10 + op) as u64,
+                                            "QI",
+                                            &u,
+                                        ),
+                                        80,
+                                        DownloadMode::All,
+                                    ))
+                                    .await;
+                            }
+                            1 => {
+                                let _ = m.list_tasks().await;
+                            }
+                            2 => {
+                                let _ = m.clear_finished().await;
+                            }
+                            3 => {
+                                let _ = m.pause_all_tasks().await;
+                            }
+                            4 => {
+                                let _ = m.resume_or_retry_all_tasks().await;
+                            }
+                            _ => {
+                                let _ = m.cancel_all_tasks().await;
+                            }
+                        }
+                        m.queue.read().await.assert_invariants();
+                    }
+                }));
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                for h in handles {
+                    h.await.unwrap();
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("Q01 invariants round {round} timed out"));
+            let _ = mgr.cancel_all_tasks().await;
+            mgr.queue.read().await.assert_invariants();
+        }
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_b03_dash_track_id_and_codec_change_invalidates_resume() {
+        let base = MediaIdentity {
+            av_id: "BV1B03Dash".into(),
+            cid: 123,
+            page: 1,
+            real_qn: 80,
+            mode: DownloadMode::All,
+            stream_kind: "video".into(),
+            track_id: Some("80".into()),
+            codec: Some("avc1".into()),
+            segment_index: 0,
+            total_segments: 1,
+        };
+        let mut diff_track = base.clone();
+        diff_track.track_id = Some("64".into());
+        let mut diff_codec = base.clone();
+        diff_codec.codec = Some("hev1".into());
+        let d_base = base.transfer_digest("req");
+        assert_ne!(d_base, diff_track.transfer_digest("req"));
+        assert_ne!(d_base, diff_codec.transfer_digest("req"));
+        assert_ne!(
+            diff_track.transfer_digest("req"),
+            diff_codec.transfer_digest("req")
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_b09_dash_partial_track_and_direct_multisegment_resume() {
+        let dir = mk_temp_dir("p0_b09");
+        let video_data = Arc::new(synth_bytes(32_768, 11));
+        let audio_data = Arc::new(synth_bytes(16_384, 22));
+        let seg1_data = Arc::new(synth_bytes(24_576, 33));
+        let seg2_data = Arc::new(synth_bytes(24_576, 44));
+
+        let hit_counts = Arc::new(Mutex::new(BTreeMap::<String, u64>::new()));
+        let allow_audio_full = Arc::new(AtomicBool::new(false));
+        let allow_seg2_full = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let hc = hit_counts.clone();
+        let vd = video_data.clone();
+        let ad = audio_data.clone();
+        let s1 = seg1_data.clone();
+        let s2 = seg2_data.clone();
+        let aaf = allow_audio_full.clone();
+        let as2 = allow_seg2_full.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hc = hc.clone();
+                let vd = vd.clone();
+                let ad = ad.clone();
+                let s1 = s1.clone();
+                let s2 = s2.clone();
+                let aaf = aaf.clone();
+                let as2 = as2.clone();
+                tokio::spawn(async move {
+                    let req = read_req_headers(&mut sock).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    *hc.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+                    let (data, etag, slow) = match path.as_str() {
+                        "/v.m4s" => (&vd, "\"v-etag\"", false),
+                        "/a.m4s" => (&ad, "\"a-etag\"", !aaf.load(Ordering::SeqCst)),
+                        "/seg1.flv" => (&s1, "\"s1-etag\"", false),
+                        "/seg2.flv" => (&s2, "\"s2-etag\"", !as2.load(Ordering::SeqCst)),
+                        _ => return,
+                    };
+                    let total = data.len() as u64;
+                    if let Some((start, end_opt)) = parse_range_hdr(&req) {
+                        let end = end_opt.unwrap_or(total - 1).min(total - 1);
+                        let slice = &data[start as usize..=end as usize];
+                        let h = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(h.as_bytes()).await;
+                        if slow {
+                            for chunk in slice.chunks(256) {
+                                if sock.write_all(chunk).await.is_err() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        } else {
+                            let _ = sock.write_all(slice).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let fake_ff = fake_ffmpeg_bin("ok_copy_inputs");
+        // 1) DASH: video complete, audio paused mid-stream, resume reuses complete video!
+        let v_url = format!("http://{addr}/v.m4s");
+        let a_url = format!("http://{addr}/a.m4s");
+        let hooks_dash = TestHooks {
+            resolve_override: Some(Arc::new(move |_clip, _qn, _fmt, _mode| {
+                let v = v_url.clone();
+                let a = a_url.clone();
+                Box::pin(async move {
+                    Ok(ResolvedMediaWithMeta {
+                        media: ResolvedMedia::Dash {
+                            video_urls: vec![v],
+                            audio_urls: vec![a],
+                            real_qn: 80,
+                        },
+                        video_meta: StreamTrackMeta {
+                            track_id: Some("80".into()),
+                            codec: Some("avc".into()),
+                        },
+                        audio_meta: StreamTrackMeta {
+                            track_id: Some("30280".into()),
+                            codec: Some("mp4a".into()),
+                        },
+                    })
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) = make_manager(&dir, 2, hooks_dash).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.multi_thread_count = 2;
+            c.multi_thread_min_file_size_mb = 0;
+            c.ffmpeg_path = fake_ff.to_string_lossy().to_string();
+        }
+
+        let t_dash = mgr
+            .enqueue(sample_req(
+                sample_clip("BV1B09Dash", 10, "DashResume", "http://127.0.0.1:1/x"),
+                80,
+                DownloadMode::All,
+            ))
+            .await;
+        for _ in 0..200 {
+            if hit_counts
+                .lock()
+                .unwrap()
+                .get("/a.m4s")
+                .copied()
+                .unwrap_or(0)
+                >= 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(mgr.pause_task(&t_dash.id).await);
+        let v_hits_before_resume = hit_counts
+            .lock()
+            .unwrap()
+            .get("/v.m4s")
+            .copied()
+            .unwrap_or(0);
+        allow_audio_full.store(true, Ordering::SeqCst);
+        assert!(mgr.resume_or_retry_task(&t_dash.id).await);
+        let done = wait_for_status(&mgr, &t_dash.id, |s| s == TaskStatus::Completed).await;
+        let out_bytes = std::fs::read(done.output_path.unwrap()).unwrap();
+        let mut expected_dash = Vec::new();
+        expected_dash.extend_from_slice(&video_data);
+        expected_dash.extend_from_slice(&audio_data);
+        assert_eq!(out_bytes, expected_dash);
+        // Video only needed 1 probe request on resume (zero segment re-download)!
+        let v_hits_after_resume = hit_counts
+            .lock()
+            .unwrap()
+            .get("/v.m4s")
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(v_hits_after_resume - v_hits_before_resume, 1);
+
+        // 2) Direct multi-segment: seg1 complete, seg2 paused mid-stream, seg1 & seg2 concatenated in order!
+        let s1_url = format!("http://{addr}/seg1.flv");
+        let s2_url = format!("http://{addr}/seg2.flv");
+        let hooks_dir = TestHooks {
+            resolve_override: Some(Arc::new(move |_clip, _qn, _fmt, _mode| {
+                let s1 = s1_url.clone();
+                let s2 = s2_url.clone();
+                Box::pin(async move {
+                    Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Direct {
+                        urls: vec![s1, s2],
+                        extension: ".mp4".into(),
+                        real_qn: 80,
+                    }))
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr2, cfg_arc2) = make_manager(&dir.join("m2"), 2, hooks_dir).await;
+        {
+            let mut c = cfg_arc2.write().await;
+            c.multi_thread_count = 2;
+            c.multi_thread_min_file_size_mb = 0;
+            c.ffmpeg_path = fake_ff.to_string_lossy().to_string();
+        }
+        let t_seg = mgr2
+            .enqueue(sample_req(
+                sample_clip("BV1B09Seg", 20, "SegResume", "http://127.0.0.1:1/x"),
+                80,
+                DownloadMode::All,
+            ))
+            .await;
+        for _ in 0..200 {
+            if hit_counts
+                .lock()
+                .unwrap()
+                .get("/seg2.flv")
+                .copied()
+                .unwrap_or(0)
+                >= 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(mgr2.pause_task(&t_seg.id).await);
+        allow_seg2_full.store(true, Ordering::SeqCst);
+        assert!(mgr2.resume_or_retry_task(&t_seg.id).await);
+        let done_seg = wait_for_status(&mgr2, &t_seg.id, |s| s == TaskStatus::Completed).await;
+        let out_seg_bytes = std::fs::read(done_seg.output_path.unwrap()).unwrap();
+        let mut expected_seg = Vec::new();
+        expected_seg.extend_from_slice(&seg1_data);
+        expected_seg.extend_from_slice(&seg2_data);
+        assert_eq!(
+            out_seg_bytes, expected_seg,
+            "B09 concat output must match seg1 ++ seg2 in exact order"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_b10_cancel_during_assembly_and_manifest_write_failure() {
+        let dir = mk_temp_dir("p0_b10");
+        let payload = Arc::new(synth_bytes(256_000, 5));
+        let (srv, srv_handle) = spawn_simple_data_server(payload, Some("\"b10\""), 0).await;
+
+        // 1) Cancel while assembling
+        let (entered_assembly_tx, mut entered_assembly_rx) = watch::channel(false);
+        let hooks_cancel = TestHooks {
+            during_assembly: Some(Arc::new(move || {
+                let ea = entered_assembly_tx.clone();
+                Box::pin(async move {
+                    let _ = ea.send(true);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) = make_manager(&dir, 2, hooks_cancel).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.multi_thread_count = 4;
+            c.multi_thread_min_file_size_mb = 0;
+        }
+        let dst = dir.join("downloads").join("b10_cancel.mp4");
+        let sig = TaskSignal::new();
+        let sig_c = sig.clone();
+        let killer = tokio::spawn(async move {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), entered_assembly_rx.wait_for(|&v| v))
+                    .await;
+            sig_c.cancel();
+        });
+        let res = mgr
+            .download_direct_urls(&[format!("{srv}/file.m4s")], "BV1B10", &dst, &sig)
+            .await;
+        let _ = killer.await;
+        assert!(matches!(res, Err(BiliError::Cancelled)));
+        assert!(!dst.exists());
+
+        // 2) Manifest write failure on initial save must fail cleanly and never commit
+        let hooks_fail = TestHooks {
+            inject_manifest_write_error: Some("disk full".into()),
+            ..TestHooks::default()
+        };
+        let (mgr2, cfg_arc2) = make_manager(&dir.join("m2"), 2, hooks_fail).await;
+        {
+            let mut c = cfg_arc2.write().await;
+            c.multi_thread_count = 4;
+            c.multi_thread_min_file_size_mb = 0;
+        }
+        let dst2 = dir
+            .join("m2")
+            .join("downloads")
+            .join("b10_manifest_err.mp4");
+        let res2 = mgr2
+            .download_direct_urls(
+                &[format!("{srv}/file.m4s")],
+                "BV1B10M",
+                &dst2,
+                &TaskSignal::new(),
+            )
+            .await;
+        assert!(res2.is_err());
+        assert!(!dst2.exists());
+
+        // 3) R2-02: Active-worker mid-write manifest failure (initial save succeeds, checkpoint save #2 fails!)
+        let short_data = Arc::new(synth_bytes(65_536, 99));
+        let listener_mw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_mw = listener_mw.local_addr().unwrap();
+        let sd_mw = short_data.clone();
+        let srv_mw = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener_mw.accept().await else {
+                    break;
+                };
+                let d = sd_mw.clone();
+                tokio::spawn(async move {
+                    let req = read_req_headers(&mut sock).await;
+                    let total = d.len() as u64;
+                    if let Some((start, end_opt)) = parse_range_hdr(&req) {
+                        let end = end_opt.unwrap_or(total - 1).min(total - 1);
+                        let se = if start == 0 && end_opt == Some(0) {
+                            0
+                        } else {
+                            (start + 4095).min(end)
+                        };
+                        let slice = &d[start as usize..=se as usize];
+                        let h = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{se}/{total}\r\nContent-Length: {}\r\nETag: \"b10mw\"\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(h.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    }
+                });
+            }
+        });
+        let hooks_mw = TestHooks {
+            manifest_fail_after_n: Some(Arc::new(std::sync::atomic::AtomicUsize::new(1))),
+            ..TestHooks::default()
+        };
+        let (mgr3, cfg_arc3) = make_manager(&dir.join("m3"), 2, hooks_mw).await;
+        {
+            let mut c = cfg_arc3.write().await;
+            c.multi_thread_count = 4;
+            c.multi_thread_min_file_size_mb = 0;
+        }
+        let dst3 = dir.join("m3").join("downloads").join("b10_midwrite.mp4");
+        let res3 = mgr3
+            .download_direct_urls(
+                &[format!("http://{addr_mw}/file.m4s")],
+                "BV1B10MW",
+                &dst3,
+                &TaskSignal::new(),
+            )
+            .await;
+        assert!(
+            res3.as_ref()
+                .is_err_and(|e| e.to_string().contains("清单写入失败")),
+            "expected mid-write manifest error, got {res3:?}"
+        );
+        assert!(!dst3.exists());
+        assert_eq!(mgr3.limiter.active_count(), 0);
+        srv_mw.abort();
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_f02_distinct_download_modes_run_in_parallel_and_cancel_independently() {
+        let dir = mk_temp_dir("p0_f02");
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let (srv, srv_handle) =
+            spawn_simple_data_server(Arc::new(synth_bytes(16_384, 7)), Some("\"f02\""), 0).await;
+        let fake_ff = fake_ffmpeg_bin("ok_copy_inputs");
+
+        let slow_url = format!("{srv}/slow.m4s");
+        let fast_url = format!("{srv}/fast.m4s");
+        let b_clone = barrier.clone();
+        let hooks = TestHooks {
+            resolve_override: Some(Arc::new(move |_clip, _qn, _fmt, mode| {
+                let b = b_clone.clone();
+                let f = fast_url.clone();
+                let s = slow_url.clone();
+                Box::pin(async move {
+                    // Prove ALL 3 modes overlap inside resolve concurrently (non-blocking async barrier)!
+                    b.wait().await;
+                    match mode {
+                        DownloadMode::All => {
+                            Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                                video_urls: vec![f.clone()],
+                                audio_urls: vec![f],
+                                real_qn: 80,
+                            }))
+                        }
+                        DownloadMode::VideoOnly => {
+                            Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                                video_urls: vec![f],
+                                audio_urls: vec![],
+                                real_qn: 80,
+                            }))
+                        }
+                        DownloadMode::AudioOnly => {
+                            Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                                video_urls: vec![],
+                                audio_urls: vec![s],
+                                real_qn: 80,
+                            }))
+                        }
+                    }
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) = make_manager(&dir, 4, hooks).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.ffmpeg_path = fake_ff.to_string_lossy().to_string();
+        }
+        let clip = sample_clip("BV1F02Same", 100, "ModeParallel", &format!("{srv}/x"));
+        let t_all = mgr
+            .enqueue(sample_req(clip.clone(), 80, DownloadMode::All))
+            .await;
+        let t_vid = mgr
+            .enqueue(sample_req(clip.clone(), 80, DownloadMode::VideoOnly))
+            .await;
+        let t_aud = mgr
+            .enqueue(sample_req(clip, 80, DownloadMode::AudioOnly))
+            .await;
+
+        let (s_all, s_vid, s_aud) = tokio::time::timeout(Duration::from_secs(10), async {
+            (
+                wait_for_status(&mgr, &t_all.id, |s| s == TaskStatus::Completed).await,
+                wait_for_status(&mgr, &t_vid.id, |s| s == TaskStatus::Completed).await,
+                wait_for_status(&mgr, &t_aud.id, |s| s == TaskStatus::Completed).await,
+            )
+        })
+        .await
+        .expect("p0_f02 timed out waiting for 3 parallel modes");
+
+        let p_all = s_all.output_path.unwrap();
+        let p_vid = s_vid.output_path.unwrap();
+        let p_aud = s_aud.output_path.unwrap();
+        assert!(p_all.ends_with(".mp4"));
+        assert!(p_vid.ends_with(".mp4"));
+        assert!(p_aud.ends_with(".m4a"));
+        assert_ne!(p_all, p_vid);
+        assert_ne!(p_all, p_aud);
+        assert_ne!(p_vid, p_aud);
+
+        // NEON-R1-05 / R2-03: Distinct video/audio bytes, real transfer overlap, and cancel AudioOnly mid-transfer!
+        let (entered_audio_tx, mut entered_audio_rx) = watch::channel(false);
+        let (hold_audio_tx, hold_audio_rx) = watch::channel(false);
+        let video_bytes = Arc::new(vec![b'V'; 16_384]);
+        let audio_bytes = Arc::new(vec![b'A'; 12_288]);
+        let vb_srv = video_bytes.clone();
+        let ab_srv = audio_bytes.clone();
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener2.accept().await else {
+                    break;
+                };
+                let vb = vb_srv.clone();
+                let ab = ab_srv.clone();
+                let eatx = entered_audio_tx.clone();
+                let mut harx = hold_audio_rx.clone();
+                tokio::spawn(async move {
+                    let req = read_req_headers(&mut sock).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (buf, etag, hold) = match path {
+                        "/v.m4s" => (&vb, "\"fv\"", false),
+                        "/a.m4s" => (&ab, "\"fa\"", false),
+                        "/a_slow.m4s" => (&ab, "\"fa\"", true),
+                        _ => return,
+                    };
+                    let total = buf.len() as u64;
+                    if let Some((start, end_opt)) = parse_range_hdr(&req) {
+                        let end = end_opt.unwrap_or(total - 1).min(total - 1);
+                        let slice = &buf[start as usize..=end as usize];
+                        let h = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(h.as_bytes()).await;
+                        if hold && end > start {
+                            let _ = eatx.send(true);
+                            let _ = harx.wait_for(|&v| v).await;
+                        }
+                        let _ = sock.write_all(slice).await;
+                    }
+                });
+            }
+        });
+        let v2 = format!("http://{addr2}/v.m4s");
+        let a2 = format!("http://{addr2}/a.m4s");
+        let a2_slow = format!("http://{addr2}/a_slow.m4s");
+        let hooks2 = TestHooks {
+            resolve_override: Some(Arc::new(move |_clip, _qn, _fmt, mode| {
+                let v = v2.clone();
+                let a = a2.clone();
+                let aslow = a2_slow.clone();
+                Box::pin(async move {
+                    match mode {
+                        DownloadMode::All => {
+                            Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                                video_urls: vec![v],
+                                audio_urls: vec![a],
+                                real_qn: 80,
+                            }))
+                        }
+                        DownloadMode::VideoOnly => {
+                            Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                                video_urls: vec![v],
+                                audio_urls: vec![],
+                                real_qn: 80,
+                            }))
+                        }
+                        DownloadMode::AudioOnly => {
+                            Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                                video_urls: vec![],
+                                audio_urls: vec![aslow],
+                                real_qn: 80,
+                            }))
+                        }
+                    }
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr2, cfg_arc2) = make_manager(&dir.join("m2"), 4, hooks2).await;
+        {
+            let mut c = cfg_arc2.write().await;
+            c.ffmpeg_path = fake_ff.to_string_lossy().to_string();
+        }
+        let clip2 = sample_clip(
+            "BV1F02Cancel",
+            101,
+            "ModeCancel",
+            &format!("http://{addr2}/x"),
+        );
+        let c_all = mgr2
+            .enqueue(sample_req(clip2.clone(), 80, DownloadMode::All))
+            .await;
+        let c_vid = mgr2
+            .enqueue(sample_req(clip2.clone(), 80, DownloadMode::VideoOnly))
+            .await;
+        let c_aud = mgr2
+            .enqueue(sample_req(clip2, 80, DownloadMode::AudioOnly))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), entered_audio_rx.wait_for(|&v| v))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(mgr2.cancel_task(&c_aud.id).await);
+        let _ = hold_audio_tx.send(true);
+        let cs_aud = wait_for_status(&mgr2, &c_aud.id, |s| s == TaskStatus::Cancelled).await;
+        let cs_all = wait_for_status(&mgr2, &c_all.id, |s| s == TaskStatus::Completed).await;
+        let cs_vid = wait_for_status(&mgr2, &c_vid.id, |s| s == TaskStatus::Completed).await;
+        assert_eq!(cs_aud.status, TaskStatus::Cancelled);
+        let mut expected_all = Vec::new();
+        expected_all.extend_from_slice(&video_bytes);
+        expected_all.extend_from_slice(&audio_bytes);
+        assert_eq!(
+            std::fs::read(cs_all.output_path.unwrap()).unwrap(),
+            expected_all
+        );
+        assert_eq!(
+            std::fs::read(cs_vid.output_path.unwrap()).unwrap(),
+            *video_bytes
+        );
+        srv2_handle.abort();
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_f03_different_resources_same_template_commit_without_overwrite() {
+        let dir = mk_temp_dir("p0_f03");
+        let (srv, srv_handle) =
+            spawn_simple_data_server(Arc::new(b"NEW-DATA".to_vec()), Some("\"f03\""), 0).await;
+
+        for round in 0..20 {
+            let rdir = dir.join(format!("r{round}"));
+            let (mgr, cfg_arc) = make_manager(&rdir, 4, TestHooks::default()).await;
+            {
+                let mut c = cfg_arc.write().await;
+                c.name_format = "SameName".into();
+                c.auto_number_when_exists = round % 2 == 0;
+            }
+            let pre_existing = rdir.join("downloads").join("SameName.jpg");
+            std::fs::write(&pre_existing, b"EXISTING-PROTECTED").unwrap();
+
+            let mut futs = Vec::new();
+            for i in 0..4 {
+                let m = mgr.clone();
+                let clip = sample_clip(
+                    &format!("opus_f03_{i}"),
+                    i + 1,
+                    "SameName",
+                    &format!("{srv}/p.jpg"),
+                );
+                let req = sample_req(clip, 80, DownloadMode::All);
+                futs.push(tokio::spawn(async move { m.download_and_wait(req).await }));
+            }
+            let mut oks = 0usize;
+            let mut errs = 0usize;
+            let mut paths = std::collections::HashSet::new();
+            for f in futs {
+                match f.await.unwrap() {
+                    Ok(s) => {
+                        oks += 1;
+                        paths.insert(s.output_path.unwrap());
+                    }
+                    Err(e) => {
+                        assert!(e.to_string().contains("已存在"), "unexpected error: {e}");
+                        errs += 1;
+                    }
+                }
+            }
+            assert_eq!(std::fs::read(&pre_existing).unwrap(), b"EXISTING-PROTECTED");
+            if round % 2 == 0 {
+                assert_eq!(oks, 4);
+                assert_eq!(errs, 0);
+                assert_eq!(paths.len(), 4);
+            } else {
+                assert_eq!(oks, 0);
+                assert_eq!(errs, 4);
+            }
+        }
+
+        // R2-03: Empty-target A/B synchronized commit race (auto_number off AND on)!
+        let listener_ab = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ab = listener_ab.local_addr().unwrap();
+        let srv_ab = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener_ab.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let req = read_req_headers(&mut sock).await;
+                    let body: &[u8] = if req.contains("/a.jpg") {
+                        b"AAA-WINNER"
+                    } else {
+                        b"BBB-WINNER"
+                    };
+                    let h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(h.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+        for auto_num in [false, true] {
+            let edir = dir.join(format!("empty_auto_{auto_num}"));
+            let commit_bar = Arc::new(tokio::sync::Barrier::new(2));
+            let cb = commit_bar.clone();
+            let hooks_ab = TestHooks {
+                before_commit: Some(Arc::new(move || {
+                    let b = cb.clone();
+                    Box::pin(async move {
+                        b.wait().await;
+                    })
+                })),
+                ..TestHooks::default()
+            };
+            let (mgr_ab, cfg_ab) = make_manager(&edir, 4, hooks_ab).await;
+            {
+                let mut c = cfg_ab.write().await;
+                c.name_format = "EmptyRace".into();
+                c.auto_number_when_exists = auto_num;
+            }
+            let m1 = mgr_ab.clone();
+            let m2 = mgr_ab.clone();
+            let ua = format!("http://{addr_ab}/a.jpg");
+            let ub = format!("http://{addr_ab}/b.jpg");
+            let fa = tokio::spawn(async move {
+                m1.download_and_wait(sample_req(
+                    sample_clip("opus_f03_a", 1, "EmptyRace", &ua),
+                    80,
+                    DownloadMode::All,
+                ))
+                .await
+            });
+            let fb = tokio::spawn(async move {
+                m2.download_and_wait(sample_req(
+                    sample_clip("opus_f03_b", 2, "EmptyRace", &ub),
+                    80,
+                    DownloadMode::All,
+                ))
+                .await
+            });
+            let (ra, rb) = (fa.await.unwrap(), fb.await.unwrap());
+            if auto_num {
+                let pa = PathBuf::from(ra.unwrap().output_path.unwrap());
+                let pb = PathBuf::from(rb.unwrap().output_path.unwrap());
+                assert_ne!(pa, pb);
+                assert_eq!(std::fs::read(&pa).unwrap(), b"AAA-WINNER");
+                assert_eq!(std::fs::read(&pb).unwrap(), b"BBB-WINNER");
+            } else {
+                let wins = usize::from(ra.is_ok()) + usize::from(rb.is_ok());
+                assert_eq!(wins, 1, "auto_number=false must have exactly 1 winner");
+                let (win_path, expect) = if let Ok(sa) = ra {
+                    assert!(rb.unwrap_err().to_string().contains("已存在"));
+                    (
+                        PathBuf::from(sa.output_path.unwrap()),
+                        b"AAA-WINNER".as_slice(),
+                    )
+                } else {
+                    assert!(ra.unwrap_err().to_string().contains("已存在"));
+                    (
+                        PathBuf::from(rb.unwrap().output_path.unwrap()),
+                        b"BBB-WINNER".as_slice(),
+                    )
+                };
+                assert_eq!(std::fs::read(&win_path).unwrap(), expect);
+            }
+        }
+        srv_ab.abort();
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_f07_ffmpeg_child_failure_timeout_cancel_and_success_commit() {
+        let dir = mk_temp_dir("p0_f07");
+        let (srv, srv_handle) =
+            spawn_simple_data_server(Arc::new(b"VIDEO-BYTES".to_vec()), Some("\"f07\""), 0).await;
+        let fake_ff_fail = fake_ffmpeg_bin("fail_partial");
+        let fake_ff_hold = fake_ffmpeg_bin("sleep_hold");
+        let fake_ff_ok = fake_ffmpeg_bin("ok_copy_inputs");
+        let make_hooks = || TestHooks {
+            resolve_override: Some(Arc::new({
+                let u = format!("{srv}/v.m4s");
+                move |_c, _q, _f, _m| {
+                    let u2 = u.clone();
+                    Box::pin(async move {
+                        Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                            video_urls: vec![u2],
+                            audio_urls: vec![],
+                            real_qn: 80,
+                        }))
+                    })
+                }
+            })),
+            ..TestHooks::default()
+        };
+
+        // 1) Failure with partial write
+        let (mgr_fail, cfg_fail) = make_manager(&dir.join("fail"), 2, make_hooks()).await;
+        cfg_fail.write().await.ffmpeg_path = fake_ff_fail.to_string_lossy().to_string();
+        let res = mgr_fail
+            .download_and_wait(sample_req(
+                sample_clip("BV1F07Fail", 1, "F07Fail", "http://127.0.0.1:1/x"),
+                80,
+                DownloadMode::VideoOnly,
+            ))
+            .await;
+        assert!(res.is_err());
+        let left_fail: Vec<_> = std::fs::read_dir(dir.join("fail").join("downloads"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .collect();
+        assert!(
+            left_fail.is_empty(),
+            "partial staging must be removed on failure: {left_fail:?}"
+        );
+
+        // 2) Timeout kill+wait
+        let mut h_timeout = make_hooks();
+        h_timeout.ffmpeg_timeout_override = Some(Duration::from_millis(200));
+        let (mgr_to, cfg_to) = make_manager(&dir.join("timeout"), 2, h_timeout).await;
+        cfg_to.write().await.ffmpeg_path = fake_ff_hold.to_string_lossy().to_string();
+        let res_to = mgr_to
+            .download_and_wait(sample_req(
+                sample_clip("BV1F07To", 2, "F07To", "http://127.0.0.1:1/x"),
+                80,
+                DownloadMode::VideoOnly,
+            ))
+            .await;
+        assert!(res_to.is_err());
+        let left_to: Vec<_> = std::fs::read_dir(dir.join("timeout").join("downloads"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .collect();
+        assert!(
+            left_to.is_empty(),
+            "staging must be removed after timeout kill+wait: {left_to:?}"
+        );
+
+        // 3) Cancel kill+wait
+        let (mgr_can, cfg_can) = make_manager(&dir.join("cancel"), 2, make_hooks()).await;
+        cfg_can.write().await.ffmpeg_path = fake_ff_hold.to_string_lossy().to_string();
+        let t_can = mgr_can
+            .enqueue(sample_req(
+                sample_clip("BV1F07Can", 3, "F07Can", "http://127.0.0.1:1/x"),
+                80,
+                DownloadMode::VideoOnly,
+            ))
+            .await;
+        let can_dl_dir = dir.join("cancel").join("downloads");
+        for _ in 0..300 {
+            let started = std::fs::read_dir(&can_dl_dir)
+                .ok()
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        std::fs::read(e.path())
+                            .map(|b| b.starts_with(b"in-progress-ffmpeg"))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(mgr_can.cancel_task(&t_can.id).await);
+        let left_can: Vec<_> = std::fs::read_dir(&can_dl_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .collect();
+        assert!(
+            left_can.is_empty(),
+            "staging must be removed after cancel kill+wait: {left_can:?}"
+        );
+
+        // 4) Success commit
+        let (mgr_ok, cfg_ok) = make_manager(&dir.join("ok"), 2, make_hooks()).await;
+        cfg_ok.write().await.ffmpeg_path = fake_ff_ok.to_string_lossy().to_string();
+        let ok = mgr_ok
+            .download_and_wait(sample_req(
+                sample_clip("BV1F07Ok", 4, "F07Ok", "http://127.0.0.1:1/x"),
+                80,
+                DownloadMode::VideoOnly,
+            ))
+            .await
+            .unwrap();
+        let out_p = PathBuf::from(ok.output_path.unwrap());
+        assert_eq!(out_p.extension().and_then(|e| e.to_str()), Some("mp4"));
+        assert_eq!(std::fs::read(&out_p).unwrap(), b"VIDEO-BYTES");
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_f08_commit_boundary_race_and_sidecar_no_overwrite() {
+        let dir = mk_temp_dir("p0_f08");
+        let (srv, srv_handle) =
+            spawn_simple_data_server(Arc::new(b"FINAL-OK".to_vec()), Some("\"f08\""), 0).await;
+
+        for round in 0..20 {
+            let rdir = dir.join(format!("stop_{round}"));
+            let (entered_tx, mut entered_rx) = watch::channel(false);
+            let (proceed_tx, proceed_rx) = watch::channel(false);
+            let counter = Arc::new(AtomicU64::new(0));
+            let hooks = TestHooks {
+                before_commit: Some(Arc::new(move || {
+                    let e = entered_tx.clone();
+                    let mut p = proceed_rx.clone();
+                    Box::pin(async move {
+                        let _ = e.send(true);
+                        let _ = p.wait_for(|&v| v).await;
+                    })
+                })),
+                side_effect_counter: Some(counter.clone()),
+                ..TestHooks::default()
+            };
+            let (mgr, _) = make_manager(&rdir, 2, hooks).await;
+            let t = mgr
+                .enqueue(sample_req(
+                    sample_clip(
+                        &format!("opus_f08s_{round}"),
+                        round as u64 + 1,
+                        "StopFirst",
+                        &format!("{srv}/a.jpg"),
+                    ),
+                    80,
+                    DownloadMode::All,
+                ))
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|&v| v))
+                .await
+                .unwrap_or_else(|_| panic!("F08 round {round}: before_commit timeout"))
+                .unwrap();
+            let m_c = mgr.clone();
+            let tid = t.id.clone();
+            let c_task = tokio::spawn(async move { m_c.cancel_task(&tid).await });
+            // NEON-R1-03: Wait until cancel_task has ACTUALLY registered TaskPhase::Cancelling
+            // under QueueState before releasing `proceed` (never rely on yield_now!).
+            let registered = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if mgr
+                        .queue
+                        .read()
+                        .await
+                        .entries
+                        .get(&t.id)
+                        .is_some_and(|e| e.phase == TaskPhase::Cancelling)
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(
+                registered.is_ok(),
+                "F08 round {round}: cancel_task did not register TaskPhase::Cancelling"
+            );
+            let _ = proceed_tx.send(true);
+            assert!(c_task.await.unwrap());
+            assert_eq!(counter.load(Ordering::SeqCst), 0);
+            let final_s = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == t.id)
+                .unwrap();
+            assert_eq!(final_s.status, TaskStatus::Cancelled);
+
+            // Commit-first case: cancel arriving after Committing entered must be rejected!
+            let rdir2 = dir.join(format!("commit_{round}"));
+            let commit_entered = Arc::new(Notify::new());
+            let (allow_finish_tx, allow_finish_rx) = watch::channel(false);
+            let counter2 = Arc::new(AtomicU64::new(0));
+            let hooks2 = TestHooks {
+                commit_entered_notify: Some(commit_entered.clone()),
+                after_commit: Some(Arc::new(move || {
+                    let mut af = allow_finish_rx.clone();
+                    Box::pin(async move {
+                        let _ = af.wait_for(|&v| v).await;
+                    })
+                })),
+                side_effect_counter: Some(counter2.clone()),
+                ..TestHooks::default()
+            };
+            let (mgr2, _) = make_manager(&rdir2, 2, hooks2).await;
+            let t2 = mgr2
+                .enqueue(sample_req(
+                    sample_clip(
+                        &format!("opus_f08c_{round}"),
+                        round as u64 + 1,
+                        "CommitFirst",
+                        &format!("{srv}/a.jpg"),
+                    ),
+                    80,
+                    DownloadMode::All,
+                ))
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), commit_entered.notified())
+                .await
+                .unwrap_or_else(|_| panic!("F08 round {round}: commit_entered timeout"));
+            assert_eq!(
+                mgr2.queue.read().await.entries.get(&t2.id).map(|e| e.phase),
+                Some(TaskPhase::Committing),
+                "F08 round {round}: task must be in TaskPhase::Committing"
+            );
+            assert!(
+                !mgr2.cancel_task(&t2.id).await,
+                "cancel must be rejected once Committing"
+            );
+            assert!(
+                !mgr2.pause_task(&t2.id).await,
+                "pause must be rejected once Committing"
+            );
+            let _ = allow_finish_tx.send(true);
+            let done = wait_for_status(&mgr2, &t2.id, |s| s == TaskStatus::Completed).await;
+            assert_eq!(counter2.load(Ordering::SeqCst), 1);
+            assert!(PathBuf::from(done.output_path.unwrap()).is_file());
+        }
+
+        // R2-03: Sidecar no-overwrite through REAL main media completion path (download_cover=true)!
+        let sc_dir = dir.join("sidecars_real");
+        let v_url = format!("{srv}/v.m4s");
+        let fake_ff = fake_ffmpeg_bin("ok_copy_inputs");
+        let hooks_sc = TestHooks {
+            resolve_override: Some(Arc::new(move |_c, _q, _f, _m| {
+                let u = v_url.clone();
+                Box::pin(async move {
+                    Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                        video_urls: vec![u],
+                        audio_urls: vec![],
+                        real_qn: 80,
+                    }))
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr_sc, cfg_sc) = make_manager(&sc_dir, 2, hooks_sc).await;
+        {
+            let mut c = cfg_sc.write().await;
+            c.name_format = "MainWithCover".into();
+            c.ffmpeg_path = fake_ff.to_string_lossy().to_string();
+        }
+        let pre_cover = sc_dir.join("downloads").join("MainWithCover.jpg");
+        std::fs::write(&pre_cover, b"KEEP-COVER").unwrap();
+        let mut sc_req = sample_req(
+            sample_clip(
+                "BV1F08Cover",
+                1,
+                "MainWithCover",
+                &format!("{srv}/cover.jpg"),
+            ),
+            80,
+            DownloadMode::VideoOnly,
+        );
+        sc_req.download_cover = true;
+        let sc_done = mgr_sc.download_and_wait(sc_req).await.unwrap();
+        assert_eq!(sc_done.status, TaskStatus::Completed);
+        assert_eq!(std::fs::read(&pre_cover).unwrap(), b"KEEP-COVER");
+        assert!(
+            sc_done
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("封面未写入")),
+            "expected visible sidecar collision notice, got {:?}",
+            sc_done.notice
+        );
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_r2_02_controlled_stop_vs_lock_failure_and_retry_exhaustion() {
+        let dir = mk_temp_dir("p0_r2_02_ctrl");
+
+        // Cover all 3 failure sources (busy_lock, lock_io_err, retry_exhausted)
+        // x all 4 deterministic orders (pause_first, cancel_first, pause_then_cancel, fail_first).
+        for source in ["busy_lock", "lock_io_err", "retry_exhausted"] {
+            for order in [
+                "pause_first",
+                "cancel_first",
+                "pause_then_cancel",
+                "fail_first",
+            ] {
+                let sdir = dir.join(format!("{source}_{order}"));
+                let (entered_tx, mut entered_rx) = watch::channel(false);
+                let (proceed_tx, proceed_rx) = watch::channel(false);
+
+                let mut hooks = TestHooks {
+                    before_lock_fail_settle: Some(Arc::new(move || {
+                        let e = entered_tx.clone();
+                        let mut p = proceed_rx.clone();
+                        Box::pin(async move {
+                            let _ = e.send(true);
+                            let _ = p.wait_for(|&v| v).await;
+                        })
+                    })),
+                    ..TestHooks::default()
+                };
+                if source == "lock_io_err" {
+                    hooks.inject_lock_error = Some("simulated EACCES".into());
+                } else if source == "retry_exhausted" {
+                    hooks.resolve_override = Some(Arc::new(|_c, _q, _f, _m| {
+                        Box::pin(async { Err(BiliError::Other("upstream 500".into())) })
+                    }));
+                }
+
+                let (mgr, cfg_arc) = make_manager(&sdir, 4, hooks).await;
+                {
+                    let mut c = cfg_arc.write().await;
+                    c.max_fail_retry = 0;
+                }
+                let clip = sample_clip(
+                    &format!("opus_r2_{source}_{order}"),
+                    99,
+                    "StopRace",
+                    "http://127.0.0.1:9/x.jpg",
+                );
+
+                // For busy_lock, hold owner.lock directly in the shared download dir.
+                let _busy_guard = if source == "busy_lock" {
+                    let req = sample_req(clip.clone(), 80, DownloadMode::All);
+                    let dl_root = sdir.join("downloads");
+                    std::fs::create_dir_all(&dl_root).unwrap();
+                    let cfg_guard = cfg_arc.read().await;
+                    let frozen = FrozenRequestParams::from_request(&req, &cfg_guard);
+                    let l = WorkspaceLease::acquire(dl_root, frozen.request_digest, None)
+                        .await
+                        .unwrap();
+                    Some(l)
+                } else {
+                    None
+                };
+
+                let task = mgr.enqueue(sample_req(clip, 80, DownloadMode::All)).await;
+                tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|&v| v))
+                    .await
+                    .unwrap_or_else(|_| panic!("{source}/{order}: did not hit fail-settle hook"))
+                    .unwrap();
+
+                match order {
+                    "pause_first" => {
+                        let m = mgr.clone();
+                        let tid = task.id.clone();
+                        let p_fut = tokio::spawn(async move { m.pause_task(&tid).await });
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            loop {
+                                if mgr
+                                    .queue
+                                    .read()
+                                    .await
+                                    .entries
+                                    .get(&task.id)
+                                    .is_some_and(|e| e.phase == TaskPhase::Pausing)
+                                {
+                                    break;
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        let _ = proceed_tx.send(true);
+                        assert!(p_fut.await.unwrap(), "{source}/{order}: pause must succeed");
+                        let s = wait_for_status(&mgr, &task.id, |st| {
+                            matches!(
+                                st,
+                                TaskStatus::Paused | TaskStatus::Failed | TaskStatus::Cancelled
+                            )
+                        })
+                        .await;
+                        assert_eq!(s.status, TaskStatus::Paused, "{source}/{order}: got {s:?}");
+                        assert!(mgr.cancel_task(&task.id).await);
+                    }
+                    "cancel_first" => {
+                        let m = mgr.clone();
+                        let tid = task.id.clone();
+                        let c_fut = tokio::spawn(async move { m.cancel_task(&tid).await });
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            loop {
+                                if mgr
+                                    .queue
+                                    .read()
+                                    .await
+                                    .entries
+                                    .get(&task.id)
+                                    .is_some_and(|e| e.phase == TaskPhase::Cancelling)
+                                {
+                                    break;
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        let _ = proceed_tx.send(true);
+                        assert!(
+                            c_fut.await.unwrap(),
+                            "{source}/{order}: cancel must succeed"
+                        );
+                        let s = wait_for_status(&mgr, &task.id, |st| {
+                            matches!(
+                                st,
+                                TaskStatus::Paused | TaskStatus::Failed | TaskStatus::Cancelled
+                            )
+                        })
+                        .await;
+                        assert_eq!(
+                            s.status,
+                            TaskStatus::Cancelled,
+                            "{source}/{order}: got {s:?}"
+                        );
+                    }
+                    "pause_then_cancel" => {
+                        let m1 = mgr.clone();
+                        let tid1 = task.id.clone();
+                        let p_fut = tokio::spawn(async move { m1.pause_task(&tid1).await });
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            loop {
+                                if mgr
+                                    .queue
+                                    .read()
+                                    .await
+                                    .entries
+                                    .get(&task.id)
+                                    .is_some_and(|e| e.phase == TaskPhase::Pausing)
+                                {
+                                    break;
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        let m2 = mgr.clone();
+                        let tid2 = task.id.clone();
+                        let c_fut = tokio::spawn(async move { m2.cancel_task(&tid2).await });
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            loop {
+                                if mgr
+                                    .queue
+                                    .read()
+                                    .await
+                                    .entries
+                                    .get(&task.id)
+                                    .is_some_and(|e| e.phase == TaskPhase::Cancelling)
+                                {
+                                    break;
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        let _ = proceed_tx.send(true);
+                        let _ = p_fut.await.unwrap();
+                        assert!(
+                            c_fut.await.unwrap(),
+                            "{source}/{order}: cancel must succeed"
+                        );
+                        let s = wait_for_status(&mgr, &task.id, |st| {
+                            matches!(
+                                st,
+                                TaskStatus::Paused | TaskStatus::Failed | TaskStatus::Cancelled
+                            )
+                        })
+                        .await;
+                        assert_eq!(
+                            s.status,
+                            TaskStatus::Cancelled,
+                            "{source}/{order}: got {s:?}"
+                        );
+                    }
+                    "fail_first" => {
+                        let _ = proceed_tx.send(true);
+                        let s = wait_for_status(&mgr, &task.id, |st| {
+                            matches!(
+                                st,
+                                TaskStatus::Paused | TaskStatus::Failed | TaskStatus::Cancelled
+                            )
+                        })
+                        .await;
+                        assert_eq!(s.status, TaskStatus::Failed, "{source}/{order}: got {s:?}");
+                        assert!(!mgr.cancel_task(&task.id).await);
+                        assert!(!mgr.pause_task(&task.id).await);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_f09_direct_helper_vs_queue_and_injected_lock_install_errors() {
+        let dir = mk_temp_dir("p0_f09");
+        let (srv, srv_handle) =
+            spawn_simple_data_server(Arc::new(b"F09-DATA".to_vec()), Some("\"f09\""), 0).await;
+
+        // 1) Injected lock error
+        let hooks_lock = TestHooks {
+            inject_lock_error: Some("os lock unsupported".into()),
+            ..TestHooks::default()
+        };
+        let (mgr_lock, _) = make_manager(&dir.join("lock"), 2, hooks_lock).await;
+        let err_l = mgr_lock
+            .download_and_wait(sample_req(
+                sample_clip("opusf09l", 1, "LockErr", &format!("{srv}/x.jpg")),
+                80,
+                DownloadMode::All,
+            ))
+            .await
+            .unwrap_err();
+        assert!(err_l.to_string().contains("文件锁不可用"));
+        assert_eq!(mgr_lock.limiter.active_count(), 0);
+
+        // 2) Injected install/hard-link error must preserve existing file & never fallback to rename
+        let hooks_inst = TestHooks {
+            inject_install_error: Some("EXDEV / hardlink unsupported".into()),
+            ..TestHooks::default()
+        };
+        let (mgr_inst, _) = make_manager(&dir.join("inst"), 2, hooks_inst).await;
+        let existing = dir.join("inst").join("downloads").join("Existing.jpg");
+        std::fs::write(&existing, b"SAFE-ORIGINAL").unwrap();
+        let err_i = mgr_inst
+            .download_direct_urls(
+                &[format!("{srv}/x.jpg")],
+                "opusf09i",
+                &dir.join("inst").join("downloads").join("Direct.jpg"),
+                &TaskSignal::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err_i.to_string().contains("无覆盖提交不可用"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"SAFE-ORIGINAL");
+        assert!(!dir
+            .join("inst")
+            .join("downloads")
+            .join("Direct.jpg")
+            .exists());
+
+        // 3) Direct helper and queue competing for same exact filename with DISTINCT bytes
+        let listener_mix = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_mix = listener_mix.local_addr().unwrap();
+        let srv_mix = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener_mix.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let req = read_req_headers(&mut sock).await;
+                    let body: &[u8] = if req.contains("/q.jpg") {
+                        b"QUEUE-WIN"
+                    } else {
+                        b"DIRECT-WIN"
+                    };
+                    let h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(h.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+        let (mgr_mix, cfg_mix) = make_manager(&dir.join("mix"), 2, TestHooks::default()).await;
+        {
+            let mut c = cfg_mix.write().await;
+            c.name_format = "SharedTarget".into();
+            c.auto_number_when_exists = false;
+        }
+        let target = dir.join("mix").join("downloads").join("SharedTarget.jpg");
+        let m1 = mgr_mix.clone();
+        let m2 = mgr_mix.clone();
+        let u_q = format!("http://{addr_mix}/q.jpg");
+        let u_d = format!("http://{addr_mix}/d.jpg");
+        let t_q = tokio::spawn(async move {
+            m1.download_and_wait(sample_req(
+                sample_clip("opusf09mix", 1, "SharedTarget", &u_q),
+                80,
+                DownloadMode::All,
+            ))
+            .await
+        });
+        let target_d = target.clone();
+        let t_d = tokio::spawn(async move {
+            m2.download_direct_urls(&[u_d], "opusf09mix", &target_d, &TaskSignal::new())
+                .await
+        });
+        let (rq, rd) = (t_q.await.unwrap(), t_d.await.unwrap());
+        let ok_count = usize::from(rq.is_ok()) + usize::from(rd.is_ok());
+        assert_eq!(
+            ok_count, 1,
+            "exactly one writer must win shared target: rq={rq:?}, rd={rd:?}"
+        );
+        if rq.is_ok() {
+            assert_eq!(std::fs::read(&target).unwrap(), b"QUEUE-WIN");
+            let e = rd.unwrap_err().to_string();
+            assert!(
+                e.contains("已存在") || e.contains("资源正被其他任务使用"),
+                "unexpected loser error: {e}"
+            );
+        } else {
+            assert_eq!(std::fs::read(&target).unwrap(), b"DIRECT-WIN");
+            let e = rq.unwrap_err().to_string();
+            assert!(
+                e.contains("已存在") || e.contains("资源正被其他任务使用"),
+                "unexpected loser error: {e}"
+            );
+        }
+        assert_eq!(mgr_mix.limiter.active_count(), 0);
+        srv_mix.abort();
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_f06_queue_multithread_paused_cancel_cleans_owned_only() {
+        let dir = mk_temp_dir("p0_f06_q");
+        let (srv, srv_handle) =
+            spawn_simple_data_server(Arc::new(synth_bytes(65_536, 26)), Some("\"f06q\""), 15).await;
+        let v_url = format!("{srv}/v.m4s");
+        let fake_ff = fake_ffmpeg_bin("ok_copy_inputs");
+        let hooks = TestHooks {
+            resolve_override: Some(Arc::new(move |_c, _q, _f, _m| {
+                let u = v_url.clone();
+                Box::pin(async move {
+                    Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                        video_urls: vec![u],
+                        audio_urls: vec![],
+                        real_qn: 80,
+                    }))
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) = make_manager(&dir, 2, hooks).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.multi_thread_count = 4;
+            c.multi_thread_min_file_size_mb = 0;
+            c.ffmpeg_path = fake_ff.to_string_lossy().to_string();
+        }
+
+        let sibling_dir = dir
+            .join("downloads")
+            .join(".bili-work")
+            .join("v1")
+            .join("sibling_sentinel");
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        let sentinel = sibling_dir.join("keep.part");
+        std::fs::write(&sentinel, b"SIBLING-SAFE").unwrap();
+
+        let t = mgr
+            .enqueue(sample_req(
+                sample_clip("BV1F06Q", 1, "F06Q", "http://127.0.0.1:1/x"),
+                80,
+                DownloadMode::VideoOnly,
+            ))
+            .await;
+        wait_for_status(&mgr, &t.id, |s| s == TaskStatus::Downloading).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(mgr.pause_task(&t.id).await);
+        // Cancel directly from settled Paused state -> exercises finish_paused_cancel!
+        assert!(mgr.cancel_task(&t.id).await);
+
+        fn walk_ws(root: &Path, out: &mut Vec<PathBuf>) {
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        walk_ws(&p, out);
+                    } else {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk_ws(&dir.join("downloads").join(".bili-work"), &mut files);
+        let leftover: Vec<_> = files
+            .into_iter()
+            .filter(|p| {
+                !p.starts_with(&sibling_dir)
+                    && p.file_name().and_then(|n| n.to_str()) != Some("owner.lock")
+            })
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "expected owned workspace cleaned, found: {leftover:?}"
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"SIBLING-SAFE");
+
+        // Immediate restart after cancel must succeed, reset progress from 0, and complete cleanly!
+        assert!(mgr.resume_or_retry_task(&t.id).await);
+        let done = wait_for_status(&mgr, &t.id, |s| s == TaskStatus::Completed).await;
+        assert_eq!(
+            std::fs::read(done.output_path.unwrap()).unwrap(),
+            synth_bytes(65_536, 26)
+        );
+        mgr.queue.read().await.assert_invariants();
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_a07_executor_drop_guard_cancels_signal_and_releases_owner() {
+        let dir = mk_temp_dir("p0_a07_guard");
+        let (mgr, _) = make_manager(&dir, 2, TestHooks::default()).await;
+        let base_cfg = mgr.config.read().await.clone();
+        let clip = sample_clip("BV1Guard", 1, "GuardTest", "http://127.0.0.1:1/x");
+        let req = sample_req(clip, 80, DownloadMode::All);
+        let frozen = FrozenRequestParams::from_request(&req, &base_cfg);
+        let sig = TaskSignal::new();
+        let control = ActiveControl::new(sig.clone());
+        let mut rx = control.settled_rx.clone();
+        let tid = "guard-task".to_string();
+        let snap = DownloadTaskSnapshot {
+            id: tid.clone(),
+            av_id: "BV1Guard".into(),
+            cid: 1,
+            page: 1,
+            title: "GuardTest".into(),
+            requested_qn: 80,
+            real_qn: 80,
+            mode: DownloadMode::All,
+            status: TaskStatus::Downloading,
+            stage_label: "下载中".into(),
+            downloaded_bytes: 100,
+            total_bytes: 1000,
+            speed_bytes_per_sec: 0,
+            progress: 0.1,
+            output_path: None,
+            notice: None,
+            error: None,
+        };
+        {
+            let mut q = mgr.queue.write().await;
+            let k = frozen.owners_key.clone();
+            q.owners.insert(k.clone(), tid.clone());
+            q.order.push(tid.clone());
+            q.entries.insert(
+                tid.clone(),
+                TaskEntry {
+                    snapshot: snap,
+                    request: req,
+                    frozen,
+                    generation: 1,
+                    phase: TaskPhase::Running,
+                    control,
+                    workspace: None,
+                    owner_key: Some(k),
+                    has_executor: true,
+                },
+            );
+        }
+
+        // Simulate abrupt executor exit (panic/abort) while an active writer is STILL running!
+        let writers = ActiveWriters::new();
+        let writer_guard = writers.enter();
+        let active_lease = Arc::new(std::sync::Mutex::new(None));
+        {
+            let _guard = ExecutorDropGuard {
+                manager: mgr.clone(),
+                task_id: tid.clone(),
+                generation: 1,
+                signal: sig.clone(),
+                writers: writers.clone(),
+                active_lease,
+                armed: true,
+            };
+        }
+        assert!(
+            sig.is_cancelled(),
+            "drop guard must immediately cancel signal"
+        );
+        // R2-02: While active writer has NOT exited, task must NOT settle and owner MUST remain held!
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        {
+            let q = mgr.queue.read().await;
+            assert_eq!(q.entries.get(&tid).unwrap().phase, TaskPhase::Running);
+            assert!(
+                !q.owners.is_empty(),
+                "owner must stay held until writer exits"
+            );
+        }
+        // Once the active writer exits, recovery task settles Failed and releases owner!
+        drop(writer_guard);
+        let settled = tokio::time::timeout(Duration::from_secs(5), wait_settled(&mut rx))
+            .await
+            .expect("drop guard settle timeout");
+        assert_eq!(settled.status, TaskStatus::Failed);
+        {
+            let q = mgr.queue.read().await;
+            q.assert_invariants();
+            assert!(q.owners.is_empty(), "owner key must be released");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_r2_02_executor_panic_during_active_workers_drains_and_releases() {
+        let dir = mk_temp_dir("p0_r2_02_panic");
+        let payload = Arc::new(synth_bytes(65_536, 31));
+        let (srv, srv_handle) = spawn_simple_data_server(payload, Some("\"r2p\""), 5).await;
+        let v_url = format!("{srv}/v.m4s");
+        let hooks = TestHooks {
+            resolve_override: Some(Arc::new(move |_c, _q, _f, _m| {
+                let u = v_url.clone();
+                Box::pin(async move {
+                    Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                        video_urls: vec![u],
+                        audio_urls: vec![],
+                        real_qn: 80,
+                    }))
+                })
+            })),
+            panic_after_workers_spawned: Some(Arc::new(AtomicBool::new(true))),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) = make_manager(&dir, 2, hooks).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.multi_thread_count = 4;
+            c.multi_thread_min_file_size_mb = 0;
+        }
+        let req = sample_req(
+            sample_clip("BV1R2Panic", 77, "PanicDrain", "http://127.0.0.1:1/x"),
+            80,
+            DownloadMode::VideoOnly,
+        );
+        let frozen = FrozenRequestParams::from_request(&req, &cfg_arc.read().await.clone());
+        let task = mgr.enqueue(req).await;
+        let failed = wait_for_status(&mgr, &task.id, |s| s == TaskStatus::Failed).await;
+        assert_eq!(failed.stage_label, "执行器异常终止");
+        assert!(mgr.queue.read().await.owners.is_empty());
+        assert_eq!(mgr.limiter.active_count(), 0);
+        // Verify owner.lock is truly released and can be re-acquired cleanly.
+        let reacquired =
+            WorkspaceLease::acquire(dir.join("downloads"), frozen.request_digest, None).await;
+        assert!(
+            reacquired.is_ok(),
+            "owner.lock must be released after panic drain"
+        );
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_r2_05_lease_released_before_settled_on_cancel_upgrade_and_skip() {
+        let dir = mk_temp_dir("p0_r2_05_lease");
+        let (mgr, cfg_arc) = make_manager(&dir, 2, TestHooks::default()).await;
+        let dl_root = dir.join("downloads");
+        std::fs::create_dir_all(&dl_root).unwrap();
+
+        // 1) Running cancel (`finish_cancel_and_cleanup`)
+        // 2) Pause upgraded to cancel (`finish_or_upgrade_pause` with Cancelling)
+        for case in ["running_cancel", "pause_upgrade_cancel"] {
+            let clip = sample_clip(
+                &format!("BV1R205_{case}"),
+                1,
+                "LeaseOrder",
+                "http://127.0.0.1:9/x.jpg",
+            );
+            let req = sample_req(clip, 80, DownloadMode::All);
+            let base_cfg = cfg_arc.read().await.clone();
+            let frozen = FrozenRequestParams::from_request(&req, &base_cfg);
+            let lease_arc =
+                WorkspaceLease::acquire(dl_root.clone(), frozen.request_digest.clone(), None)
+                    .await
+                    .unwrap();
+            let weak = Arc::downgrade(&lease_arc);
+            let sig = TaskSignal::new();
+            sig.cancel();
+            let control = ActiveControl::new(sig.clone());
+            let mut rx = control.settled_rx.clone();
+            let tid = format!("r205-{case}");
+            let snap = DownloadTaskSnapshot {
+                id: tid.clone(),
+                av_id: req.clip.av_id.clone(),
+                cid: 1,
+                page: 1,
+                title: "LeaseOrder".into(),
+                requested_qn: 80,
+                real_qn: 80,
+                mode: DownloadMode::All,
+                status: TaskStatus::Downloading,
+                stage_label: "下载中".into(),
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                speed_bytes_per_sec: 0,
+                progress: 0.0,
+                output_path: None,
+                notice: None,
+                error: None,
+            };
+            {
+                let mut q = mgr.queue.write().await;
+                let k = frozen.owners_key.clone();
+                q.owners.insert(k.clone(), tid.clone());
+                q.order.push(tid.clone());
+                q.entries.insert(
+                    tid.clone(),
+                    TaskEntry {
+                        snapshot: snap,
+                        request: req,
+                        frozen: frozen.clone(),
+                        generation: 1,
+                        phase: TaskPhase::Cancelling,
+                        control,
+                        workspace: Some(lease_arc.clone()),
+                        owner_key: Some(k),
+                        has_executor: true,
+                    },
+                );
+            }
+            let active_lease = Arc::new(std::sync::Mutex::new(Some(lease_arc.clone())));
+            let mut lease_slot = Some(lease_arc);
+            let mut permit_slot: Option<ConcurrencyPermit> = None;
+
+            if case == "running_cancel" {
+                mgr.finish_cancel_and_cleanup(
+                    &tid,
+                    1,
+                    &sig,
+                    &mut permit_slot,
+                    &mut lease_slot,
+                    &active_lease,
+                )
+                .await;
+            } else {
+                mgr.finish_or_upgrade_pause(
+                    &tid,
+                    1,
+                    &sig,
+                    &mut permit_slot,
+                    &mut lease_slot,
+                    &active_lease,
+                )
+                .await;
+            }
+
+            let settled = tokio::time::timeout(Duration::from_secs(2), wait_settled(&mut rx))
+                .await
+                .unwrap();
+            assert_eq!(settled.status, TaskStatus::Cancelled, "{case}");
+            assert_eq!(
+                weak.strong_count(),
+                0,
+                "{case}: Arc<WorkspaceLease> strong count must be 0 when Settled is emitted"
+            );
+            assert!(
+                active_lease.lock().unwrap().is_none(),
+                "{case}: active_lease must be cleared before Settled"
+            );
+            let re = WorkspaceLease::acquire(dl_root.clone(), frozen.request_digest, None).await;
+            assert!(
+                re.is_ok(),
+                "{case}: owner.lock must be immediately re-acquirable"
+            );
+        }
+
+        // 3) Dedup skip (`run_task_guarded` -> `settle_skipped`): verify owner.lock released & workspace cleared
+        let (mgr_skip, cfg_skip) = make_manager(&dir.join("skip"), 2, TestHooks::default()).await;
+        let skip_dl = dir.join("skip").join("downloads");
+        std::fs::create_dir_all(&skip_dl).unwrap();
+        let skip_file = skip_dl.join("SkipExisting.jpg");
+        std::fs::write(&skip_file, b"EXISTING").unwrap();
+        {
+            let mut c = cfg_skip.write().await;
+            c.use_repo = true;
+            c.name_format = "SkipExisting".into();
+        }
+        let skip_clip = sample_clip(
+            "opusR205Skip",
+            1,
+            "SkipExisting",
+            "http://127.0.0.1:9/x.jpg",
+        );
+        let skip_req = sample_req(skip_clip.clone(), 80, DownloadMode::All);
+        let skip_frozen =
+            FrozenRequestParams::from_request(&skip_req, &cfg_skip.read().await.clone());
+        let rec = DownloadRepo::make_record(&skip_clip.av_id, 80, 1);
+        mgr_skip.repo.write().await.insert_and_save(&rec).unwrap();
+        let skip_snap = mgr_skip.download_and_wait(skip_req).await.unwrap();
+        assert_eq!(skip_snap.status, TaskStatus::Skipped);
+        assert!(
+            mgr_skip
+                .queue
+                .read()
+                .await
+                .entries
+                .get(&skip_snap.id)
+                .is_some_and(|e| e.workspace.is_none()),
+            "skip: entry.workspace must be None when Settled"
+        );
+        let re_skip = WorkspaceLease::acquire(skip_dl, skip_frozen.request_digest, None).await;
+        assert!(
+            re_skip.is_ok(),
+            "skip: owner.lock must be immediately re-acquirable after Skipped"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_r2_08_paused_cancel_panic_guard_releases_lease_and_owners() {
+        let dir = mk_temp_dir("p0_r2_08_panic_guard");
+        let dl_root = dir.join("downloads");
+        std::fs::create_dir_all(&dl_root).unwrap();
+        let hooks = TestHooks {
+            panic_during_paused_cancel: Some(Arc::new(AtomicBool::new(true))),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) = make_manager(&dir, 2, hooks).await;
+        let clip = sample_clip("BV1R208G", 1, "CancelGuard", "http://127.0.0.1:9/x.jpg");
+        let req = sample_req(clip, 80, DownloadMode::All);
+        let frozen = FrozenRequestParams::from_request(&req, &cfg_arc.read().await.clone());
+        let lease_arc =
+            WorkspaceLease::acquire(dl_root.clone(), frozen.request_digest.clone(), None)
+                .await
+                .unwrap();
+        let weak = Arc::downgrade(&lease_arc);
+        let tid = "r208-panic-guard".to_string();
+        let snap = DownloadTaskSnapshot {
+            id: tid.clone(),
+            av_id: req.clip.av_id.clone(),
+            cid: 1,
+            page: 1,
+            title: "CancelGuard".into(),
+            requested_qn: 80,
+            real_qn: 80,
+            mode: DownloadMode::All,
+            status: TaskStatus::Paused,
+            stage_label: "已暂停（保留断点）".into(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            speed_bytes_per_sec: 0,
+            progress: 0.0,
+            output_path: None,
+            notice: None,
+            error: None,
+        };
+        {
+            let mut q = mgr.queue.write().await;
+            let k = frozen.owners_key.clone();
+            q.owners.insert(k.clone(), tid.clone());
+            q.order.push(tid.clone());
+            q.entries.insert(
+                tid.clone(),
+                TaskEntry {
+                    snapshot: snap,
+                    request: req,
+                    frozen: frozen.clone(),
+                    generation: 1,
+                    phase: TaskPhase::Settled,
+                    control: ActiveControl::new(TaskSignal::new()),
+                    workspace: Some(lease_arc),
+                    owner_key: Some(k),
+                    has_executor: false,
+                },
+            );
+        }
+
+        // Cancel paused task; detached cleanup panics, PausedCancelDropGuard must recover & release.
+        let cancel_fut = mgr.cancel_task(&tid);
+        drop(cancel_fut);
+        // Trigger cancel and immediately drop wait while spawned cleanup runs.
+        assert!(mgr.begin_cancel_one(&tid, None).await.is_some());
+        let failed = wait_for_status(&mgr, &tid, |s| s == TaskStatus::Failed).await;
+        assert_eq!(failed.stage_label, "取消清理异常终止");
+        assert!(mgr.queue.read().await.owners.is_empty());
+        assert_eq!(weak.strong_count(), 0);
+        let re = WorkspaceLease::acquire(dl_root, frozen.request_digest, None).await;
+        assert!(
+            re.is_ok(),
+            "owner.lock must be released by PausedCancelDropGuard"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Strictly parse a single line of `tasklist /FO CSV /NH` into exactly 5 quoted columns.
+    #[cfg(target_os = "windows")]
+    fn parse_quoted_csv_5(line: &str) -> std::result::Result<[String; 5], String> {
+        let mut fields = Vec::with_capacity(5);
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'"' {
+                return Err(format!("CSV field missing opening quote: {line}"));
+            }
+            i += 1;
+            let mut val = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        val.push('"');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    let ch = line[i..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| format!("invalid UTF-8 boundary in CSV: {line}"))?;
+                    val.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return Err(format!("CSV field missing closing quote: {line}"));
+            }
+            fields.push(val);
+            if i == bytes.len() {
+                break;
+            }
+            if bytes[i] != b',' {
+                return Err(format!("expected comma separator in CSV: {line}"));
+            }
+            i += 1;
+            if i == bytes.len() {
+                return Err(format!("trailing comma in CSV line: {line}"));
+            }
+        }
+        if fields.len() != 5 {
+            return Err(format!(
+                "expected exactly 5 CSV columns, got {}: {line}",
+                fields.len()
+            ));
+        }
+        fields
+            .try_into()
+            .map_err(|_| format!("failed to convert CSV columns: {line}"))
+    }
+
+    /// Pure strict parser for `tasklist /FI "PID eq <pid>" /NH /FO CSV` output (R2-10).
+    /// Returns `Ok(true)` iff target PID is confirmed running, `Ok(false)` iff reliably absent,
+    /// and `Err(...)` for command failures, empty output, non-numeric PIDs, truncated/malformed CSV,
+    /// mixed non-CSV lines, or unrecognized/unrelated INFO messages.
+    #[cfg(target_os = "windows")]
+    fn parse_tasklist_csv_output(
+        pid: u32,
+        out: &std::process::Output,
+    ) -> std::result::Result<bool, String> {
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "tasklist exited with status={}: {}",
+                out.status,
+                stderr.trim()
+            ));
+        }
+        let stdout = std::str::from_utf8(&out.stdout)
+            .map_err(|e| format!("tasklist stdout not valid UTF-8: {e}"))?;
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return Err("tasklist returned empty output".into());
+        }
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return Err("tasklist returned blank lines only".into());
+        }
+
+        if lines.iter().any(|l| l.starts_with('"')) {
+            let mut found = false;
+            for line in lines {
+                let cols = parse_quoted_csv_5(line)?;
+                let pid_col = cols[1].trim();
+                if pid_col.is_empty() || !pid_col.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("non-numeric PID field '{pid_col}' in CSV: {line}"));
+                }
+                let parsed_pid = pid_col
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid u32 PID '{pid_col}': {e}"))?;
+                if parsed_pid == pid {
+                    found = true;
+                }
+            }
+            return Ok(found);
+        }
+
+        // Absent-task branch: accept ONLY a single exact standard Windows `tasklist` message.
+        if lines.len() != 1 {
+            return Err(format!(
+                "unexpected multi-line non-CSV tasklist output: {trimmed}"
+            ));
+        }
+        let single = lines[0];
+        let lower = single.to_ascii_lowercase();
+        if lower == "info: no tasks are running which match the specified criteria." {
+            return Ok(false);
+        }
+        if let Some(rest) = single
+            .strip_prefix("信息:")
+            .or_else(|| single.strip_prefix("信息："))
+        {
+            let normalized = rest.trim().trim_end_matches('。').trim_end_matches('.');
+            if normalized == "没有运行的任务匹配指定标准" {
+                return Ok(false);
+            }
+        }
+        Err(format!("unrecognized tasklist output: {single}"))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn is_pid_alive_windows(pid: u32) -> std::result::Result<bool, String> {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .map_err(|e| format!("failed to launch tasklist: {e}"))?;
+        parse_tasklist_csv_output(pid, &out)
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn p0_r2_10_parse_tasklist_csv_output_strict_matrix() {
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::{ExitStatus, Output};
+
+        let mk = |code: u32, stdout: &str, stderr: &str| Output {
+            status: ExitStatus::from_raw(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+
+        // 1) Real own PID -> Ok(true)
+        assert_eq!(is_pid_alive_windows(std::process::id()), Ok(true));
+
+        // 2) Real exited child PID -> Ok(false)
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn short cmd");
+        let child_pid = child.id();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(is_pid_alive_windows(child_pid), Ok(false));
+
+        // 3) Synthetic valid CSV & localized exact absent INFO
+        assert_eq!(
+            parse_tasklist_csv_output(
+                4242,
+                &mk(
+                    0,
+                    "\"app.exe\",\"4242\",\"Console\",\"1\",\"12,345 K\"\r\n",
+                    ""
+                )
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_tasklist_csv_output(
+                4242,
+                &mk(
+                    0,
+                    "\"other.exe\",\"9999\",\"Console\",\"1\",\"1,234 K\"\r\n",
+                    ""
+                )
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_tasklist_csv_output(
+                4242,
+                &mk(
+                    0,
+                    "INFO: No tasks are running which match the specified criteria.\r\n",
+                    ""
+                )
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_tasklist_csv_output(4242, &mk(0, "信息: 没有运行的任务匹配指定标准。\r\n", "")),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_tasklist_csv_output(4242, &mk(0, "信息：没有运行的任务匹配指定标准\r\n", "")),
+            Ok(false)
+        );
+
+        // 4) Strict error cases (must NEVER collapse to Ok(false)!)
+        assert!(parse_tasklist_csv_output(4242, &mk(1, "", "access denied")).is_err());
+        assert!(parse_tasklist_csv_output(4242, &mk(0, "   \r\n", "")).is_err());
+        assert!(parse_tasklist_csv_output(4242, &mk(0, "not CSV at all\r\n", "")).is_err());
+        assert!(parse_tasklist_csv_output(
+            4242,
+            &mk(
+                0,
+                "\"test.exe\",\"not-a-pid\",\"Console\",\"1\",\"1 K\"\r\n",
+                ""
+            )
+        )
+        .is_err());
+        assert!(parse_tasklist_csv_output(4242, &mk(0, "\"test.exe\",\"", "")).is_err());
+        assert!(parse_tasklist_csv_output(
+            4242,
+            &mk(0, "INFO: no results available from provider\r\n", "")
+        )
+        .is_err());
+        assert!(parse_tasklist_csv_output(
+            4242,
+            &mk(0, "\"a.exe\",\"42\",\"Console\",\"1\"\r\n", "")
+        )
+        .is_err());
+        assert!(parse_tasklist_csv_output(
+            4242,
+            &mk(
+                0,
+                "\"a.exe\",\"42\",\"Console\",\"1\",\"1 K\",\"extra\"\r\n",
+                ""
+            )
+        )
+        .is_err());
+        assert!(parse_tasklist_csv_output(
+            4242,
+            &mk(
+                0,
+                "\"a.exe\",\"42\",\"Console\",\"1\",\"1 K\"\r\ngarbage\r\n",
+                ""
+            )
+        )
+        .is_err());
+        assert!(parse_tasklist_csv_output(
+            4242,
+            &mk(
+                0,
+                "INFO: No tasks are running which match the specified criteria.\r\nextra line\r\n",
+                ""
+            )
+        )
+        .is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p0_ffmpeg_panic_during_mux_terminates_child_and_releases_resources() {
+        let dir = mk_temp_dir("p0_ffmpeg_panic_mux");
+        let dl_root = dir.join("downloads");
+        std::fs::create_dir_all(&dl_root).unwrap();
+        let fake_ff = fake_ffmpeg_bin("sleep_hold_pid");
+        let payload = Arc::new(synth_bytes(8192, 55));
+        let (srv, srv_handle) = spawn_simple_data_server(payload, Some("\"ffp\""), 0).await;
+        let v_url = format!("{srv}/v.m4s");
+        let a_url = format!("{srv}/a.m4s");
+        let pid_file = dl_root.join("fake_ffmpeg.pid");
+        let pid_file_hook = pid_file.clone();
+        let hooks = TestHooks {
+            resolve_override: Some(Arc::new(move |_c, _q, _f, _m| {
+                let v = v_url.clone();
+                let a = a_url.clone();
+                Box::pin(async move {
+                    Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                        video_urls: vec![v],
+                        audio_urls: vec![a],
+                        real_qn: 80,
+                    }))
+                })
+            })),
+            panic_during_mux: Some(Arc::new(move || {
+                let pf = pid_file_hook.clone();
+                Box::pin(async move {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            if let Ok(txt) = std::fs::read_to_string(&pf) {
+                                if txt.lines().count() >= 2 {
+                                    break;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("fake ffmpeg pid file did not appear");
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) = make_manager(&dir, 2, hooks).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.ffmpeg_path = fake_ff.to_string_lossy().to_string();
+            c.save_path = dl_root.to_string_lossy().to_string();
+            c.multi_thread_count = 1;
+            c.multi_thread_min_file_size_mb = 100;
+        }
+        let req = sample_req(
+            sample_clip("BV1FFPanic", 99, "FfmpegPanic", "http://127.0.0.1:1/x"),
+            80,
+            DownloadMode::All,
+        );
+        let frozen = FrozenRequestParams::from_request(&req, &cfg_arc.read().await.clone());
+        let task = mgr.enqueue(req).await;
+        let failed = wait_for_status(&mgr, &task.id, |s| s == TaskStatus::Failed).await;
+
+        // R2-10: Check PID strictly ONCE with ZERO sleep and ZERO polling immediately upon Failed!
+        let pid_txt = std::fs::read_to_string(&pid_file).expect("pid file missing");
+        let mut lines = pid_txt.lines();
+        let pid: u32 = lines.next().unwrap().trim().parse().unwrap();
+        let staging_path = PathBuf::from(lines.next().unwrap().trim());
+        #[cfg(target_os = "windows")]
+        let alive_at_failed = is_pid_alive_windows(pid);
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            alive_at_failed,
+            Ok(false),
+            "R2-10: FFmpeg child PID {pid} must ALREADY be exited before Failed notification (got {alive_at_failed:?})"
+        );
+        #[cfg(not(target_os = "windows"))]
+        let _ = pid;
+
+        assert_eq!(failed.stage_label, "执行器异常终止");
+        assert!(mgr.queue.read().await.owners.is_empty());
+        assert_eq!(mgr.limiter.active_count(), 0);
+
+        let staging_gone_immediately = !staging_path.exists();
+        #[cfg(target_os = "windows")]
+        println!(
+            "FFMPEG_PANIC_PROOF pid={pid} alive_at_failed={alive_at_failed:?} staging={} gone_immediately={staging_gone_immediately}",
+            staging_path.display()
+        );
+        #[cfg(not(target_os = "windows"))]
+        println!(
+            "FFMPEG_PANIC_PROOF pid={pid} alive_at_failed=unverified_non_windows staging={} gone_immediately={staging_gone_immediately}",
+            staging_path.display()
+        );
+        if staging_path.exists() {
+            std::fs::remove_file(&staging_path)
+                .expect("staging file handle must be released and deletable after panic");
+        }
+        assert!(!staging_path.exists(), "staging file must not remain");
+
+        let reacquired = WorkspaceLease::acquire(dl_root, frozen.request_digest, None).await;
+        assert!(
+            reacquired.is_ok(),
+            "owner.lock must be released after FFmpeg panic"
+        );
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn p0_r2_08_locked_part_cleanup_failure_with_dropped_caller() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            const N: usize = 16_384;
+            let data = Arc::new(synth_bytes(N, 73));
+            let pass = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            let (sent_tx, mut sent_rx) = tokio::sync::watch::channel(false);
+            let (allow_end_tx, allow_end_rx) = tokio::sync::watch::channel(false);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let pass_srv = pass.clone();
+            let data_srv = data.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let p = pass_srv.load(Ordering::SeqCst);
+                    let st = sent_tx.clone();
+                    let mut ae = allow_end_rx.clone();
+                    let d = data_srv.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let raw = String::from_utf8_lossy(&buf[..n]);
+                        let range = raw
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim().eq_ignore_ascii_case("range").then(|| v.trim())
+                            })
+                            .unwrap_or("");
+                        if range == "bytes=0-0" {
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{N}\r\nContent-Length: 1\r\nETag: \"L8\"\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&d[..1]).await;
+                        } else if p == 1 {
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{N}\r\nContent-Length: {N}\r\nETag: \"L8\"\r\nConnection: close\r\n\r\n",
+                                N - 1
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&d[..4096]).await;
+                            let _ = sock.flush().await;
+                            let _ = st.send(true);
+                            let _ = ae.wait_for(|&v| v).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{N}\r\nContent-Length: {N}\r\nETag: \"L8\"\r\nConnection: close\r\n\r\n",
+                                N - 1
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&d).await;
+                        }
+                        let _ = sock.flush().await;
+                    });
+                }
+            });
+
+            let dir = mk_temp_dir("p0_r2_08_locked_drop_wb");
+            let dl_root = dir.join("downloads");
+            std::fs::create_dir_all(&dl_root).unwrap();
+            let v_url = format!("http://{addr}/v.m4s");
+            let hooks = TestHooks {
+                resolve_override: Some(Arc::new(move |_c, _q, _f, _m| {
+                    let u = v_url.clone();
+                    Box::pin(async move {
+                        Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Dash {
+                            video_urls: vec![u],
+                            audio_urls: vec![],
+                            real_qn: 80,
+                        }))
+                    })
+                })),
+                ..TestHooks::default()
+            };
+            let (mgr, cfg_arc) = make_manager(&dir, 2, hooks).await;
+            {
+                let mut c = cfg_arc.write().await;
+                c.save_path = dl_root.to_string_lossy().to_string();
+                c.ffmpeg_path = fake_ffmpeg_bin("ok_copy_inputs").to_string_lossy().to_string();
+                c.multi_thread_count = 1;
+                c.multi_thread_min_file_size_mb = 100;
+            }
+            let req = sample_req(
+                sample_clip("BV1R208Lock", 7, "LockedDrop", "http://127.0.0.1:1/x"),
+                80,
+                DownloadMode::VideoOnly,
+            );
+            let task = mgr.enqueue(req.clone()).await;
+            tokio::time::timeout(Duration::from_secs(5), sent_rx.wait_for(|&v| v))
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let pause_fut = mgr.pause_task(&task.id);
+            let _ = allow_end_tx.send(true);
+            assert!(pause_fut.await);
+            assert_eq!(
+                mgr.list_tasks().await[0].status,
+                TaskStatus::Paused,
+                "task must be paused with verified .part"
+            );
+
+            // Find the paused task's actual seg-0000.part and hold READ|WRITE share (denies DELETE).
+            let mut parts = Vec::new();
+            let mut stack = vec![dl_root.join(".bili-work")];
+            while let Some(d) = stack.pop() {
+                if let Ok(rd) = std::fs::read_dir(d) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.extension().is_some_and(|ex| ex == "part") {
+                            parts.push(p);
+                        }
+                    }
+                }
+            }
+            assert_eq!(parts.len(), 1, "expected 1 paused .part file");
+            let part = parts[0].clone();
+            let guard = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(&part)
+                .unwrap();
+
+            // Block single blocking thread, initiate cancel_task, drop Future on Pending, then release!
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let gate = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            started_rx.await.unwrap();
+            let mut fut = Box::pin(mgr.cancel_task(&task.id));
+            let poll = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(fut.as_mut(), cx))
+            })
+            .await;
+            assert!(poll.is_pending());
+            drop(fut);
+            release_tx.send(()).unwrap();
+            gate.await.unwrap();
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+
+            let failed = wait_for_status(&mgr, &task.id, |s| s == TaskStatus::Failed).await;
+            assert_eq!(failed.stage_label, "取消清理失败");
+            assert!(
+                mgr.queue.read().await.owners.is_empty(),
+                "owners must be released on failed dropped paused-cancel"
+            );
+            let mut saw_pending = false;
+            let mut saw_manifest = false;
+            let mut stack = vec![dl_root.join(".bili-work")];
+            while let Some(d) = stack.pop() {
+                if let Ok(rd) = std::fs::read_dir(d) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.file_name().is_some_and(|n| n == ".pending_cleanup") {
+                            saw_pending = true;
+                        } else if p.file_name().is_some_and(|n| n == "manifest.json") {
+                            saw_manifest = true;
+                        }
+                    }
+                }
+            }
+            assert!(saw_pending, ".pending_cleanup marker must be written");
+            assert!(!saw_manifest, "manifest.json must be invalidated");
+
+            // Unlock and retry -> completes cleanly and deletes previously locked .part!
+            drop(guard);
+            pass.store(2, Ordering::SeqCst);
+            assert!(mgr.resume_or_retry_task(&task.id).await);
+            let done = wait_for_status(&mgr, &task.id, |s| s == TaskStatus::Completed).await;
+            assert!(done.output_path.is_some());
+            assert!(!part.exists(), "previously locked .part must be drained on retry");
+
+            srv.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

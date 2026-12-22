@@ -206,13 +206,8 @@ fn render_template(params: &HashMap<&str, String>, template: &str) -> String {
     sanitize_filename_chars(&out)
 }
 
-/// Resolve a full destination path under `save_dir`, deduplicating with `(01)` if requested.
-pub fn resolve_output_path(
-    save_dir: &Path,
-    formatted_rel: &str,
-    extension_with_dot: &str,
-    auto_number: bool,
-) -> PathBuf {
+/// Extract the sanitized base directory and file stem from a formatted relative path.
+pub(crate) fn resolve_base_and_stem(save_dir: &Path, formatted_rel: &str) -> (PathBuf, String) {
     let mut base = save_dir.to_path_buf();
     let segments: Vec<&str> = formatted_rel
         .split(['/', '\\'])
@@ -220,36 +215,62 @@ pub fn resolve_output_path(
         .collect();
 
     if segments.is_empty() {
-        return save_dir.join(format!("video{extension_with_dot}"));
+        return (base, "video".to_string());
     }
 
     for dir_seg in &segments[..segments.len() - 1] {
         base.push(sanitize_path_component(dir_seg));
     }
     let stem = sanitize_path_component(segments.last().unwrap());
-    let candidate = base.join(format!("{stem}{extension_with_dot}"));
+    (base, stem)
+}
+
+/// Generate the `attempt`-th candidate destination path:
+/// - `0`: base name (`<stem><ext>`)
+/// - `1..=99`: numbered (`<stem>(01)<ext>` .. `<stem>(99)<ext>`)
+/// - `100`: millisecond timestamp suffix
+/// - `>=101`: UUID v4 suffix
+pub(crate) fn candidate_output_path(
+    base: &Path,
+    stem: &str,
+    extension_with_dot: &str,
+    attempt: usize,
+) -> PathBuf {
+    match attempt {
+        0 => base.join(format!("{stem}{extension_with_dot}")),
+        1..=99 => base.join(format!("{stem}({attempt:02}){extension_with_dot}")),
+        100 => base.join(format!(
+            "{stem}_{}{extension_with_dot}",
+            chrono::Utc::now().timestamp_millis()
+        )),
+        _ => base.join(format!(
+            "{stem}_{}{extension_with_dot}",
+            uuid::Uuid::new_v4()
+        )),
+    }
+}
+
+/// Resolve a full destination path under `save_dir`, deduplicating with `(01)` if requested.
+pub fn resolve_output_path(
+    save_dir: &Path,
+    formatted_rel: &str,
+    extension_with_dot: &str,
+    auto_number: bool,
+) -> PathBuf {
+    let (base, stem) = resolve_base_and_stem(save_dir, formatted_rel);
+    let candidate = candidate_output_path(&base, &stem, extension_with_dot, 0);
 
     if !auto_number || !candidate.exists() {
         return candidate;
     }
 
-    for idx in 1..100 {
-        let numbered = base.join(format!("{stem}({idx:02}){extension_with_dot}"));
+    for attempt in 1..=100 {
+        let numbered = candidate_output_path(&base, &stem, extension_with_dot, attempt);
         if !numbered.exists() {
             return numbered;
         }
     }
-    let fallback = base.join(format!(
-        "{stem}_{}{extension_with_dot}",
-        chrono::Utc::now().timestamp_millis()
-    ));
-    if !fallback.exists() {
-        return fallback;
-    }
-    base.join(format!(
-        "{stem}_{}{extension_with_dot}",
-        uuid::Uuid::new_v4()
-    ))
+    candidate_output_path(&base, &stem, extension_with_dot, 101)
 }
 
 #[cfg(test)]

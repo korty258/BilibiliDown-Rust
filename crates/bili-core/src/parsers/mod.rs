@@ -80,6 +80,31 @@ pub async fn parse_input(client: &BiliClient, raw_input: &str, page: u32) -> Res
     )))
 }
 
+/// Private metadata describing the exact selected media track identity for resume verification.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StreamTrackMeta {
+    pub track_id: Option<String>,
+    pub codec: Option<String>,
+}
+
+/// Private wrapper pairing the public `ResolvedMedia` with selected stream identity metadata.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedMediaWithMeta {
+    pub media: ResolvedMedia,
+    pub video_meta: StreamTrackMeta,
+    pub audio_meta: StreamTrackMeta,
+}
+
+impl ResolvedMediaWithMeta {
+    pub(crate) fn plain(media: ResolvedMedia) -> Self {
+        Self {
+            media,
+            video_meta: StreamTrackMeta::default(),
+            audio_meta: StreamTrackMeta::default(),
+        }
+    }
+}
+
 /// Resolve concrete downloadable stream URLs for a clip at the requested quality.
 pub async fn resolve_media(
     client: &BiliClient,
@@ -88,6 +113,19 @@ pub async fn resolve_media(
     format: DownloadFormat,
     mode: DownloadMode,
 ) -> Result<ResolvedMedia> {
+    resolve_media_with_meta(client, clip, qn, format, mode)
+        .await
+        .map(|r| r.media)
+}
+
+/// Internal resolver returning both `ResolvedMedia` and selected track/codec identity.
+pub(crate) async fn resolve_media_with_meta(
+    client: &BiliClient,
+    clip: &ClipInfo,
+    qn: u32,
+    format: DownloadFormat,
+    mode: DownloadMode,
+) -> Result<ResolvedMediaWithMeta> {
     if clip.av_id.starts_with("cv") || clip.av_id.starts_with("opus") {
         let url = clip
             .links
@@ -95,23 +133,25 @@ pub async fn resolve_media(
             .cloned()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| clip.pic_preview.clone());
-        return Ok(ResolvedMedia::Cover { url });
+        return Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Cover { url }));
     }
     if clip.av_id.starts_with("season") {
-        return cheese::resolve_cheese_stream(client, clip, qn, format, mode).await;
+        return cheese::resolve_cheese_stream_with_meta(client, clip, qn, format, mode).await;
     }
     if qn == 801 {
-        return Ok(ResolvedMedia::Danmaku {
+        return Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Danmaku {
             url: format!("https://api.bilibili.com/x/v1/dm/list.so?oid={}", clip.cid),
-        });
+        }));
     }
     if qn == 800 {
-        return video::resolve_subtitle(client, &clip.av_id, clip.cid).await;
+        return video::resolve_subtitle(client, &clip.av_id, clip.cid)
+            .await
+            .map(ResolvedMediaWithMeta::plain);
     }
     if clip.av_id.starts_with("au") {
-        return audio::resolve_audio_stream(client, &clip.av_id, qn.min(3)).await;
+        return audio::resolve_audio_stream_with_meta(client, &clip.av_id, qn.min(3)).await;
     }
-    video::resolve_video_stream(client, &clip.av_id, clip.cid, qn, format, mode).await
+    video::resolve_video_stream_with_meta(client, &clip.av_id, clip.cid, qn, format, mode).await
 }
 
 fn is_b23_url(input: &str) -> bool {

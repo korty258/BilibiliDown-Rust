@@ -348,6 +348,19 @@ pub async fn resolve_video_stream(
     format: DownloadFormat,
     mode: DownloadMode,
 ) -> Result<ResolvedMedia> {
+    resolve_video_stream_with_meta(client, bv_id, cid, qn, format, mode)
+        .await
+        .map(|r| r.media)
+}
+
+pub(crate) async fn resolve_video_stream_with_meta(
+    client: &BiliClient,
+    bv_id: &str,
+    cid: u64,
+    qn: u32,
+    format: DownloadFormat,
+    mode: DownloadMode,
+) -> Result<crate::parsers::ResolvedMediaWithMeta> {
     let referer = format!("https://www.bilibili.com/video/{bv_id}");
     let fnval = match format {
         DownloadFormat::Dash => "4048",
@@ -395,7 +408,7 @@ pub async fn resolve_video_stream(
     };
 
     let cfg = client.config_snapshot().await;
-    parse_playurl_payload(&play_obj, qn, mode, &cfg, bv_id, cid)
+    parse_playurl_payload_with_meta(&play_obj, qn, mode, &cfg, bv_id, cid)
 }
 
 /// Shared DASH + durl stream selector used by both regular video and Cheese parsers.
@@ -407,6 +420,17 @@ pub fn parse_playurl_payload(
     bv_id: &str,
     cid: u64,
 ) -> Result<ResolvedMedia> {
+    parse_playurl_payload_with_meta(play_obj, qn, mode, cfg, bv_id, cid).map(|r| r.media)
+}
+
+pub(crate) fn parse_playurl_payload_with_meta(
+    play_obj: &Value,
+    qn: u32,
+    mode: DownloadMode,
+    cfg: &crate::config::AppConfig,
+    bv_id: &str,
+    cid: u64,
+) -> Result<crate::parsers::ResolvedMediaWithMeta> {
     let mut real_qn = play_obj
         .get("quality")
         .and_then(Value::as_u64)
@@ -416,6 +440,8 @@ pub fn parse_playurl_payload(
     if let Some(dash) = play_obj.get("dash") {
         let mut video_urls = Vec::new();
         let mut audio_urls = Vec::new();
+        let mut video_meta = crate::parsers::StreamTrackMeta::default();
+        let mut audio_meta = crate::parsers::StreamTrackMeta::default();
 
         if mode != DownloadMode::AudioOnly {
             if let Some(videos) = dash.get("video").and_then(Value::as_array) {
@@ -443,6 +469,7 @@ pub fn parse_playurl_payload(
 
                     let selected = select_by_codec(&matching, &cfg.video_codec_priority);
                     video_urls = extract_stream_urls(selected);
+                    video_meta = extract_track_meta(selected);
                 }
             }
         }
@@ -465,14 +492,19 @@ pub fn parse_playurl_payload(
             if !all_audios.is_empty() {
                 let selected_audio = select_by_audio_id(&all_audios, &cfg.audio_quality_priority);
                 audio_urls = extract_stream_urls(selected_audio);
+                audio_meta = extract_track_meta(selected_audio);
             }
         }
 
         if !video_urls.is_empty() || !audio_urls.is_empty() {
-            return Ok(ResolvedMedia::Dash {
-                video_urls,
-                audio_urls,
-                real_qn,
+            return Ok(crate::parsers::ResolvedMediaWithMeta {
+                media: ResolvedMedia::Dash {
+                    video_urls,
+                    audio_urls,
+                    real_qn,
+                },
+                video_meta,
+                audio_meta,
             });
         }
     }
@@ -493,10 +525,17 @@ pub fn parse_playurl_payload(
             } else {
                 ".mp4".to_string()
             };
-            return Ok(ResolvedMedia::Direct {
-                urls,
-                extension: ext,
-                real_qn,
+            return Ok(crate::parsers::ResolvedMediaWithMeta {
+                media: ResolvedMedia::Direct {
+                    urls,
+                    extension: ext.clone(),
+                    real_qn,
+                },
+                video_meta: crate::parsers::StreamTrackMeta {
+                    track_id: Some(real_qn.to_string()),
+                    codec: Some(ext.trim_start_matches('.').to_string()),
+                },
+                audio_meta: crate::parsers::StreamTrackMeta::default(),
             });
         }
     }
@@ -504,6 +543,30 @@ pub fn parse_playurl_payload(
     Err(BiliError::Other(format!(
         "No downloadable DASH or durl streams returned for {bv_id} cid={cid}"
     )))
+}
+
+fn extract_track_meta(stream: &Value) -> crate::parsers::StreamTrackMeta {
+    let track_id = stream.get("id").and_then(|v| {
+        v.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| v.as_i64().map(|n| n.to_string()))
+            .or_else(|| v.as_str().map(ToString::to_string))
+    });
+    let codec = stream
+        .get("codecid")
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(ToString::to_string))
+        })
+        .or_else(|| {
+            stream
+                .get("codecs")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+    crate::parsers::StreamTrackMeta { track_id, codec }
 }
 
 struct InteractiveVideoMeta<'a> {

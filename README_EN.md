@@ -73,6 +73,10 @@ Structured as a clean **Cargo Workspace**, it decouples the pure async core engi
 
 ## Download & Installation
 
+> **Platform support for v0.4.1**
+>
+> Core functionality was tested on Windows 11 (NTFS). **macOS and Linux are unverified on native hardware.** Try a small download first to check pause, resume, and audio/video merging.
+
 ### Option 1: Prebuilt Releases (Recommended)
 
 Download the latest release from [GitHub Releases](https://github.com/korty258/BilibiliDown-Rust/releases) (see [CHANGELOG.md](CHANGELOG.md) for release notes):

@@ -225,6 +225,16 @@ pub async fn resolve_audio_stream(
     au_id: &str,
     qn: u32,
 ) -> Result<ResolvedMedia> {
+    resolve_audio_stream_with_meta(client, au_id, qn)
+        .await
+        .map(|r| r.media)
+}
+
+pub(crate) async fn resolve_audio_stream_with_meta(
+    client: &BiliClient,
+    au_id: &str,
+    qn: u32,
+) -> Result<crate::parsers::ResolvedMediaWithMeta> {
     let au_num = au_id.trim_start_matches("au");
     let url = format!(
         "https://www.bilibili.com/audio/music-service-c/url?songid={au_num}&privilege=2&quality={qn}&mid=&platform=web"
@@ -251,9 +261,16 @@ pub async fn resolve_audio_stream(
         ".m4a".to_string()
     };
 
-    Ok(ResolvedMedia::Audio {
-        url: cdn,
-        extension: ext,
-        real_qn,
+    Ok(crate::parsers::ResolvedMediaWithMeta {
+        media: ResolvedMedia::Audio {
+            url: cdn,
+            extension: ext.clone(),
+            real_qn,
+        },
+        video_meta: crate::parsers::StreamTrackMeta::default(),
+        audio_meta: crate::parsers::StreamTrackMeta {
+            track_id: Some(real_qn.to_string()),
+            codec: Some(ext.trim_start_matches('.').to_string()),
+        },
     })
 }

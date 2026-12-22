@@ -11,6 +11,24 @@ _暂无未发布变更。_
 
 ---
 
+## [v0.4.1] - 2026-12-22
+
+> [!IMPORTANT]
+> **macOS 和 Linux 未经实机验证。** 本版已在 Windows 11（NTFS）完成核心功能验收。使用 macOS 或 Linux 时，建议先用小任务测试暂停、续传和音视频合并。
+>
+> **macOS and Linux are unverified on native hardware.** Core functionality was tested on Windows 11 (NTFS). Try a small download first to check pause, resume, and audio/video merging.
+
+### Fixed / 问题修复
+- 修复批量暂停、取消和快速重试时可能出现的队列卡住、任务重复执行和旧进度覆盖新状态的问题。
+- 加强断点续传校验，避免切换下载线路、资源版本变化或服务器返回异常数据时拼接出损坏的文件。
+- 修复多个任务同时下载时可能争用临时文件或覆盖已有成品的问题。改进 FFmpeg 异常退出和取消后的清理。
+
+### Upgrade notes / 升级提示
+- 升级前请退出旧版桌面端和命令行工具。无法验证的旧断点将从头下载，原临时文件会保留，可能占用额外空间。
+- 关闭自动编号时，目标文件已存在会提示冲突并保留原文件。部分不支持文件锁或硬链接的磁盘可能无法完成下载。
+
+---
+
 ## [v0.4.0] - 2026-12-17
 
 ### Added / 新增
@@ -88,7 +106,8 @@ _暂无未发布变更。_
 - **历史、批量与推送**：支持结构化下载历史管理、兼容原版 `app.config` / `repo.config` / `batchDownload.config`，以及钉钉/飞书/企微/Discord/通用 JSON Webhook 推送。
 - **桌面体验与自动化发布**：支持跟随系统（默认）/ 浅色 / 深色主题、系统托盘、原生目录/文件选择器、Windows 安装包内置 `ffmpeg.exe`，以及三端 GitHub Actions CI & Release 流水线。
 
-[Unreleased]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.4.1...HEAD
+[v0.4.1]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.4.0...v0.4.1
 [v0.4.0]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.3.0...v0.4.0
 [v0.3.0]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.2.2...v0.3.0
 [v0.2.2]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.2.1...v0.2.2

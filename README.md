@@ -73,6 +73,10 @@
 
 ## 下载与安装
 
+> **v0.4.1 平台说明**
+>
+> Windows 11（NTFS）已通过核心功能验收。**macOS 和 Linux 未经实机验证**，请先用小任务试下载，确认暂停、续传和音视频合并正常。
+
 ### 方式一：下载预编译发行版（推荐）
 
 前往 [GitHub Releases](https://github.com/korty258/BilibiliDown-Rust/releases) 获取最新版本（完整变更日志见 [CHANGELOG.md](CHANGELOG.md)）：

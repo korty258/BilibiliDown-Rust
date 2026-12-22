@@ -1,0 +1,585 @@
+use crate::error::{BiliError, Result};
+use crate::model::{DownloadFormat, DownloadMode, DownloadRequest};
+use crate::naming::candidate_output_path;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub(crate) const WORK_ROOT_DIR: &str = ".bili-work";
+pub(crate) const WORK_SCHEMA_DIR: &str = "v1";
+pub(crate) const LOCK_BUSY_MSG: &str = "资源正被其他任务使用";
+pub(crate) const DUPLICATE_TASK_MSG: &str = "相同任务正在下载或已暂停";
+
+/// Deterministic versioned length-prefixed SHA-256 digest (never uses randomized Hasher).
+pub(crate) fn stable_digest(domain: &str, fields: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"bili-v1\0");
+    hasher.update((domain.len() as u64).to_be_bytes());
+    hasher.update(domain.as_bytes());
+    for field in fields {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn resource_kind_for(req: &DownloadRequest) -> String {
+    if req.clip.av_id.starts_with("cv") || req.clip.av_id.starts_with("opus") {
+        "cover".to_string()
+    } else if req.clip.av_id.starts_with("season") {
+        if req.qn == 800 {
+            "subtitle".to_string()
+        } else if req.qn == 801 {
+            "danmaku".to_string()
+        } else {
+            "cheese".to_string()
+        }
+    } else if req.qn == 800 {
+        "subtitle".to_string()
+    } else if req.qn == 801 {
+        "danmaku".to_string()
+    } else if req.clip.av_id.starts_with("au") {
+        "audio".to_string()
+    } else {
+        "video".to_string()
+    }
+}
+
+/// Logical request digest independent of save-root string spelling (directory scope is enforced
+/// by `<save_root>/.bili-work/v1/<request_digest>/owner.lock`).
+pub(crate) fn compute_request_digest(
+    av_id: &str,
+    cid: u64,
+    page: u32,
+    resource_kind: &str,
+    requested_qn: u32,
+    effective_mode: DownloadMode,
+    effective_format: DownloadFormat,
+) -> String {
+    let cid_s = cid.to_string();
+    let page_s = page.to_string();
+    let qn_s = requested_qn.to_string();
+    let mode_s = match effective_mode {
+        DownloadMode::All => "all",
+        DownloadMode::VideoOnly => "video_only",
+        DownloadMode::AudioOnly => "audio_only",
+    };
+    let fmt_s = match effective_format {
+        DownloadFormat::Dash => "dash",
+        DownloadFormat::Flv => "flv",
+        DownloadFormat::Mp4 => "mp4",
+    };
+    stable_digest(
+        "request",
+        &[av_id, &cid_s, &page_s, resource_kind, &qn_s, mode_s, fmt_s],
+    )
+}
+
+/// Direct URL helper request digest scoped by exact target filename + resource ID.
+pub(crate) fn compute_direct_request_digest(av_id: &str, exact_file_name: &str) -> String {
+    stable_digest("direct_request", &[av_id, exact_file_name])
+}
+
+/// Canonical identifier for an in-process save directory root so equivalent spellings
+/// (`D:\dl`, `d:/dl/`, `./dl`) map to the same in-memory `owners` slot.
+pub(crate) fn canonical_root_id(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let s = resolved
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    #[cfg(target_os = "windows")]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        trimmed.to_string()
+    }
+}
+
+/// Normalize path prefix for Windows extended paths when creating or locking files.
+pub(crate) fn ensure_dir_exists(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    Ok(())
+}
+
+/// Cross-process exclusive lease over `<save_root>/.bili-work/v1/<request_digest>/`.
+///
+/// Holds an OS-level exclusive lock on `owner.lock` via `std::fs::File::try_lock`
+/// (never unlinks or truncates the shared lock file!).
+pub(crate) struct WorkspaceLease {
+    pub request_digest: String,
+    pub request_dir: PathBuf,
+    /// Active owned `<workspace_uuid>` directory for this request.
+    /// Replaced with a fresh UUID whenever prior checkpoints are invalid or incompatible.
+    workspace_id: std::sync::Mutex<Option<String>>,
+    /// Keep the OS file lock open for the full lifetime of the lease (including while Paused).
+    _lock_file: File,
+}
+
+#[derive(Debug)]
+pub(crate) enum LeaseAcquireError {
+    Busy,
+    Unavailable(BiliError),
+}
+
+impl LeaseAcquireError {
+    pub(crate) fn into_bili_error(self) -> BiliError {
+        match self {
+            Self::Busy => BiliError::Other(LOCK_BUSY_MSG.into()),
+            Self::Unavailable(e) => e,
+        }
+    }
+}
+
+impl WorkspaceLease {
+    pub(crate) async fn acquire(
+        save_root: PathBuf,
+        request_digest: String,
+        #[cfg(test)] inject_error: Option<String>,
+    ) -> std::result::Result<Arc<Self>, LeaseAcquireError> {
+        #[cfg(test)]
+        if let Some(msg) = inject_error {
+            return Err(LeaseAcquireError::Unavailable(BiliError::Other(format!(
+                "文件锁不可用: {msg}"
+            ))));
+        }
+        tokio::task::spawn_blocking(move || Self::acquire_blocking(save_root, request_digest))
+            .await
+            .map_err(|e| {
+                LeaseAcquireError::Unavailable(BiliError::Other(format!(
+                    "获取工作区锁任务异常: {e}"
+                )))
+            })?
+    }
+
+    fn acquire_blocking(
+        save_root: PathBuf,
+        request_digest: String,
+    ) -> std::result::Result<Arc<Self>, LeaseAcquireError> {
+        let request_dir = save_root
+            .join(WORK_ROOT_DIR)
+            .join(WORK_SCHEMA_DIR)
+            .join(&request_digest);
+        if let Err(e) = fs::create_dir_all(&request_dir) {
+            return Err(LeaseAcquireError::Unavailable(BiliError::Io(e)));
+        }
+
+        let lock_path = request_dir.join("owner.lock");
+        let file = match OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                return Err(LeaseAcquireError::Unavailable(BiliError::Other(format!(
+                    "无法打开工作区锁文件 '{}': {e}",
+                    lock_path.display()
+                ))));
+            }
+        };
+
+        match file.try_lock() {
+            Ok(()) => Ok(Arc::new(Self {
+                request_digest,
+                request_dir,
+                workspace_id: std::sync::Mutex::new(None),
+                _lock_file: file,
+            })),
+            Err(TryLockError::WouldBlock) => Err(LeaseAcquireError::Busy),
+            Err(TryLockError::Error(e)) => Err(LeaseAcquireError::Unavailable(BiliError::Other(
+                format!("独占文件锁不可用 '{}': {e}", lock_path.display()),
+            ))),
+        }
+    }
+
+    pub(crate) fn current_workspace_id(&self) -> Option<String> {
+        self.workspace_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_workspace_id(&self, ws_id: Option<String>) {
+        *self.workspace_id.lock().unwrap_or_else(|e| e.into_inner()) = ws_id;
+    }
+
+    pub(crate) fn workspace_dir(&self, ws_id: &str) -> PathBuf {
+        self.request_dir.join(ws_id)
+    }
+
+    /// Create a brand-new isolated `<workspace_uuid>` directory owned by this lease.
+    pub(crate) fn create_fresh_workspace(&self) -> Result<(String, PathBuf)> {
+        let ws_id = Uuid::new_v4().to_string();
+        let dir = self.workspace_dir(&ws_id);
+        fs::create_dir_all(&dir)?;
+        self.set_workspace_id(Some(ws_id.clone()));
+        Ok((ws_id, dir))
+    }
+
+    /// List existing valid UUID v4 workspace directories under this request directory
+    /// (never touches non-UUID files or arbitrary user data).
+    pub(crate) fn list_candidate_workspaces(&self) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        let Ok(read_dir) = fs::read_dir(&self.request_dir) else {
+            return out;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if Uuid::parse_str(name).is_ok() {
+                    out.push((name.to_string(), path));
+                }
+            }
+        }
+        // Sort newest-modified first so we inspect the latest checkpoint first
+        out.sort_by_key(|(_, p)| {
+            std::cmp::Reverse(fs::metadata(p).and_then(|m| m.modified()).ok())
+        });
+        out
+    }
+
+    /// Delete ONLY the active owned `<workspace_uuid>` directory (never touches `owner.lock`
+    /// or other requests' directories or arbitrary save-dir files).
+    /// A07 / NEON-R1-04 / R2-02: Invalidate all `manifest.json` checkpoints FIRST so a cancelled
+    /// workspace whose `.part` file cannot be deleted on Windows can never be reused on retry,
+    /// record the UUID in `<request_dir>/.pending_cleanup` if removal fails so the next lease
+    /// holder for this exact request cleans it up, and retain `workspace_id` on error.
+    pub(crate) fn cleanup_owned_workspace(&self) -> Result<()> {
+        let ws_id = self
+            .workspace_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(id) = ws_id {
+            if Uuid::parse_str(&id).is_ok() {
+                let dir = self.workspace_dir(&id);
+                if dir.exists() {
+                    // Best-effort remove manifest.json files first so even a partial deletion
+                    // (e.g. locked seg-*.part) permanently prevents reusing cancelled checkpoints.
+                    invalidate_manifests_in_dir(&dir);
+                    if let Err(e) = fs::remove_dir_all(&dir) {
+                        self.record_pending_cleanup(&id);
+                        return Err(BiliError::Io(e));
+                    }
+                }
+            }
+            // Clear only AFTER deletion succeeds (or dir no longer exists).
+            let mut guard = self.workspace_id.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_deref() == Some(id.as_str()) {
+                *guard = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a valid cancelled `<workspace_uuid>` that failed deletion so the next exclusive
+    /// owner of the exact same `<request_digest>` retries deleting it.
+    fn record_pending_cleanup(&self, ws_id: &str) {
+        if Uuid::parse_str(ws_id).is_err() {
+            return;
+        }
+        let marker = self.request_dir.join(".pending_cleanup");
+        let mut ids: Vec<String> = fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|s| Uuid::parse_str(s).is_ok())
+            .map(ToString::to_string)
+            .collect();
+        if !ids.iter().any(|x| x == ws_id) {
+            ids.push(ws_id.to_string());
+        }
+        let body = format!("{}\n", ids.join("\n"));
+        let _ = crate::fs_util::write_atomic(&marker, body.as_bytes());
+    }
+
+    /// Retry deleting only previously recorded cancelled `<workspace_uuid>` directories owned
+    /// by this exact `<request_digest>` (never touches unknown/legacy directories).
+    pub(crate) fn drain_pending_cleanups(&self) {
+        let marker = self.request_dir.join(".pending_cleanup");
+        let Ok(raw) = fs::read_to_string(&marker) else {
+            return;
+        };
+        let mut remaining = Vec::new();
+        for line in raw.lines() {
+            let id = line.trim();
+            if Uuid::parse_str(id).is_err() {
+                continue;
+            }
+            let dir = self.workspace_dir(id);
+            if dir.exists() {
+                invalidate_manifests_in_dir(&dir);
+                if fs::remove_dir_all(&dir).is_err() {
+                    remaining.push(id.to_string());
+                }
+            }
+        }
+        if remaining.is_empty() {
+            let _ = fs::remove_file(&marker);
+        } else {
+            let body = format!("{}\n", remaining.join("\n"));
+            let _ = crate::fs_util::write_atomic(&marker, body.as_bytes());
+        }
+    }
+
+    /// Async wrapper for `drain_pending_cleanups` so Tokio workers are never blocked.
+    pub(crate) async fn drain_pending_cleanups_async(self: &Arc<Self>) {
+        let lease = self.clone();
+        let _ = tokio::task::spawn_blocking(move || lease.drain_pending_cleanups()).await;
+    }
+
+    /// Async wrapper for `cleanup_owned_workspace` so Tokio workers are never blocked.
+    pub(crate) async fn cleanup_owned_workspace_async(self: &Arc<Self>) -> Result<()> {
+        let lease = self.clone();
+        tokio::task::spawn_blocking(move || lease.cleanup_owned_workspace())
+            .await
+            .map_err(|e| BiliError::Other(format!("清理工作区异常: {e}")))?
+    }
+}
+
+/// Remove only `manifest.json` files inside an owned `<workspace_uuid>` tree so that
+/// cancelled bytes can never be resumed even if a locked `.part` file fails deletion.
+fn invalidate_manifests_in_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            invalidate_manifests_in_dir(&path);
+        } else if entry.file_name() == "manifest.json" {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Exclusive staging file created in the final destination directory with the true extension
+/// (e.g. `.bili-<run_uuid>-<unique>.tmp.mp4` or `.tmp.m4a`).
+///
+/// Automatically deletes the staging file on Drop unless `disarm()`ed after successful commit.
+pub(crate) struct StagingFile {
+    pub path: PathBuf,
+    armed: bool,
+}
+
+impl StagingFile {
+    pub(crate) fn create_exclusive(final_parent: &Path, extension_with_dot: &str) -> Result<Self> {
+        ensure_dir_exists(final_parent)?;
+        let ext = if extension_with_dot.starts_with('.') {
+            extension_with_dot.to_string()
+        } else if extension_with_dot.is_empty() {
+            String::new()
+        } else {
+            format!(".{extension_with_dot}")
+        };
+
+        for _ in 0..16 {
+            let run_id = Uuid::new_v4().simple();
+            let uniq = &Uuid::new_v4().simple().to_string()[..8];
+            let name = format!(".bili-{run_id}-{uniq}.tmp{ext}");
+            let path = final_parent.join(name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    drop(file);
+                    return Ok(Self { path, armed: true });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(BiliError::Io(e)),
+            }
+        }
+        Err(BiliError::Other("无法创建独占暂存文件".into()))
+    }
+
+    /// Disarm automatic cleanup (called once hard-link commit succeeded).
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Explicitly remove the staging file and disarm Drop.
+    pub(crate) fn remove_now(&mut self) {
+        if self.armed {
+            if let Err(e) = fs::remove_file(&self.path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        "Failed to remove staging file '{}': {e}",
+                        self.path.display()
+                    );
+                }
+            }
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(e) = fs::remove_file(&self.path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        "Drop failed to remove staging file '{}': {e}",
+                        self.path.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Ensure a staged main media/image file exists and is strictly non-empty before commit (A05).
+pub(crate) fn verify_staging_non_empty(path: &Path) -> Result<u64> {
+    let meta = fs::metadata(path).map_err(|e| {
+        BiliError::Other(format!("待提交暂存文件不可读取 '{}': {e}", path.display()))
+    })?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(BiliError::Other(format!(
+            "拒绝提交零字节主文件: {}",
+            path.display()
+        )));
+    }
+    Ok(meta.len())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CommitError {
+    TargetExists(PathBuf),
+    UnsupportedOrIo(String),
+}
+
+impl CommitError {
+    pub(crate) fn into_bili_error(self) -> BiliError {
+        match self {
+            Self::TargetExists(p) => {
+                BiliError::Other(format!("目标文件已存在，已拒绝覆盖: {}", p.display()))
+            }
+            Self::UnsupportedOrIo(msg) => BiliError::Other(msg),
+        }
+    }
+}
+
+/// Atomically install `staging_path` at `candidate` WITHOUT overwriting an existing file.
+///
+/// Uses `std::fs::hard_link` (atomic fail-if-exists on NTFS, ext4, APFS), then removes
+/// the staging link. NEVER falls back to an overwriting `rename` or delete-then-rename.
+pub(crate) fn install_file_no_overwrite(
+    staging_path: &Path,
+    candidate: &Path,
+    #[cfg(test)] inject_install_err: Option<&str>,
+) -> std::result::Result<(), CommitError> {
+    #[cfg(test)]
+    if let Some(msg) = inject_install_err {
+        return Err(CommitError::UnsupportedOrIo(format!(
+            "无覆盖提交不可用: {msg}"
+        )));
+    }
+    if let Some(parent) = candidate.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                CommitError::UnsupportedOrIo(format!(
+                    "无法创建目标目录 '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+    match fs::hard_link(staging_path, candidate) {
+        Ok(()) => {
+            if let Err(e) = fs::remove_file(staging_path) {
+                tracing::warn!(
+                    "Final file committed at '{}', but failed to remove staging link '{}': {e}",
+                    candidate.display(),
+                    staging_path.display()
+                );
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(CommitError::TargetExists(candidate.to_path_buf()))
+        }
+        Err(e) => Err(CommitError::UnsupportedOrIo(format!(
+            "无覆盖原子提交失败（{} -> {}）: {e}。当前文件系统可能不支持硬链接提交，已保留原有文件。",
+            staging_path.display(),
+            candidate.display()
+        ))),
+    }
+}
+
+/// Commit a completed staging file to an exact path with NO auto-numbering and NO overwrite.
+pub(crate) fn commit_exact_no_overwrite(
+    staging: &mut StagingFile,
+    dst: &Path,
+    #[cfg(test)] inject_install_err: Option<&str>,
+) -> Result<PathBuf> {
+    match install_file_no_overwrite(
+        &staging.path,
+        dst,
+        #[cfg(test)]
+        inject_install_err,
+    ) {
+        Ok(()) => {
+            staging.disarm();
+            Ok(dst.to_path_buf())
+        }
+        Err(e) => Err(e.into_bili_error()),
+    }
+}
+
+/// Commit a completed staging file using candidate naming (base name, then `(01)`..`(99)`,
+/// timestamp ms, UUID when `auto_number` is true). Only `TargetExists` triggers renumbering.
+pub(crate) fn commit_with_candidates(
+    staging: &mut StagingFile,
+    base: &Path,
+    stem: &str,
+    extension_with_dot: &str,
+    auto_number: bool,
+    #[cfg(test)] inject_install_err: Option<&str>,
+) -> Result<PathBuf> {
+    let max_attempts = if auto_number { 105 } else { 1 };
+    let mut last_conflict = None;
+    for attempt in 0..max_attempts {
+        let candidate = candidate_output_path(base, stem, extension_with_dot, attempt);
+        match install_file_no_overwrite(
+            &staging.path,
+            &candidate,
+            #[cfg(test)]
+            inject_install_err,
+        ) {
+            Ok(()) => {
+                staging.disarm();
+                return Ok(candidate);
+            }
+            Err(CommitError::TargetExists(p)) => {
+                if !auto_number {
+                    return Err(CommitError::TargetExists(p).into_bili_error());
+                }
+                last_conflict = Some(p);
+            }
+            Err(other) => return Err(other.into_bili_error()),
+        }
+    }
+    Err(BiliError::Other(format!(
+        "目标文件多次重名冲突，已超过重试上限: {}",
+        last_conflict
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    )))
+}

@@ -21,6 +21,7 @@ const WBI_KEY_TTL: Duration = Duration::from_secs(6 * 3600);
 pub struct BiliClient {
     http: Arc<StdRwLock<Client>>,
     no_redirect_http: Arc<StdRwLock<Client>>,
+    media_http: Arc<StdRwLock<Client>>,
     config: Arc<RwLock<AppConfig>>,
     cookies: Arc<RwLock<BTreeMap<String, String>>>,
     fingerprint: Arc<RwLock<BTreeMap<String, String>>>,
@@ -30,12 +31,14 @@ pub struct BiliClient {
 
 impl BiliClient {
     pub fn new(config: Arc<RwLock<AppConfig>>, initial_cfg: &AppConfig) -> Result<Self> {
-        let http = build_reqwest_client(initial_cfg, true)?;
-        let no_redirect_http = build_reqwest_client(initial_cfg, false)?;
+        let http = build_reqwest_client(initial_cfg, true, true)?;
+        let no_redirect_http = build_reqwest_client(initial_cfg, false, true)?;
+        let media_http = build_reqwest_client(initial_cfg, true, false)?;
 
         let client = Self {
             http: Arc::new(StdRwLock::new(http)),
             no_redirect_http: Arc::new(StdRwLock::new(no_redirect_http)),
+            media_http: Arc::new(StdRwLock::new(media_http)),
             config,
             cookies: Arc::new(RwLock::new(BTreeMap::new())),
             fingerprint: Arc::new(RwLock::new(BTreeMap::new())),
@@ -49,6 +52,13 @@ impl BiliClient {
         self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub(crate) fn media_http(&self) -> Client {
+        self.media_http
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn no_redirect_http(&self) -> Client {
         self.no_redirect_http
             .read()
@@ -57,15 +67,17 @@ impl BiliClient {
     }
 
     /// Rebuild HTTP clients from updated config (e.g. proxy, TLS, user-agent).
-    /// Builds both clients before swapping so an invalid config leaves existing clients intact.
+    /// Builds all three clients before swapping so an invalid config leaves existing clients intact.
     pub fn reload_http_clients(&self, cfg: &AppConfig) -> Result<()> {
-        let new_http = build_reqwest_client(cfg, true)?;
-        let new_no_redirect = build_reqwest_client(cfg, false)?;
+        let new_http = build_reqwest_client(cfg, true, true)?;
+        let new_no_redirect = build_reqwest_client(cfg, false, true)?;
+        let new_media_http = build_reqwest_client(cfg, true, false)?;
         *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_http;
         *self
             .no_redirect_http
             .write()
             .unwrap_or_else(|e| e.into_inner()) = new_no_redirect;
+        *self.media_http.write().unwrap_or_else(|e| e.into_inner()) = new_media_http;
         Ok(())
     }
 
@@ -468,7 +480,11 @@ impl BiliClient {
     }
 }
 
-fn build_reqwest_client(cfg: &AppConfig, follow_redirects: bool) -> Result<Client> {
+fn build_reqwest_client(
+    cfg: &AppConfig,
+    follow_redirects: bool,
+    auto_decompress: bool,
+) -> Result<Client> {
     let mut builder = Client::builder()
         .user_agent(&cfg.user_agent)
         .connect_timeout(std::time::Duration::from_secs(15))
@@ -476,6 +492,11 @@ fn build_reqwest_client(cfg: &AppConfig, follow_redirects: bool) -> Result<Clien
         .pool_idle_timeout(std::time::Duration::from_secs(30))
         .danger_accept_invalid_certs(cfg.allow_insecure_tls);
 
+    if !auto_decompress {
+        // R2-09: Media byte requests MUST disable transport-layer auto decompression so raw
+        // `Content-Encoding` and `Content-Length` headers remain intact for strict validation.
+        builder = builder.no_gzip().no_deflate().no_brotli().no_zstd();
+    }
     if !follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }
@@ -543,5 +564,222 @@ mod tests {
             java_cookies.get("bili_jct").map(String::as_str),
             Some("xyz")
         );
+    }
+
+    #[tokio::test]
+    async fn p0_media_http_preserves_raw_encoding_and_keeps_clients_on_invalid_reload() {
+        use flate2::{
+            write::{GzEncoder, ZlibEncoder},
+            Compression,
+        };
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let raw_body = vec![b'B'; 4096];
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            gz.write_all(&raw_body).unwrap();
+            let gz_bytes = gz.finish().unwrap();
+
+            let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
+            zl.write_all(&raw_body).unwrap();
+            let zl_bytes = zl.finish().unwrap();
+
+            while let Ok((mut s, _)) = listener.accept().await {
+                let gzb = gz_bytes.clone();
+                let zlb = zl_bytes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let (hdrs, body) = match path {
+                        "/gzip" => (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                gzb.len()
+                            ),
+                            gzb,
+                        ),
+                        "/deflate" => (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                zlb.len()
+                            ),
+                            zlb,
+                        ),
+                        "/gzip_br" => (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                gzb.len()
+                            ),
+                            gzb,
+                        ),
+                        "/ua" => {
+                            let ua = req
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim().eq_ignore_ascii_case("user-agent").then(|| v.trim())
+                                })
+                                .unwrap_or("");
+                            let b = ua.as_bytes().to_vec();
+                            (
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    b.len()
+                                ),
+                                b,
+                            )
+                        }
+                        _ => (
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string(),
+                            Vec::new(),
+                        ),
+                    };
+                    let _ = s.write_all(hdrs.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+
+        let cfg = AppConfig {
+            user_agent: "InitialUA/1.0".into(),
+            ..AppConfig::default()
+        };
+        let cfg_arc = Arc::new(RwLock::new(cfg.clone()));
+        let client = BiliClient::new(cfg_arc.clone(), &cfg).unwrap();
+
+        // 1) Normal `http()` still auto-decompresses gzip & deflate.
+        for (p, expect_len) in [("/gzip", 4096usize), ("/deflate", 4096usize)] {
+            let resp = client
+                .http()
+                .get(format!("http://{addr}{p}"))
+                .send()
+                .await
+                .unwrap();
+            assert!(resp
+                .headers()
+                .get(reqwest::header::CONTENT_ENCODING)
+                .is_none());
+            assert_eq!(resp.bytes().await.unwrap().len(), expect_len);
+        }
+
+        // 2) `media_http()` preserves ALL raw Content-Encoding lines and compressed Content-Length.
+        for (p, expected_encs) in [
+            ("/gzip", vec!["gzip"]),
+            ("/deflate", vec!["deflate"]),
+            ("/gzip_br", vec!["gzip", "br"]),
+        ] {
+            let resp = client
+                .media_http()
+                .get(format!("http://{addr}{p}"))
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .send()
+                .await
+                .unwrap();
+            let encs: Vec<String> = resp
+                .headers()
+                .get_all(reqwest::header::CONTENT_ENCODING)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                encs, expected_encs,
+                "raw Content-Encoding must stay intact for {p}"
+            );
+            let cl: usize = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                cl < 4096,
+                "raw compressed Content-Length expected for {p}, got {cl}"
+            );
+            assert_eq!(resp.bytes().await.unwrap().len(), cl);
+        }
+
+        // 3) Invalid proxy reload fails atomically and leaves all 3 clients intact.
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.proxy_url = Some("://invalid-proxy-url".into());
+        bad_cfg.user_agent = "ShouldNotApply/9.9".into();
+        assert!(client.reload_http_clients(&bad_cfg).is_err());
+        let ua_after_fail = client
+            .media_http()
+            .get(format!("http://{addr}/ua"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(ua_after_fail, "InitialUA/1.0");
+        let resp_gz = client
+            .media_http()
+            .get(format!("http://{addr}/gzip"))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp_gz
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_some());
+
+        // 4) Valid reload updates UA on BOTH clients while preserving distinct decoding behavior.
+        let mut good_cfg = cfg.clone();
+        good_cfg.user_agent = "ReloadedUA/2.0".into();
+        client.reload_http_clients(&good_cfg).unwrap();
+        for use_media in [false, true] {
+            let c = if use_media {
+                client.media_http()
+            } else {
+                client.http()
+            };
+            let ua = c
+                .get(format!("http://{addr}/ua"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(ua, "ReloadedUA/2.0");
+        }
+        let api_gz = client
+            .http()
+            .get(format!("http://{addr}/gzip"))
+            .send()
+            .await
+            .unwrap();
+        assert!(api_gz
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_none());
+        assert_eq!(api_gz.bytes().await.unwrap().len(), 4096);
+        let med_gz = client
+            .media_http()
+            .get(format!("http://{addr}/gzip"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            med_gz
+                .headers()
+                .get(reqwest::header::CONTENT_ENCODING)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "gzip"
+        );
+
+        srv.abort();
     }
 }

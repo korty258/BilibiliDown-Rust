@@ -129,7 +129,7 @@ async fn rejects_200_ok_when_segment_worker_expects_206() {
                 if let Some((0, Some(0))) = parse_range_header(&req) {
                     // Lie on probe: claim 206 support
                     let header = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{total}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{total}\r\nContent-Length: 1\r\nETag: \"rob-v1\"\r\nConnection: close\r\n\r\n"
                     );
                     let _ = sock.write_all(header.as_bytes()).await;
                     let _ = sock.write_all(&data[..1]).await;
@@ -251,14 +251,14 @@ async fn cancelling_multithread_download_cleans_all_segment_part_files() {
                 let total: u64 = 100_000;
                 if let Some((0, Some(0))) = parse_range_header(&req) {
                     let header = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{total}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{total}\r\nContent-Length: 1\r\nETag: \"rob-v1\"\r\nConnection: close\r\n\r\n"
                     );
                     let _ = sock.write_all(header.as_bytes()).await;
                     let _ = sock.write_all(b"x").await;
                 } else if let Some((start, Some(end))) = parse_range_header(&req) {
                     let len = end - start + 1;
                     let header = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nETag: \"rob-v1\"\r\nConnection: close\r\n\r\n"
                     );
                     let _ = sock.write_all(header.as_bytes()).await;
                     // Trickle bytes slowly so cancellation hits mid-stream
@@ -333,6 +333,11 @@ async fn get_json_handles_multibyte_chinese_html_without_panic() {
     });
 
     let dir = temp_test_dir("bili_utf8_preview");
+    std::fs::write(
+        dir.join("fingerprint.config"),
+        "i-wanna-go-back=-1; buvid3=TEST-BUVID3-OFFLINE; buvid4=TEST-BUVID4-OFFLINE; b_lsid=TEST_0; _uuid=00000000-0000-0000-0000-000000000000infoc",
+    )
+    .unwrap();
     let engine = BiliEngine::init(&dir).await.unwrap();
     let url = format!("http://{addr}/blocked");
     let err = engine
