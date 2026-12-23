@@ -8,6 +8,8 @@ import type {
   DownloadMode,
   DownloadRequest,
   DownloadTaskSnapshot,
+  NotificationPermissionResult,
+  NotificationStatus,
   QrLoginSession,
   QrPollStatus,
   UserInfo,
@@ -105,6 +107,16 @@ export const api = {
       contentUri,
       mimeType: mimeType ?? null,
     }),
+
+  getNotificationStatus: () =>
+    invoke<NotificationStatus>("get_notification_status"),
+
+  requestNotificationPermission: (openSettingsIfDenied = false) =>
+    invoke<NotificationPermissionResult>("request_notification_permission", {
+      openSettingsIfDenied,
+    }),
+
+  syncBackgroundService: () => invoke<void>("sync_background_service"),
 
   previewName: (nameFormat: string) =>
     invoke<string>("preview_name", { nameFormat }),

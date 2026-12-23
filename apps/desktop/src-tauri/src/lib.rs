@@ -7,6 +7,7 @@ use bili_core::model::{
 };
 use bili_core::naming::format_clip_name;
 use bili_core::BiliEngine;
+use serde::{Deserialize, Serialize};
 #[cfg(desktop)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -22,6 +23,23 @@ use tauri::{Emitter, Manager, State};
 mod android_auth;
 #[cfg(target_os = "android")]
 mod android_media;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationStatus {
+    pub supported: bool,
+    pub granted: bool,
+    pub foreground_running: bool,
+    pub requires_runtime_permission: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationPermissionResult {
+    pub granted: bool,
+    pub prompted: bool,
+    pub opened_settings: bool,
+}
 
 struct AppState {
     #[cfg(target_os = "android")]
@@ -422,6 +440,64 @@ async fn open_media_file(
 }
 
 #[tauri::command]
+async fn get_notification_status(
+    state: State<'_, AppState>,
+) -> Result<NotificationStatus, String> {
+    #[cfg(target_os = "android")]
+    {
+        state.media.get_notification_status().await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = &state;
+        Ok(NotificationStatus {
+            supported: false,
+            granted: true,
+            foreground_running: false,
+            requires_runtime_permission: false,
+        })
+    }
+}
+
+#[tauri::command]
+async fn request_notification_permission(
+    open_settings_if_denied: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<NotificationPermissionResult, String> {
+    #[cfg(target_os = "android")]
+    {
+        state
+            .media
+            .request_notification_permission(open_settings_if_denied.unwrap_or(false))
+            .await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (open_settings_if_denied, &state);
+        Ok(NotificationPermissionResult {
+            granted: true,
+            prompted: false,
+            opened_settings: false,
+        })
+    }
+}
+
+#[tauri::command]
+async fn sync_background_service(state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let tasks = state.engine.list_tasks().await;
+        state.media.sync_from_tasks(&tasks, true).await;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = &state;
+        Ok(())
+    }
+}
+
+#[tauri::command]
 async fn preview_name(state: State<'_, AppState>, name_format: String) -> Result<String, String> {
     let mut cfg = state.engine.get_config().await;
     cfg.name_format = name_format;
@@ -587,11 +663,22 @@ pub fn run() {
             // Emit real-time download progress updates to the frontend
             let mut rx = engine.subscribe_downloads();
             let app_handle = app.handle().clone();
+            #[cfg(target_os = "android")]
+            let progress_engine = engine.clone();
+            #[cfg(target_os = "android")]
+            let progress_media = media.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(snapshot) => {
                             let _ = app_handle.emit("download-progress", &snapshot);
+                            #[cfg(target_os = "android")]
+                            {
+                                let all_tasks = progress_engine.list_tasks().await;
+                                progress_media
+                                    .handle_task_snapshot(&snapshot, &all_tasks)
+                                    .await;
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -741,6 +828,9 @@ pub fn run() {
             pick_ffmpeg_file,
             open_in_folder,
             open_media_file,
+            get_notification_status,
+            request_notification_permission,
+            sync_background_service,
             preview_name,
         ])
         .run(tauri::generate_context!())

@@ -1,15 +1,26 @@
 import { useState } from "react";
 import { api } from "../api";
 import { inferMimeFromPath } from "../media";
-import type { DownloadTaskSnapshot } from "../types";
+import type { DownloadTaskSnapshot, NotificationStatus } from "../types";
 
 interface Props {
   tasks: DownloadTaskSnapshot[];
   onRefresh: () => Promise<void>;
   isAndroid?: boolean;
+  notificationStatus?: NotificationStatus | null;
+  showNotificationBanner?: boolean;
+  onRequestNotificationPermission?: () => Promise<void> | void;
+  onDismissNotificationBanner?: () => void;
 }
 
-export function QueueView({ tasks, onRefresh, isAndroid = false }: Props) {
+export function QueueView({
+  tasks,
+  onRefresh,
+  isAndroid = false,
+  showNotificationBanner = false,
+  onRequestNotificationPermission,
+  onDismissNotificationBanner,
+}: Props) {
   const [error, setError] = useState<string | null>(null);
 
   const runAction = async (fn: () => Promise<unknown>, refresh = true) => {
@@ -55,6 +66,29 @@ export function QueueView({ tasks, onRefresh, isAndroid = false }: Props) {
 
   return (
     <div>
+      {isAndroid && showNotificationBanner && (
+        <div className="m-notif-banner" role="status">
+          <span className="m-notif-banner-text">
+            开启通知权限，可在通知栏查看后台下载进度与完成提醒
+          </span>
+          <div className="m-notif-banner-actions">
+            <button
+              type="button"
+              className="m-notif-banner-enable"
+              onClick={() => void onRequestNotificationPermission?.()}
+            >
+              开启通知
+            </button>
+            <button
+              type="button"
+              className="m-notif-banner-dismiss"
+              onClick={() => onDismissNotificationBanner?.()}
+            >
+              暂不
+            </button>
+          </div>
+        </div>
+      )}
       <div className="page-header">
         <div>
           <h1 className="page-title">下载队列</h1>

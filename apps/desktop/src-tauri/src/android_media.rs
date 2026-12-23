@@ -3,23 +3,28 @@
 //! Routes native media muxing, MediaStore export, existence checks and media
 //! opening through the Kotlin `com.bilibilidown.rust.MediaPlugin` registered by
 //! this module.
+use crate::{NotificationPermissionResult, NotificationStatus};
 use bili_core::downloader::TaskSignal;
 use bili_core::error::{BiliError, Result};
+use bili_core::model::{DownloadTaskSnapshot, TaskStatus};
 use bili_core::platform::{
     BoxFuture, DownloadPlatform, MuxKind, PublishRequest, PublishedOutput, StreamPolicy,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{
     plugin::{Builder, PluginHandle, TauriPlugin},
     Manager, Wry,
 };
+use tokio::sync::Mutex;
 
 const CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const NATIVE_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+const NOTIFICATION_SYNC_INTERVAL: Duration = Duration::from_millis(600);
 
 /// Newtype wrapper so our `PluginHandle<Wry>` never collides with the raw
 /// `PluginHandle<Wry>` managed by `android_auth`.
@@ -91,6 +96,85 @@ struct OpenMediaArgs {
     mime_type: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncDownloadNotificationArgs {
+    active_count: u32,
+    title: String,
+    stage_label: String,
+    progress_percent: u32,
+    indeterminate: bool,
+    speed_bytes_per_sec: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncDownloadNotificationResponse {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    foreground_active: bool,
+    #[serde(default)]
+    notification_enabled: bool,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PostDownloadEventArgs {
+    event_id: String,
+    title: String,
+    text: String,
+    is_error: bool,
+    content_uri: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PostDownloadEventResponse {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    posted: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetNotificationStatusResponse {
+    #[serde(default)]
+    granted: bool,
+    #[serde(default)]
+    foreground_running: bool,
+    #[serde(default)]
+    sdk_int: u32,
+    #[serde(default)]
+    requires_runtime_permission: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestNotificationPermissionArgs {
+    open_settings_if_denied: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestNotificationPermissionResponse {
+    #[serde(default)]
+    granted: bool,
+    #[serde(default)]
+    prompted: bool,
+    #[serde(default)]
+    opened_settings: bool,
+}
+
 #[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,8 +242,17 @@ enum JobInvokeError {
     Plugin(String),
 }
 
+#[derive(Default)]
+struct NotificationState {
+    last_active_count: u32,
+    last_stage_key: String,
+    last_sync_at: Option<Instant>,
+    notified_terminals: HashMap<String, TaskStatus>,
+}
+
 pub struct AndroidMediaPlatform {
     handle: PluginHandle<Wry>,
+    notifications: Mutex<NotificationState>,
 }
 
 impl AndroidMediaPlatform {
@@ -167,6 +260,7 @@ impl AndroidMediaPlatform {
         let state = app.state::<MediaPluginHandle>();
         Ok(Self {
             handle: state.inner().0.clone(),
+            notifications: Mutex::new(NotificationState::default()),
         })
     }
 
@@ -196,6 +290,260 @@ impl AndroidMediaPlatform {
             Err(format!("{message} [{code}]"))
         }
     }
+
+    /// React to a single task snapshot: fire terminal notifications once and
+    /// keep the Kotlin foreground service / progress bar in sync.
+    pub async fn handle_task_snapshot(
+        &self,
+        snapshot: &DownloadTaskSnapshot,
+        all_tasks: &[DownloadTaskSnapshot],
+    ) {
+        let mut state = self.notifications.lock().await;
+        if is_active_status(snapshot.status) {
+            state.notified_terminals.remove(&snapshot.id);
+        } else if snapshot.status == TaskStatus::Completed
+            && state.notified_terminals.get(&snapshot.id) != Some(&TaskStatus::Completed)
+        {
+            state
+                .notified_terminals
+                .insert(snapshot.id.clone(), TaskStatus::Completed);
+            let payload = PostDownloadEventArgs {
+                event_id: snapshot.id.clone(),
+                title: "下载完成".to_string(),
+                text: format!(
+                    "{} · 已保存到 {}",
+                    snapshot.title,
+                    snapshot
+                        .output_path
+                        .as_deref()
+                        .unwrap_or("Download/BilibiliDown")
+                ),
+                is_error: false,
+                content_uri: snapshot.content_uri.clone(),
+            };
+            if let Err(err) = self.post_download_event(payload).await {
+                eprintln!("[android-media] postDownloadEvent(completed) failed: {err}");
+            }
+        } else if snapshot.status == TaskStatus::Failed
+            && state.notified_terminals.get(&snapshot.id) != Some(&TaskStatus::Failed)
+        {
+            state
+                .notified_terminals
+                .insert(snapshot.id.clone(), TaskStatus::Failed);
+            let payload = PostDownloadEventArgs {
+                event_id: snapshot.id.clone(),
+                title: "下载失败".to_string(),
+                text: format!(
+                    "{} · {}",
+                    snapshot.title,
+                    snapshot
+                        .error
+                        .as_deref()
+                        .unwrap_or("请打开应用查看详情")
+                ),
+                is_error: true,
+                content_uri: None,
+            };
+            if let Err(err) = self.post_download_event(payload).await {
+                eprintln!("[android-media] postDownloadEvent(failed) failed: {err}");
+            }
+        }
+        self.sync_from_tasks_locked(&mut state, all_tasks, false)
+            .await;
+    }
+
+    /// Synchronize the foreground service and progress notification with the
+    /// current task list. `force` bypasses the throttling and state checks.
+    pub async fn sync_from_tasks(&self, all_tasks: &[DownloadTaskSnapshot], force: bool) {
+        let mut state = self.notifications.lock().await;
+        self.sync_from_tasks_locked(&mut state, all_tasks, force)
+            .await;
+    }
+
+    async fn sync_from_tasks_locked(
+        &self,
+        state: &mut NotificationState,
+        all_tasks: &[DownloadTaskSnapshot],
+        force: bool,
+    ) {
+        let active: Vec<&DownloadTaskSnapshot> = all_tasks
+            .iter()
+            .filter(|task| is_active_status(task.status))
+            .collect();
+        let active_count = active.len() as u32;
+
+        if active_count == 0 {
+            if force || state.last_active_count > 0 {
+                state.last_active_count = 0;
+                state.last_stage_key.clear();
+                state.last_sync_at = Some(Instant::now());
+                let payload = SyncDownloadNotificationArgs {
+                    active_count: 0,
+                    title: String::new(),
+                    stage_label: String::new(),
+                    progress_percent: 0,
+                    indeterminate: false,
+                    speed_bytes_per_sec: 0,
+                };
+                self.push_sync_notification(payload).await;
+            }
+            return;
+        }
+
+        let primary = active
+            .iter()
+            .copied()
+            .find(|task| task.status == TaskStatus::Muxing)
+            .or_else(|| {
+                active
+                    .iter()
+                    .copied()
+                    .find(|task| task.status == TaskStatus::Downloading)
+            })
+            .or_else(|| {
+                active
+                    .iter()
+                    .copied()
+                    .find(|task| task.status == TaskStatus::Resolving)
+            })
+            .or_else(|| {
+                active
+                    .iter()
+                    .copied()
+                    .find(|task| task.status == TaskStatus::Queued)
+            })
+            .unwrap_or(active[0]);
+
+        let speed_bytes_per_sec: u64 = active
+            .iter()
+            .map(|task| task.speed_bytes_per_sec)
+            .sum();
+        let progress_percent = if active_count == 1 {
+            (primary.progress * 100.0).round().clamp(0.0, 100.0) as u32
+        } else {
+            let average = active
+                .iter()
+                .map(|task| task.progress.clamp(0.0, 1.0))
+                .sum::<f64>()
+                / active_count as f64;
+            (average * 100.0).round().clamp(0.0, 100.0) as u32
+        };
+        let indeterminate = active_count == 1
+            && primary.total_bytes == 0
+            && progress_percent == 0
+            && matches!(
+                primary.status,
+                TaskStatus::Queued | TaskStatus::Resolving | TaskStatus::Downloading
+            );
+        let stage_key = format!("{}|{}|{}", primary.id, primary.title, primary.stage_label);
+        let elapsed_since_sync = state
+            .last_sync_at
+            .map(|at| at.elapsed())
+            .unwrap_or(NOTIFICATION_SYNC_INTERVAL);
+        let should_push = force
+            || state.last_active_count == 0
+            || state.last_active_count != active_count
+            || stage_key != state.last_stage_key
+            || elapsed_since_sync >= NOTIFICATION_SYNC_INTERVAL;
+        if !should_push {
+            return;
+        }
+
+        state.last_active_count = active_count;
+        state.last_stage_key = stage_key;
+        state.last_sync_at = Some(Instant::now());
+        let payload = SyncDownloadNotificationArgs {
+            active_count,
+            title: primary.title.clone(),
+            stage_label: primary.stage_label.clone(),
+            progress_percent,
+            indeterminate,
+            speed_bytes_per_sec,
+        };
+        self.push_sync_notification(payload).await;
+    }
+
+    async fn push_sync_notification(&self, payload: SyncDownloadNotificationArgs) {
+        match self
+            .handle
+            .run_mobile_plugin_async::<SyncDownloadNotificationResponse>(
+                "syncDownloadNotification",
+                payload,
+            )
+            .await
+        {
+            Ok(response) => {
+                if !response.ok {
+                    eprintln!(
+                        "[android-media] syncDownloadNotification rejected: code={} message={}",
+                        response_code(response.code),
+                        response_message(response.message, "unknown")
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!("[android-media] syncDownloadNotification failed: {err}");
+            }
+        }
+    }
+
+    async fn post_download_event(
+        &self,
+        payload: PostDownloadEventArgs,
+    ) -> std::result::Result<PostDownloadEventResponse, String> {
+        self.handle
+            .run_mobile_plugin_async::<PostDownloadEventResponse>("postDownloadEvent", payload)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    pub async fn get_notification_status(
+        &self,
+    ) -> std::result::Result<NotificationStatus, String> {
+        let response = self
+            .handle
+            .run_mobile_plugin_async::<GetNotificationStatusResponse>(
+                "getNotificationStatus",
+                (),
+            )
+            .await
+            .map_err(|err| format!("获取通知状态失败: {err}"))?;
+        Ok(NotificationStatus {
+            supported: true,
+            granted: response.granted,
+            foreground_running: response.foreground_running,
+            requires_runtime_permission: response.requires_runtime_permission,
+        })
+    }
+
+    pub async fn request_notification_permission(
+        &self,
+        open_settings_if_denied: bool,
+    ) -> std::result::Result<NotificationPermissionResult, String> {
+        let payload = RequestNotificationPermissionArgs {
+            open_settings_if_denied,
+        };
+        let response = self
+            .handle
+            .run_mobile_plugin_async::<RequestNotificationPermissionResponse>(
+                "requestNotificationPermission",
+                payload,
+            )
+            .await
+            .map_err(|err| format!("请求通知权限失败: {err}"))?;
+        Ok(NotificationPermissionResult {
+            granted: response.granted,
+            prompted: response.prompted,
+            opened_settings: response.opened_settings,
+        })
+    }
+}
+
+fn is_active_status(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Queued | TaskStatus::Resolving | TaskStatus::Downloading | TaskStatus::Muxing
+    )
 }
 
 impl DownloadPlatform for AndroidMediaPlatform {

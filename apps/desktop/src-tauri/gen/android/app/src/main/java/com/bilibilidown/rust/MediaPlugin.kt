@@ -1,21 +1,36 @@
 package com.bilibilidown.rust
 
+import android.Manifest
 import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Looper
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val PRE_CANCEL_TTL_MS = 5 * 60 * 1000L
+private const val NOTIFICATION_PERMISSION_ALIAS = "notifications"
+private const val NOTIFICATION_PERMISSION_PREFS = "download_notification_permission"
+private const val KEY_NOTIFICATION_PERMISSION_REQUESTED =
+    "post_notifications_requested"
 
 private data class MuxVideoAudioRequest(
     val jobId: String,
@@ -101,7 +116,14 @@ private fun openMediaResult(ok: Boolean, code: String, message: String): JSObjec
         put("message", message)
     }
 
-@TauriPlugin
+@TauriPlugin(
+    permissions = [
+        Permission(
+            strings = [Manifest.permission.POST_NOTIFICATIONS],
+            alias = NOTIFICATION_PERMISSION_ALIAS
+        )
+    ]
+)
 class MediaPlugin(private val activity: Activity) : Plugin(activity) {
     private val workPool: ExecutorService = Executors.newFixedThreadPool(4)
     private val jobs = ConcurrentHashMap<String, AtomicBoolean>()
@@ -315,6 +337,340 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    @Command
+    fun syncDownloadNotification(invoke: Invoke) {
+        if (invoke.isContextual) return invoke.reject("Native access only")
+        val state = try {
+            val args = invoke.parseArgs(SyncDownloadNotificationArgs::class.java)
+            ProgressNotificationState(
+                activeCount = args.activeCount,
+                title = args.title ?: "",
+                stageLabel = args.stageLabel ?: "",
+                progressPercent = args.progressPercent,
+                indeterminate = args.indeterminate,
+                speedBytesPerSec = args.speedBytesPerSec
+            )
+        } catch (e: Exception) {
+            return invoke.reject("Invalid arguments: ${e.message ?: "parse failed"}")
+        }
+        val result = runCatching {
+            DownloadForegroundService.startOrUpdate(activity, state)
+        }.getOrElse { e ->
+            FgsSyncResult(
+                ok = false,
+                foregroundActive = DownloadForegroundService.running.get(),
+                notificationEnabled = runCatching {
+                    DownloadNotificationHelper.hasNotificationPermission(activity)
+                }.getOrDefault(false),
+                code = "INTERNAL_ERROR",
+                message = e.message ?: e.javaClass.simpleName
+            )
+        }
+        invoke.resolve(JSObject().apply {
+            put("ok", result.ok)
+            put("foregroundActive", result.foregroundActive)
+            put("notificationEnabled", result.notificationEnabled)
+            put("code", result.code)
+            put("message", result.message)
+        })
+    }
+
+    @Command
+    fun postDownloadEvent(invoke: Invoke) {
+        if (invoke.isContextual) return invoke.reject("Native access only")
+        val args = try {
+            val parsed = invoke.parseArgs(PostDownloadEventArgs::class.java)
+            PostDownloadEventData(
+                eventId = requiredNonBlank(parsed.eventId, "eventId"),
+                title = requiredString(parsed.title, "title"),
+                text = requiredString(parsed.text, "text"),
+                isError = parsed.isError
+            )
+        } catch (e: Exception) {
+            return invoke.reject("Invalid arguments: ${e.message ?: "parse failed"}")
+        }
+        val result = runCatching {
+            DownloadNotificationHelper.postEventNotification(
+                activity,
+                args.eventId,
+                args.title,
+                args.text,
+                args.isError
+            )
+        }
+        invoke.resolve(JSObject().apply {
+            put("ok", result.isSuccess)
+            put("posted", result.getOrDefault(false))
+        })
+    }
+
+    @Command
+    fun getNotificationStatus(invoke: Invoke) {
+        if (invoke.isContextual) return invoke.reject("Native access only")
+        val granted = runCatching {
+            DownloadNotificationHelper.hasNotificationPermission(activity)
+        }.getOrDefault(false)
+        invoke.resolve(JSObject().apply {
+            put("granted", granted)
+            put("foregroundRunning", DownloadForegroundService.running.get())
+            put("sdkInt", Build.VERSION.SDK_INT)
+            put(
+                "requiresRuntimePermission",
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            )
+        })
+    }
+
+    @Command
+    fun requestNotificationPermission(invoke: Invoke) {
+        if (invoke.isContextual) return invoke.reject("Native access only")
+        val openSettingsIfDenied = try {
+            invoke.parseArgs(RequestNotificationPermissionArgs::class.java)
+                .openSettingsIfDenied
+        } catch (e: Exception) {
+            return invoke.reject("Invalid arguments: ${e.message ?: "parse failed"}")
+        }
+        if (runCatching {
+                DownloadNotificationHelper.hasNotificationPermission(activity)
+            }.getOrDefault(false)
+        ) {
+            resolveNotificationPermission(
+                invoke,
+                granted = true,
+                prompted = false,
+                openedSettings = false
+            )
+            return
+        }
+        val launch = Runnable {
+            handleRequestNotificationPermission(invoke, openSettingsIfDenied)
+        }
+        try {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                launch.run()
+            } else {
+                activity.runOnUiThread(launch)
+            }
+        } catch (_: Exception) {
+            resolveNotificationPermission(
+                invoke,
+                granted = false,
+                prompted = false,
+                openedSettings = false
+            )
+        }
+    }
+
+    @PermissionCallback
+    fun notificationPermissionCallback(invoke: Invoke) {
+        val openSettingsIfDenied = runCatching {
+            invoke.parseArgs(RequestNotificationPermissionArgs::class.java)
+                .openSettingsIfDenied
+        }.getOrDefault(false)
+        val granted = runCatching {
+            DownloadNotificationHelper.hasNotificationPermission(activity)
+        }.getOrDefault(false)
+        if (granted) {
+            notificationPrefs().edit()
+                .putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, false)
+                .apply()
+            resolveNotificationPermission(
+                invoke,
+                granted = true,
+                prompted = true,
+                openedSettings = false
+            )
+            return
+        }
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        val runtimeGranted =
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(activity, permission) ==
+                PackageManager.PERMISSION_GRANTED
+        val rationale =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                runCatching {
+                    ActivityCompat.shouldShowRequestPermissionRationale(
+                        activity,
+                        permission
+                    )
+                }.getOrDefault(false)
+        val needsSettings = runtimeGranted || !rationale
+        val openedSettings = if (openSettingsIfDenied && needsSettings) {
+            openNotificationSettingsOnUiThread()
+        } else {
+            false
+        }
+        resolveNotificationPermission(
+            invoke,
+            granted = false,
+            prompted = true,
+            openedSettings = openedSettings
+        )
+    }
+
+    private fun handleRequestNotificationPermission(
+        invoke: Invoke,
+        openSettingsIfDenied: Boolean
+    ) {
+        if (runCatching {
+                DownloadNotificationHelper.hasNotificationPermission(activity)
+            }.getOrDefault(false)
+        ) {
+            resolveNotificationPermission(
+                invoke,
+                granted = true,
+                prompted = false,
+                openedSettings = false
+            )
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            val openedSettings = if (openSettingsIfDenied) {
+                openNotificationSettingsOnUiThread()
+            } else {
+                false
+            }
+            resolveNotificationPermission(
+                invoke,
+                granted = false,
+                prompted = false,
+                openedSettings = openedSettings
+            )
+            return
+        }
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        val runtimeGranted =
+            ContextCompat.checkSelfPermission(activity, permission) ==
+                PackageManager.PERMISSION_GRANTED
+        if (runtimeGranted) {
+            val openedSettings = if (openSettingsIfDenied) {
+                openNotificationSettingsOnUiThread()
+            } else {
+                false
+            }
+            resolveNotificationPermission(
+                invoke,
+                granted = false,
+                prompted = false,
+                openedSettings = openedSettings
+            )
+            return
+        }
+        val prefs = notificationPrefs()
+        val requestedBefore = prefs.getBoolean(
+            KEY_NOTIFICATION_PERMISSION_REQUESTED,
+            false
+        )
+        val rationale = runCatching {
+            ActivityCompat.shouldShowRequestPermissionRationale(
+                activity,
+                permission
+            )
+        }.getOrDefault(false)
+        val canPrompt = !requestedBefore || rationale
+        if (openSettingsIfDenied && !canPrompt) {
+            val openedSettings = openNotificationSettingsOnUiThread()
+            resolveNotificationPermission(
+                invoke,
+                granted = false,
+                prompted = false,
+                openedSettings = openedSettings
+            )
+            return
+        }
+        if (activity.isFinishing || activity.isDestroyed) {
+            val openedSettings = if (openSettingsIfDenied) {
+                openNotificationSettingsOnUiThread()
+            } else {
+                false
+            }
+            resolveNotificationPermission(
+                invoke,
+                granted = false,
+                prompted = false,
+                openedSettings = openedSettings
+            )
+            return
+        }
+        if (handle == null || !isPermissionDeclared(NOTIFICATION_PERMISSION_ALIAS)) {
+            val openedSettings = if (openSettingsIfDenied) {
+                openNotificationSettingsOnUiThread()
+            } else {
+                false
+            }
+            resolveNotificationPermission(
+                invoke,
+                granted = false,
+                prompted = false,
+                openedSettings = openedSettings
+            )
+            return
+        }
+        prefs.edit()
+            .putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true)
+            .apply()
+        try {
+            requestPermissionForAlias(
+                NOTIFICATION_PERMISSION_ALIAS,
+                invoke,
+                "notificationPermissionCallback"
+            )
+        } catch (_: Exception) {
+            val openedSettings = if (openSettingsIfDenied) {
+                openNotificationSettingsOnUiThread()
+            } else {
+                false
+            }
+            resolveNotificationPermission(
+                invoke,
+                granted = false,
+                prompted = false,
+                openedSettings = openedSettings
+            )
+        }
+    }
+
+    private fun resolveNotificationPermission(
+        invoke: Invoke,
+        granted: Boolean,
+        prompted: Boolean,
+        openedSettings: Boolean
+    ) {
+        runCatching {
+            invoke.resolve(JSObject().apply {
+                put("granted", granted)
+                put("prompted", prompted)
+                put("openedSettings", openedSettings)
+            })
+        }
+    }
+
+    private fun notificationPrefs() =
+        activity.getSharedPreferences(NOTIFICATION_PERMISSION_PREFS, Context.MODE_PRIVATE)
+
+    private fun openNotificationSettingsOnUiThread(): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return DownloadNotificationHelper.openNotificationSettings(activity)
+        }
+        val result = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        try {
+            activity.runOnUiThread {
+                try {
+                    result.set(
+                        DownloadNotificationHelper.openNotificationSettings(activity)
+                    )
+                } finally {
+                    latch.countDown()
+                }
+            }
+            latch.await(1500L, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+        }
+        return result.get()
+    }
+
     private fun validatePath(rawPath: String): File {
         if (rawPath.isBlank()) {
             throw MediaBridgeException("INVALID_PATH", "路径为空")
@@ -403,6 +759,13 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 }
 
+private data class PostDownloadEventData(
+    val eventId: String,
+    val title: String,
+    val text: String,
+    val isError: Boolean
+)
+
 @InvokeArg
 class MuxVideoAudioArgs {
     var jobId: String? = null
@@ -450,4 +813,28 @@ class MediaExistsArgs {
 class OpenMediaArgs {
     var contentUri: String? = null
     var mimeType: String? = null
+}
+
+@InvokeArg
+class SyncDownloadNotificationArgs {
+    var activeCount: Int = 0
+    var title: String? = null
+    var stageLabel: String? = null
+    var progressPercent: Int = 0
+    var indeterminate: Boolean = false
+    var speedBytesPerSec: Long = 0L
+}
+
+@InvokeArg
+class PostDownloadEventArgs {
+    var eventId: String? = null
+    var title: String? = null
+    var text: String? = null
+    var isError: Boolean = false
+    var contentUri: String? = null
+}
+
+@InvokeArg
+class RequestNotificationPermissionArgs {
+    var openSettingsIfDenied: Boolean = false
 }

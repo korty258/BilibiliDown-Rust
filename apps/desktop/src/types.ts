@@ -172,3 +172,16 @@ export interface BatchRunReport {
   tasksEnqueued: number;
   logs: string[];
 }
+
+export interface NotificationStatus {
+  supported: boolean;
+  granted: boolean;
+  foregroundRunning: boolean;
+  requiresRuntimePermission: boolean;
+}
+
+export interface NotificationPermissionResult {
+  granted: boolean;
+  prompted: boolean;
+  openedSettings: boolean;
+}

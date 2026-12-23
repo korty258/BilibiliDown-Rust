@@ -2,7 +2,7 @@ import { MobileLogin } from "./mobile/MobileLogin";
 import { useMobileSession } from "./mobile/useMobileSession";
 import { MobileShell } from "./mobile/MobileShell";
 import { MobileParse } from "./mobile/MobileParse";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { BatchView } from "./components/BatchView";
 import { HistoryView } from "./components/HistoryView";
@@ -13,6 +13,7 @@ import { SettingsView } from "./components/SettingsView";
 import type {
   AppConfig,
   DownloadTaskSnapshot,
+  NotificationStatus,
   ThemeMode,
   UserInfo,
 } from "./types";
@@ -29,6 +30,9 @@ export default function App() {
   const [themeMode, setThemeMode] = useState<ThemeMode>("system");
   const [tasks, setTasks] = useState<DownloadTaskSnapshot[]>([]);
   const [showLogin, setShowLogin] = useState(false);
+  const [notifStatus, setNotifStatus] = useState<NotificationStatus | null>(null);
+  const [notifBannerDismissed, setNotifBannerDismissed] = useState(false);
+  const autoPromptedNotifRef = useRef(false);
 
   // Apply light/dark/system theme and react live to OS color scheme changes
   useEffect(() => {
@@ -96,6 +100,36 @@ export default function App() {
       disposed = true;
       if (unlistenProgress) unlistenProgress();
       if (unlistenCookie) unlistenCookie();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!android) return;
+    void api
+      .getNotificationStatus()
+      .then(setNotifStatus)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!android) return;
+    const refreshOnForeground = () => {
+      if (document.visibilityState === "hidden") return;
+      void api
+        .listTasks()
+        .then(setTasks)
+        .catch(() => {});
+      void api.syncBackgroundService().catch(() => {});
+      void api
+        .getNotificationStatus()
+        .then(setNotifStatus)
+        .catch(() => {});
+    };
+    document.addEventListener("visibilitychange", refreshOnForeground);
+    window.addEventListener("focus", refreshOnForeground);
+    return () => {
+      document.removeEventListener("visibilitychange", refreshOnForeground);
+      window.removeEventListener("focus", refreshOnForeground);
     };
   }, []);
 
@@ -170,7 +204,23 @@ export default function App() {
               defaultMode={config?.downloadMode ?? "all"}
               user={user}
               onOpenLogin={() => setShowLogin(true)}
-              onTasksEnqueued={() => setTab("queue")}
+              onTasksEnqueued={() => {
+                setTab("queue");
+                if (
+                  notifStatus &&
+                  notifStatus.supported &&
+                  !notifStatus.granted &&
+                  notifStatus.requiresRuntimePermission &&
+                  !autoPromptedNotifRef.current
+                ) {
+                  autoPromptedNotifRef.current = true;
+                  void api
+                    .requestNotificationPermission(false)
+                    .then(() => api.getNotificationStatus())
+                    .then(setNotifStatus)
+                    .catch(() => {});
+                }
+              }}
             />
           </div>
           {tab === "queue" && (
@@ -178,6 +228,21 @@ export default function App() {
               tasks={tasks}
               isAndroid
               onRefresh={async () => setTasks(await api.listTasks())}
+              notificationStatus={notifStatus}
+              showNotificationBanner={
+                !notifBannerDismissed &&
+                !!notifStatus?.supported &&
+                !notifStatus.granted
+              }
+              onRequestNotificationPermission={async () => {
+                try {
+                  await api.requestNotificationPermission(true);
+                  setNotifStatus(await api.getNotificationStatus());
+                } catch {
+                  // ignore notification permission errors
+                }
+              }}
+              onDismissNotificationBanner={() => setNotifBannerDismissed(true)}
             />
           )}
           {tab === "history" && <HistoryView isAndroid />}
@@ -192,6 +257,21 @@ export default function App() {
                 <button disabled={session.busy} onClick={session.logout}>清除本机登录信息</button>
               )}
               <button onClick={cycleTheme}>外观主题<span>{themeLabel.replace("主题：", "")} ›</span></button>
+              <button
+                onClick={async () => {
+                  try {
+                    await api.requestNotificationPermission(true);
+                    setNotifStatus(await api.getNotificationStatus());
+                  } catch {
+                    // ignore notification permission errors
+                  }
+                }}
+              >
+                后台下载通知
+                <span>
+                  {notifStatus?.granted ? "已开启" : "未开启 · 去开启"}
+                </span>
+              </button>
             </section>
           )}
           {showLogin && (

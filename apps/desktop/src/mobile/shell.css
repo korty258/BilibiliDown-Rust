@@ -737,6 +737,80 @@
   border-radius: 10px;
 }
 
+.m-shell .m-notif-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--m-line);
+  border-radius: 14px;
+  background: var(--m-tint);
+  color: var(--m-ink);
+  font-size: 12.5px;
+  line-height: 1.5;
+  box-shadow: 0 1px 2px rgba(52, 33, 46, 0.03);
+}
+
+.m-shell .m-notif-banner-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.m-shell .m-notif-banner-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.m-shell .m-notif-banner button {
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease,
+    transform 0.12s ease;
+}
+
+.m-shell .m-notif-banner button:active {
+  transform: scale(0.97);
+}
+
+.m-shell .m-notif-banner-enable {
+  background: var(--m-accent);
+  color: #fff;
+  box-shadow: 0 2px 8px rgba(251, 114, 153, 0.24);
+}
+
+.m-shell .m-notif-banner-enable:hover {
+  background: var(--m-accent-strong);
+}
+
+.m-shell .m-notif-banner-dismiss {
+  background: transparent;
+  color: var(--m-muted);
+}
+
+.m-shell .m-notif-banner-dismiss:hover {
+  background: var(--m-press);
+  color: var(--m-ink);
+}
+
 .m-shell .guide-box,
 .m-shell .preview-box {
   border-radius: 12px;
