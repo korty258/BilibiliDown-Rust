@@ -43,7 +43,7 @@ export function MobileShell({
 }: MobileShellProps) {
   const mainRef = useRef<HTMLElement | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
-  const face = user?.face ?? "";
+  const face = (user?.face ?? "").replace(/^http:/i, "https:").replace(/^\/\//, "https://");
   const showFace = Boolean(face) && !avatarFailed;
   const initial = user ? user.name.trim().charAt(0) || "B" : "B";
   const badgeText = activeCount > 99 ? "99+" : String(activeCount);
@@ -168,7 +168,7 @@ export function MobileShell({
                 className="m-btn m-btn--danger"
                 onClick={onLogout}
               >
-                退出登录
+                退出本机登录
               </button>
             ) : (
               <button

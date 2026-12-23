@@ -1,3 +1,5 @@
+import { MobileLogin } from "./mobile/MobileLogin";
+import { useMobileSession } from "./mobile/useMobileSession";
 import { MobileShell } from "./mobile/MobileShell";
 import { MobileParse } from "./mobile/MobileParse";
 import { useEffect, useState } from "react";
@@ -15,11 +17,14 @@ import type {
   UserInfo,
 } from "./types";
 
+const android = /Android/i.test(navigator.userAgent);
+
 type TabKey = "parse" | "queue" | "history" | "batch" | "settings";
 
 export default function App() {
   const [tab, setTab] = useState<TabKey>("parse");
   const [user, setUser] = useState<UserInfo | null>(null);
+  const session = useMobileSession(android, setUser);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>("system");
   const [tasks, setTasks] = useState<DownloadTaskSnapshot[]>([]);
@@ -44,14 +49,14 @@ export default function App() {
         const [cfg, existingTasks, userInfo] = await Promise.all([
           api.getConfig(),
           api.listTasks(),
-          api.getUserInfo().catch(() => null),
+          android ? null : api.getUserInfo().catch(() => null),
         ]);
         setConfig(cfg);
         if (cfg.theme === "light" || cfg.theme === "dark" || cfg.theme === "system") {
           setThemeMode(cfg.theme);
         }
         setTasks(existingTasks);
-        setUser(userInfo);
+        if (!android) setUser(userInfo);
       } catch (err) {
         console.error("Failed to bootstrap app:", err);
       }
@@ -145,7 +150,7 @@ export default function App() {
     />
   );
 
-  if (/Android/i.test(navigator.userAgent)) {
+  if (android) {
     return (
       <>
         <MobileShell
@@ -156,7 +161,7 @@ export default function App() {
           onTheme={cycleTheme}
           user={user}
           onLogin={() => setShowLogin(true)}
-          onLogout={handleLogout}
+          onLogout={session.logout}
         >
           <div hidden={tab !== "parse"}>
             <MobileParse
@@ -174,12 +179,27 @@ export default function App() {
           {tab === "history" && <HistoryView />}
           {tab === "settings" && (
             <section className="m-preferences">
-              <h2>偏好设置</h2>
+              <h2>账号与偏好</h2>
+              <button disabled={session.busy} onClick={() => void session.check()}>
+                登录状态<span>{session.busy ? "检查中…" : "检查并刷新"}</span>
+              </button>
+              {session.message && <p className="ml-note" role="status">{session.message}</p>}
+              {!user && session.canClear && (
+                <button disabled={session.busy} onClick={session.logout}>清除本机登录信息</button>
+              )}
               <button onClick={cycleTheme}>外观主题<span>{themeLabel.replace("主题：", "")} ›</span></button>
             </section>
           )}
+          {showLogin && (
+            <MobileLogin
+              onClose={() => setShowLogin(false)}
+              onSuccess={profile => {
+                session.signedIn(profile);
+                setShowLogin(false);
+              }}
+            />
+          )}
         </MobileShell>
-        {loginDialog}
       </>
     );
   }

@@ -18,7 +18,12 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::WindowEvent;
 use tauri::{Emitter, Manager, State};
 
+#[cfg(target_os = "android")]
+mod android_auth;
+
 struct AppState {
+    #[cfg(target_os = "android")]
+    auth: android_auth::AndroidAuth,
     engine: BiliEngine,
 }
 
@@ -112,12 +117,26 @@ async fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<Ap
 
 #[tauri::command]
 async fn get_user_info(state: State<'_, AppState>) -> Result<Option<UserInfo>, String> {
-    state.engine.get_user_info().await.map_err(err_str)
+    #[cfg(target_os = "android")]
+    {
+        state.auth.profile(&state.engine).await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        state.engine.get_user_info().await.map_err(err_str)
+    }
 }
 
 #[tauri::command]
 async fn generate_qr_login(state: State<'_, AppState>) -> Result<QrLoginSession, String> {
-    state.engine.generate_qr_login().await.map_err(err_str)
+    #[cfg(target_os = "android")]
+    {
+        state.auth.generate(&state.engine).await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        state.engine.generate_qr_login().await.map_err(err_str)
+    }
 }
 
 #[tauri::command]
@@ -125,11 +144,27 @@ async fn poll_qr_login(
     state: State<'_, AppState>,
     qrcode_key: String,
 ) -> Result<QrPollStatus, String> {
-    state
-        .engine
-        .poll_qr_login(&qrcode_key)
-        .await
-        .map_err(err_str)
+    #[cfg(target_os = "android")]
+    {
+        state.auth.poll(&state.engine, &qrcode_key).await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        state
+            .engine
+            .poll_qr_login(&qrcode_key)
+            .await
+            .map_err(err_str)
+    }
+}
+
+#[tauri::command]
+async fn cancel_qr_login(state: State<'_, AppState>, qrcode_key: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    state.auth.cancel(&qrcode_key).await;
+    #[cfg(not(target_os = "android"))]
+    let _ = (state, qrcode_key);
+    Ok(())
 }
 
 #[tauri::command]
@@ -137,7 +172,14 @@ async fn set_cookies(
     state: State<'_, AppState>,
     cookie_str: String,
 ) -> Result<Option<UserInfo>, String> {
-    state.engine.set_cookies(&cookie_str).await.map_err(err_str)
+    #[cfg(target_os = "android")]
+    {
+        state.auth.import(&state.engine, cookie_str.trim()).await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        state.engine.set_cookies(&cookie_str).await.map_err(err_str)
+    }
 }
 
 #[tauri::command]
@@ -145,11 +187,21 @@ async fn check_and_refresh_cookie(
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> Result<CookieRefreshResult, String> {
-    state
-        .engine
-        .check_and_refresh_cookie(force.unwrap_or(false))
-        .await
-        .map_err(err_str)
+    #[cfg(target_os = "android")]
+    {
+        state
+            .auth
+            .refresh(&state.engine, force.unwrap_or(false))
+            .await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        state
+            .engine
+            .check_and_refresh_cookie(force.unwrap_or(false))
+            .await
+            .map_err(err_str)
+    }
 }
 
 #[tauri::command]
@@ -187,7 +239,14 @@ async fn clear_history(
 
 #[tauri::command]
 async fn logout(state: State<'_, AppState>) -> Result<(), String> {
-    state.engine.logout().await.map_err(err_str)
+    #[cfg(target_os = "android")]
+    {
+        state.auth.logout(&state.engine).await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        state.engine.logout().await.map_err(err_str)
+    }
 }
 
 #[tauri::command]
@@ -458,7 +517,9 @@ pub fn run() {
                 }
             });
 
-            // Auto-check Cookie freshness in the background when enabled
+            // Android restores and checks the encrypted session on the first profile call.
+            #[cfg(not(target_os = "android"))]
+            {
             let startup_engine = engine.clone();
             let startup_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -471,6 +532,8 @@ pub fn run() {
                     }
                 }
             });
+
+            }
 
             // Build system tray icon & menu (desktop only)
             #[cfg(desktop)]
@@ -519,12 +582,18 @@ pub fn run() {
             }
             }
 
-            app.manage(AppState { engine });
+            app.manage(AppState {
+                engine,
+                #[cfg(target_os = "android")]
+                auth: android_auth::AndroidAuth::new(app)?,
+            });
             Ok(())
         });
 
     #[cfg(target_os = "android")]
-    let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
+    let builder = builder
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(android_auth::plugin());
 
     #[cfg(desktop)]
     let builder = builder.on_window_event(|window, event| match event {
@@ -570,6 +639,7 @@ pub fn run() {
             get_user_info,
             generate_qr_login,
             poll_qr_login,
+            cancel_qr_login,
             set_cookies,
             check_and_refresh_cookie,
             list_history,

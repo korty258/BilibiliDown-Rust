@@ -1,7 +1,9 @@
 use crate::config::AppConfig;
 use crate::convert::bv_to_av;
 use crate::error::{BiliError, Result};
-use crate::fs_util::{write_atomic, write_atomic_private};
+use crate::fs_util::write_atomic;
+#[cfg(not(target_os = "android"))]
+use crate::fs_util::write_atomic_private;
 use crate::model::UserInfo;
 use crate::wbi::{gen_dm_img_params, sign_wbi_params, WbiKeys};
 use chrono::Utc;
@@ -85,6 +87,13 @@ impl BiliClient {
         self.config.read().await.clone()
     }
 
+    // Android owns persistence in the Keystore-backed host. No plaintext fallback.
+    #[cfg(target_os = "android")]
+    pub async fn load_persisted_cookies(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub async fn load_persisted_cookies(&self) -> Result<bool> {
         let path = self.config.read().await.cookies_file_path();
         if !path.exists() {
@@ -141,6 +150,13 @@ impl BiliClient {
         self.save_cookies().await
     }
 
+    // Android owns persistence in the Keystore-backed host. No plaintext fallback.
+    #[cfg(target_os = "android")]
+    pub async fn save_cookies(&self) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub async fn save_cookies(&self) -> Result<()> {
         let path = self.config.read().await.cookies_file_path();
         let cookie_str = self.raw_cookie_header_user_only().await;
@@ -158,9 +174,12 @@ impl BiliClient {
         self.cookies.write().await.clear();
         *self.refresh_token.write().await = None;
         *self.wbi_keys.write().await = None;
-        let path = self.config.read().await.cookies_file_path();
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        #[cfg(not(target_os = "android"))]
+        {
+            let path = self.config.read().await.cookies_file_path();
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
         }
         Ok(())
     }
@@ -397,6 +416,13 @@ impl BiliClient {
                 "https://www.bilibili.com/",
             )
             .await?;
+        // Do not mistake network challenges or malformed responses for an expired login.
+        #[cfg(target_os = "android")]
+        match json.get("code").and_then(Value::as_i64) {
+            Some(-101) => return Ok(None),
+            Some(0) if json.pointer("/data/isLogin").is_some_and(Value::is_boolean) => (),
+            _ => return Err(BiliError::Auth("无法确认登录状态".into())),
+        }
         let is_login = json
             .pointer("/data/isLogin")
             .and_then(Value::as_bool)
@@ -422,6 +448,7 @@ impl BiliClient {
             .to_string();
         let vip_status = json
             .pointer("/data/vipStatus")
+            .or_else(|| json.pointer("/data/vip/status"))
             .and_then(Value::as_i64)
             .unwrap_or(0);
         let vip_label = json

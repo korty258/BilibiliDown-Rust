@@ -1,0 +1,507 @@
+/* ==========================================================================
+   MobileLogin — Bilibili login bottom sheet
+   Every rule is scoped under .m-shell and uses the ml- prefix.
+   Theme colors come from the shell tokens in mobile/shell.css.
+   ========================================================================== */
+
+.m-shell .ml-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding-top: calc(env(safe-area-inset-top) + 12px);
+  background: rgba(24, 15, 21, 0.48);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+  animation: ml-fade 0.2s ease-out;
+}
+
+.m-shell .ml-sheet {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 480px);
+  max-height: 100%;
+  max-height: calc(100dvh - env(safe-area-inset-top) - 12px);
+  padding: 8px calc(20px + env(safe-area-inset-right))
+    calc(14px + env(safe-area-inset-bottom))
+    calc(20px + env(safe-area-inset-left));
+  overflow: hidden;
+  border: 1px solid var(--m-line);
+  border-bottom: 0;
+  border-radius: 26px 26px 0 0;
+  background:
+    radial-gradient(120% 140px at 50% 0%, var(--m-soft) 0%, transparent 72%),
+    var(--m-surface);
+  color: var(--m-ink);
+  box-shadow: 0 -14px 44px rgba(24, 15, 21, 0.24);
+  animation: ml-rise 0.24s cubic-bezier(0.22, 0.9, 0.32, 1);
+}
+
+/* Grabber, header and close button */
+.m-shell .ml-grip {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 4px;
+  margin: 2px auto 8px;
+  border-radius: 999px;
+  background: var(--m-line);
+}
+
+.m-shell .ml-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.m-shell .ml-title {
+  margin: 0;
+  color: var(--m-ink);
+  font-size: 19px;
+  font-weight: 750;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+
+.m-shell .ml-close {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--m-field);
+  color: var(--m-muted);
+  cursor: pointer;
+  transition:
+    background 0.16s ease,
+    color 0.16s ease,
+    transform 0.12s ease;
+}
+
+.m-shell .ml-close:hover {
+  background: var(--m-surface-2);
+  color: var(--m-ink);
+}
+
+.m-shell .ml-close:active {
+  background: var(--m-soft);
+  color: var(--m-accent-ink);
+  transform: scale(0.94);
+}
+
+/* Login mode tabs */
+.m-shell .ml-tabs {
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  margin: 14px 0 12px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--m-field);
+}
+
+.m-shell .ml-tab {
+  min-height: 38px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--m-muted);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.25;
+  cursor: pointer;
+  transition:
+    background 0.18s ease,
+    color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.m-shell .ml-tab:hover {
+  color: var(--m-ink);
+}
+
+.m-shell .ml-tab--active,
+.m-shell .ml-tab--active:hover {
+  background: var(--m-surface);
+  color: var(--m-accent-ink);
+  box-shadow: 0 2px 8px rgba(52, 33, 46, 0.1);
+}
+
+/* Error banner */
+.m-shell .ml-alert {
+  flex: 0 0 auto;
+  margin-bottom: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--m-line);
+  border-radius: 12px;
+  background: var(--m-danger-soft);
+  color: var(--m-danger);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+/* Scrollable content region */
+.m-shell .ml-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 2px 2px 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--m-line) transparent;
+}
+
+/* QR panel */
+.m-shell .ml-qr-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0 2px;
+  text-align: center;
+}
+
+/* White frame with 12px inner padding provides the QR quiet zone in both themes. */
+.m-shell .ml-qr-frame {
+  position: relative;
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: min(100%, 220px);
+  aspect-ratio: 1 / 1;
+  padding: 12px;
+  overflow: hidden;
+  border-radius: 20px;
+  background: #fff;
+  box-shadow:
+    0 0 0 1px var(--m-line),
+    var(--m-shadow);
+}
+
+.m-shell .ml-qr-frame--empty {
+  background: var(--m-field);
+  box-shadow: inset 0 0 0 1px var(--m-line);
+}
+
+.m-shell .ml-qr-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 8px;
+  background: #fff;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.m-shell .ml-spinner {
+  width: 30px;
+  height: 30px;
+  border: 3px solid var(--m-line);
+  border-top-color: var(--m-accent);
+  border-radius: 50%;
+  animation: ml-spin 0.8s linear infinite;
+}
+
+.m-shell .ml-qr-empty-text {
+  color: var(--m-muted);
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.m-shell .ml-qr-mask {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  border-radius: inherit;
+  background: var(--m-surface);
+  color: var(--m-ink);
+  font-size: 14px;
+  font-weight: 750;
+  line-height: 1.4;
+}
+
+.m-shell .ml-qr-mask--ok {
+  color: var(--m-success);
+}
+
+.m-shell .ml-qr-status {
+  min-height: 20px;
+  margin: 2px 0 0;
+  color: var(--m-ink);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.m-shell .ml-scan-tip {
+  max-width: 300px;
+  margin: 0;
+  color: var(--m-muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.m-shell .ml-scan-tip strong {
+  color: var(--m-ink);
+  font-weight: 700;
+}
+
+/* Buttons */
+.m-shell .ml-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 20px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    background 0.18s ease,
+    border-color 0.18s ease,
+    color 0.18s ease,
+    box-shadow 0.18s ease,
+    transform 0.12s ease,
+    opacity 0.18s ease;
+}
+
+.m-shell .ml-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.m-shell .ml-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.m-shell .ml-btn--primary {
+  background: var(--m-accent);
+  color: #fff;
+  box-shadow: var(--m-shadow-accent);
+}
+
+.m-shell .ml-btn--primary:hover:not(:disabled) {
+  background: var(--m-accent-strong);
+}
+
+.m-shell .ml-btn--soft {
+  border-color: var(--m-line);
+  background: var(--m-surface-2);
+  color: var(--m-ink);
+}
+
+.m-shell .ml-btn--soft:hover:not(:disabled) {
+  background: var(--m-soft);
+  color: var(--m-accent-ink);
+}
+
+.m-shell .ml-qr-panel .ml-btn {
+  width: auto;
+  min-width: 156px;
+  padding-right: 26px;
+  padding-left: 26px;
+}
+
+/* Cookie import panel */
+.m-shell .ml-cookie-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 0;
+}
+
+.m-shell .ml-label {
+  color: var(--m-ink);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.m-shell .ml-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.m-shell .ml-input {
+  width: 100%;
+  min-height: 46px;
+  padding: 11px 78px 11px 14px;
+  border: 1px solid transparent;
+  border-radius: 14px;
+  background: var(--m-field);
+  color: var(--m-ink);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.4;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.m-shell .ml-input::placeholder {
+  color: var(--m-muted);
+  opacity: 0.78;
+}
+
+.m-shell .ml-input:focus {
+  border-color: var(--m-accent);
+  outline: none;
+  background: var(--m-surface);
+  box-shadow: 0 0 0 3px var(--m-soft);
+}
+
+.m-shell .ml-input:disabled {
+  opacity: 0.65;
+}
+
+.m-shell .ml-paste {
+  position: absolute;
+  top: 50%;
+  right: 5px;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--m-soft);
+  color: var(--m-accent-ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  transform: translateY(-50%);
+  transition:
+    background 0.16s ease,
+    color 0.16s ease,
+    opacity 0.16s ease;
+}
+
+.m-shell .ml-paste:hover:not(:disabled) {
+  background: var(--m-accent);
+  color: #fff;
+}
+
+.m-shell .ml-paste:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.m-shell .ml-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.m-shell .ml-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--m-chip);
+  color: var(--m-muted);
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.m-shell .ml-check::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+  opacity: 0.75;
+}
+
+.m-shell .ml-check--ok {
+  background: var(--m-soft);
+  color: var(--m-accent-ink);
+}
+
+.m-shell .ml-check--miss {
+  background: var(--m-danger-soft);
+  color: var(--m-danger);
+}
+
+.m-shell .ml-cookie-help {
+  margin: 0;
+  color: var(--m-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.m-shell .ml-cookie-help code {
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: var(--m-chip);
+  color: var(--m-ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+}
+
+.m-shell .ml-submit {
+  margin-top: 2px;
+}
+
+/* Keystore note pinned under the scroll region */
+.m-shell .ml-keystore {
+  flex: 0 0 auto;
+  margin: 10px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--m-line);
+  color: var(--m-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.m-shell .ml-keystore strong {
+  color: var(--m-ink);
+  font-weight: 700;
+}
+
+@keyframes ml-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes ml-rise {
+  from {
+    opacity: 0;
+    transform: translateY(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ml-spin {
+  to { transform: rotate(360deg); }
+}
+
+.m-shell .ml-note { margin: 0 0 8px; color: var(--m-muted); font-size: 13px; }
