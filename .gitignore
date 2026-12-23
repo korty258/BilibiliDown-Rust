@@ -1,7 +1,10 @@
 # Rust build artifacts
 /target/
 **/*.rs.bk
-apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/gen/*
+!apps/desktop/src-tauri/gen/android/
+apps/desktop/src-tauri/gen/android/.idea/
+apps/desktop/src-tauri/gen/android/.kotlin/
 
 # Node / Frontend
 apps/desktop/node_modules/

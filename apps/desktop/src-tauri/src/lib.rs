@@ -7,10 +7,16 @@ use bili_core::model::{
 };
 use bili_core::naming::format_clip_name;
 use bili_core::BiliEngine;
-use std::path::{Path, PathBuf};
+#[cfg(desktop)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem};
+#[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, State, WindowEvent};
+#[cfg(desktop)]
+use tauri::WindowEvent;
+use tauri::{Emitter, Manager, State};
 
 struct AppState {
     engine: BiliEngine,
@@ -186,7 +192,15 @@ async fn logout(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 async fn check_ffmpeg(state: State<'_, AppState>) -> Result<String, String> {
-    state.engine.check_ffmpeg().await.map_err(err_str)
+    #[cfg(desktop)]
+    {
+        state.engine.check_ffmpeg().await.map_err(err_str)
+    }
+    #[cfg(mobile)]
+    {
+        let _ = &state;
+        Err("安卓版暂不支持检测外部 FFmpeg".into())
+    }
 }
 
 #[tauri::command]
@@ -233,69 +247,91 @@ async fn test_webhook(state: State<'_, AppState>, webhook_url: String) -> Result
 
 #[tauri::command]
 async fn pick_directory() -> Result<Option<String>, String> {
-    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
-        .await
-        .map_err(err_str)?;
-    Ok(picked.map(|p| p.to_string_lossy().to_string()))
+    #[cfg(desktop)]
+    {
+        let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+            .await
+            .map_err(err_str)?;
+        Ok(picked.map(|p| p.to_string_lossy().to_string()))
+    }
+    #[cfg(mobile)]
+    {
+        Err("安卓版当前使用应用私有下载目录".into())
+    }
 }
 
 #[tauri::command]
 async fn pick_ffmpeg_file() -> Result<Option<String>, String> {
-    let picked = tokio::task::spawn_blocking(|| {
-        rfd::FileDialog::new()
-            .add_filter("FFmpeg", &["exe", "bin"])
-            .pick_file()
-    })
-    .await
-    .map_err(err_str)?;
-    Ok(picked.map(|p| p.to_string_lossy().to_string()))
+    #[cfg(desktop)]
+    {
+        let picked = tokio::task::spawn_blocking(|| {
+            rfd::FileDialog::new()
+                .add_filter("FFmpeg", &["exe", "bin"])
+                .pick_file()
+        })
+        .await
+        .map_err(err_str)?;
+        Ok(picked.map(|p| p.to_string_lossy().to_string()))
+    }
+    #[cfg(mobile)]
+    {
+        Err("安卓版暂不支持选择外部 FFmpeg".into())
+    }
 }
 
 #[tauri::command]
 async fn open_in_folder(path: String) -> Result<(), String> {
-    let target = Path::new(&path);
-    if !target.exists() {
-        return Err(format!("文件或目录不存在: {path}"));
-    }
-
-    #[cfg(target_os = "windows")]
+    #[cfg(desktop)]
     {
-        let canonical = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-        let cleaned = canonical
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
-            .to_string();
-        if target.is_file() {
-            std::process::Command::new("explorer.exe")
-                .args(["/select,", &cleaned])
-                .spawn()
-                .map_err(err_str)?;
-        } else {
-            std::process::Command::new("explorer.exe")
-                .arg(&cleaned)
+        let target = Path::new(&path);
+        if !target.exists() {
+            return Err(format!("文件或目录不存在: {path}"));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let canonical = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+            let cleaned = canonical
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string();
+            if target.is_file() {
+                std::process::Command::new("explorer.exe")
+                    .args(["/select,", &cleaned])
+                    .spawn()
+                    .map_err(err_str)?;
+            } else {
+                std::process::Command::new("explorer.exe")
+                    .arg(&cleaned)
+                    .spawn()
+                    .map_err(err_str)?;
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .args(["-R", &path])
                 .spawn()
                 .map_err(err_str)?;
         }
-    }
 
-    #[cfg(target_os = "macos")]
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let dir = target.parent().unwrap_or(target);
+            std::process::Command::new("xdg-open")
+                .arg(dir)
+                .spawn()
+                .map_err(err_str)?;
+        }
+
+        Ok(())
+    }
+    #[cfg(mobile)]
     {
-        std::process::Command::new("open")
-            .args(["-R", &path])
-            .spawn()
-            .map_err(err_str)?;
+        let _ = path;
+        Err("移动端暂不支持在文件夹中打开文件".into())
     }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let dir = target.parent().unwrap_or(target);
-        std::process::Command::new("xdg-open")
-            .arg(dir)
-            .spawn()
-            .map_err(err_str)?;
-    }
-
-    Ok(())
 }
 
 #[tauri::command]
@@ -325,48 +361,63 @@ async fn preview_name(state: State<'_, AppState>, name_format: String) -> Result
 }
 
 fn resolve_app_dirs(app: &tauri::App) -> (PathBuf, Option<PathBuf>) {
-    // 1. Portable mode next to the executable (explicit `portable` marker or existing local config)
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let local_cfg = exe_dir.join("config");
-            if exe_dir.join("portable").exists()
-                || local_cfg.join("bili-rust.json").exists()
-                || local_cfg.join("app.config").exists()
-            {
-                return (local_cfg, None);
+    #[cfg(desktop)]
+    {
+        // 1. Portable mode next to the executable (explicit `portable` marker or existing local config)
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                let local_cfg = exe_dir.join("config");
+                if exe_dir.join("portable").exists()
+                    || local_cfg.join("bili-rust.json").exists()
+                    || local_cfg.join("app.config").exists()
+                {
+                    return (local_cfg, None);
+                }
             }
         }
-    }
 
-    // 2. Development workspace (Cargo.toml + existing config directory in ancestor)
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors().take(6) {
-            let cfg_dir = ancestor.join("config");
-            if ancestor.join("Cargo.toml").exists()
-                && (cfg_dir.join("bili-rust.json").exists() || cfg_dir.join("app.config").exists())
-            {
-                return (cfg_dir, None);
+        // 2. Development workspace (Cargo.toml + existing config directory in ancestor)
+        if let Ok(cwd) = std::env::current_dir() {
+            for ancestor in cwd.ancestors().take(6) {
+                let cfg_dir = ancestor.join("config");
+                if ancestor.join("Cargo.toml").exists()
+                    && (cfg_dir.join("bili-rust.json").exists()
+                        || cfg_dir.join("app.config").exists())
+                {
+                    return (cfg_dir, None);
+                }
             }
         }
+
+        // 3. Packaged app: standard OS per-user config & Downloads/BilibiliDown directory
+        let config_dir = app
+            .path()
+            .app_config_dir()
+            .or_else(|_| app.path().app_data_dir())
+            .unwrap_or_else(|_| PathBuf::from("./config"));
+        let default_save_dir = app
+            .path()
+            .download_dir()
+            .ok()
+            .map(|d| d.join("BilibiliDown"));
+        (config_dir, default_save_dir)
     }
 
-    // 3. Packaged app: standard OS per-user config & Downloads/BilibiliDown directory
-    let config_dir = app
-        .path()
-        .app_config_dir()
-        .or_else(|_| app.path().app_data_dir())
-        .unwrap_or_else(|_| PathBuf::from("./config"));
-    let default_save_dir = app
-        .path()
-        .download_dir()
-        .ok()
-        .map(|d| d.join("BilibiliDown"));
-    (config_dir, default_save_dir)
+    #[cfg(mobile)]
+    {
+        // Mobile: keep config and downloads inside the app's private data directory.
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("bilibilidown-rust-config"));
+        let downloads_dir = data_dir.join("downloads");
+        (data_dir, Some(downloads_dir))
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .setup(|app| {
             let (config_dir, default_save_dir) = resolve_app_dirs(app);
             let engine = match tauri::async_runtime::block_on(BiliEngine::init_with_defaults(
@@ -421,7 +472,9 @@ pub fn run() {
                 }
             });
 
-            // Build system tray icon & menu
+            // Build system tray icon & menu (desktop only)
+            #[cfg(desktop)]
+            {
             let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
@@ -464,34 +517,40 @@ pub fn run() {
             if let Err(err) = tray_builder.build(app) {
                 eprintln!("Warning: failed to initialize system tray icon: {err}");
             }
+            }
 
             app.manage(AppState { engine });
             Ok(())
         })
-        .on_window_event(|window, event| match event {
-            WindowEvent::CloseRequested { api, .. } => {
-                if let Some(state) = window.try_state::<AppState>() {
-                    let close_to_tray = tauri::async_runtime::block_on(async {
-                        state.engine.get_config().await.close_to_tray
-                    });
-                    if close_to_tray {
-                        api.prevent_close();
-                        let _ = window.hide();
-                    }
+        ;
+
+    #[cfg(desktop)]
+    let builder = builder.on_window_event(|window, event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            if let Some(state) = window.try_state::<AppState>() {
+                let close_to_tray = tauri::async_runtime::block_on(async {
+                    state.engine.get_config().await.close_to_tray
+                });
+                if close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
             }
-            WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
-                if let Some(state) = window.try_state::<AppState>() {
-                    let minimize_to_tray = tauri::async_runtime::block_on(async {
-                        state.engine.get_config().await.minimize_to_tray
-                    });
-                    if minimize_to_tray {
-                        let _ = window.hide();
-                    }
+        }
+        WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
+            if let Some(state) = window.try_state::<AppState>() {
+                let minimize_to_tray = tauri::async_runtime::block_on(async {
+                    state.engine.get_config().await.minimize_to_tray
+                });
+                if minimize_to_tray {
+                    let _ = window.hide();
                 }
             }
-            _ => {}
-        })
+        }
+        _ => {}
+    });
+
+    builder
         .invoke_handler(tauri::generate_handler![
             parse_input,
             enqueue_download,
