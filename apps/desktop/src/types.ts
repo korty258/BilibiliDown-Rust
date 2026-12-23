@@ -81,6 +81,7 @@ export interface DownloadTaskSnapshot {
   speedBytesPerSec: number;
   progress: number;
   outputPath?: string | null;
+  contentUri?: string | null;
   notice?: string | null;
   error?: string | null;
 }
@@ -152,6 +153,7 @@ export interface DownloadHistoryEntry {
   upName: string;
   qn: number;
   outputPath: string;
+  contentUri?: string | null;
   fileSize: number;
   downloadedAtMs: number;
 }

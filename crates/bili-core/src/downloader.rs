@@ -1,12 +1,12 @@
-mod output;
+pub(crate) mod output;
 mod queue;
 mod resume;
 
 pub use queue::TaskSignal;
 
 use self::output::{
-    commit_exact_no_overwrite, commit_with_candidates, compute_direct_request_digest,
-    verify_staging_non_empty, StagingFile, WorkspaceLease, DUPLICATE_TASK_MSG,
+    commit_exact_no_overwrite, compute_direct_request_digest, verify_staging_non_empty,
+    StagingFile, WorkspaceLease, DUPLICATE_TASK_MSG,
 };
 use self::queue::{
     ActiveControl, ConcurrencyPermit, DynamicConcurrency, FrozenRequestParams, Generation,
@@ -23,9 +23,6 @@ use crate::client::BiliClient;
 use crate::config::AppConfig;
 use crate::danmuku::{subtitle_json_to_srt, write_danmaku_ass_file};
 use crate::error::{BiliError, Result};
-use crate::ffmpeg::{
-    concat_segments_with_cancel, mux_video_audio_with_cancel, remux_single_with_cancel,
-};
 use crate::history::DownloadHistory;
 use crate::model::{
     ClipInfo, DownloadFormat, DownloadMode, DownloadRequest, DownloadTaskSnapshot,
@@ -33,7 +30,10 @@ use crate::model::{
 };
 use crate::naming::{format_clip_name, resolve_base_and_stem, resolve_output_path};
 use crate::notifier::send_webhook;
-use crate::parsers::{resolve_media_with_meta, ResolvedMediaWithMeta};
+use crate::parsers::{resolve_media_with_meta_and_policy, ResolvedMediaWithMeta};
+use crate::platform::{
+    DesktopPlatform, DownloadPlatform, MuxKind, PublishRequest, PublishedOutput,
+};
 use crate::repo::DownloadRepo;
 use flate2::read::DeflateDecoder;
 use futures_util::StreamExt;
@@ -51,7 +51,6 @@ use uuid::Uuid;
 
 const SUB_CHUNK_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB bounded sub-chunks (Akamai compatible)
 const MAX_SUB_CHUNK_ATTEMPTS: u32 = 3;
-const FFMPEG_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const ASSEMBLY_BUF_SIZE: usize = 64 * 1024;
 
 #[cfg(test)]
@@ -99,6 +98,7 @@ pub struct DownloadManager {
     config: Arc<RwLock<AppConfig>>,
     repo: Arc<RwLock<DownloadRepo>>,
     history: Arc<RwLock<DownloadHistory>>,
+    platform: Arc<dyn DownloadPlatform>,
     limiter: Arc<DynamicConcurrency>,
     queue: Arc<RwLock<QueueState>>,
     events_tx: broadcast::Sender<DownloadTaskSnapshot>,
@@ -114,12 +114,31 @@ impl DownloadManager {
         history: Arc<RwLock<DownloadHistory>>,
         max_concurrent: usize,
     ) -> Self {
+        Self::new_with_platform(
+            client,
+            config,
+            repo,
+            history,
+            max_concurrent,
+            Arc::new(DesktopPlatform),
+        )
+    }
+
+    pub fn new_with_platform(
+        client: BiliClient,
+        config: Arc<RwLock<AppConfig>>,
+        repo: Arc<RwLock<DownloadRepo>>,
+        history: Arc<RwLock<DownloadHistory>>,
+        max_concurrent: usize,
+        platform: Arc<dyn DownloadPlatform>,
+    ) -> Self {
         let (events_tx, _) = broadcast::channel(512);
         Self {
             client,
             config,
             repo,
             history,
+            platform,
             limiter: DynamicConcurrency::new(max_concurrent),
             queue: Arc::new(RwLock::new(QueueState::new())),
             events_tx,
@@ -469,6 +488,7 @@ impl DownloadManager {
                     speed_bytes_per_sec: 0,
                     progress: 0.0,
                     output_path: None,
+                    content_uri: None,
                     notice: None,
                     error: Some(DUPLICATE_TASK_MSG.into()),
                 };
@@ -506,6 +526,7 @@ impl DownloadManager {
                     speed_bytes_per_sec: 0,
                     progress: 0.0,
                     output_path: None,
+                    content_uri: None,
                     notice: None,
                     error: None,
                 };
@@ -759,6 +780,7 @@ impl DownloadManager {
                 entry.snapshot.total_bytes = 0;
                 entry.snapshot.progress = 0.0;
                 entry.snapshot.output_path = None;
+                entry.snapshot.content_uri = None;
                 entry.snapshot.notice = None;
             }
             let existing_lease = entry.workspace.clone();
@@ -951,7 +973,7 @@ impl DownloadManager {
                 }
                 return;
             }
-            if let Some(existing_path) = self
+            if let Some((existing_path, existing_uri)) = self
                 .find_existing_downloaded_file(&req.clip, req.qn, frozen.effective_mode, &cfg)
                 .await
             {
@@ -1016,22 +1038,27 @@ impl DownloadManager {
                 *active_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 drop(lease.take());
                 drop(permit.take());
-                self.settle_skipped(&task_id, generation, existing_path)
+                self.settle_skipped(&task_id, generation, existing_path, existing_uri)
                     .await;
                 return;
             }
-            let any_file_still_exists = self
-                .history
-                .read()
-                .await
-                .find_matching(
-                    &req.clip.av_id,
-                    req.clip.page,
-                    req.qn,
-                    cfg.repo_definition_strict_mode,
-                )
-                .iter()
-                .any(|e| Path::new(&e.output_path).is_file());
+            let history_matches = self.history.read().await.find_matching(
+                &req.clip.av_id,
+                req.clip.page,
+                req.qn,
+                cfg.repo_definition_strict_mode,
+            );
+            let mut any_file_still_exists = false;
+            for entry in &history_matches {
+                if self
+                    .platform
+                    .output_exists(entry.output_path.clone(), entry.content_uri.clone())
+                    .await
+                {
+                    any_file_still_exists = true;
+                    break;
+                }
+            }
             if !any_file_still_exists {
                 let _ = self.repo.read().await.remove_record(&record_key);
             }
@@ -1096,12 +1123,10 @@ impl DownloadManager {
                     if cfg.thumb_up_after_download && req.clip.av_id.starts_with("BV") {
                         let _ = self.client.like_video(&req.clip.av_id).await;
                     }
-                    let out_str = committed.output_path.to_string_lossy().to_string();
-                    let file_size = tokio::fs::metadata(&committed.output_path)
-                        .await
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    let _ = self.history.read().await.record(
+                    let out_str = committed.output_path.clone();
+                    let file_size = committed.file_size;
+                    let content_uri = committed.content_uri.clone();
+                    let _ = self.history.read().await.record_with_uri(
                         &req.clip.av_id,
                         req.clip.cid,
                         req.clip.page,
@@ -1111,6 +1136,7 @@ impl DownloadManager {
                         committed.real_qn,
                         &out_str,
                         file_size,
+                        content_uri.clone(),
                     );
                     #[cfg(test)]
                     if let Some(ref counter) = self.test_hooks.side_effect_counter {
@@ -1138,6 +1164,7 @@ impl DownloadManager {
                         generation,
                         committed.real_qn,
                         out_str.clone(),
+                        content_uri,
                         final_notice,
                     )
                     .await;
@@ -1208,15 +1235,7 @@ impl DownloadManager {
                         }
                         return;
                     }
-                    let retryable = !matches!(
-                        e,
-                        BiliError::Ffmpeg(_)
-                            | BiliError::NoSubtitle(_)
-                            | BiliError::Config(_)
-                            | BiliError::UnsupportedInput(_)
-                    ) && !e.to_string().contains("目标文件已存在")
-                        && !e.to_string().contains("无覆盖")
-                        && !e.to_string().contains("零字节");
+                    let retryable = is_retryable_download_error(&e);
                     let err_msg = e.to_string();
                     last_err = Some(err_msg.clone());
                     if retryable && attempt < max_attempts {
@@ -1422,30 +1441,33 @@ impl DownloadManager {
         .await;
 
         let resolved: ResolvedMediaWithMeta = {
+            let stream_policy = self.platform.stream_policy();
             #[cfg(test)]
             if let Some(ref ov) = self.test_hooks.resolve_override {
                 signal.check()?;
                 signal.race(ov(&req.clip, req.qn, format, mode)).await??
             } else {
                 signal
-                    .race(resolve_media_with_meta(
+                    .race(resolve_media_with_meta_and_policy(
                         &self.client,
                         &req.clip,
                         req.qn,
                         format,
                         mode,
+                        &stream_policy,
                     ))
                     .await??
             }
             #[cfg(not(test))]
             {
                 signal
-                    .race(resolve_media_with_meta(
+                    .race(resolve_media_with_meta_and_policy(
                         &self.client,
                         &req.clip,
                         req.qn,
                         format,
                         mode,
+                        &stream_policy,
                     ))
                     .await??
             }
@@ -1478,14 +1500,6 @@ impl DownloadManager {
 
         let save_dir = PathBuf::from(&cfg.save_path);
         tokio::fs::create_dir_all(&save_dir).await?;
-
-        #[cfg(test)]
-        let ffmpeg_timeout = self
-            .test_hooks
-            .ffmpeg_timeout_override
-            .unwrap_or(FFMPEG_DEFAULT_TIMEOUT);
-        #[cfg(not(test))]
-        let ffmpeg_timeout = FFMPEG_DEFAULT_TIMEOUT;
 
         let (mut staging, base, stem, ext, real_qn) = match resolved.media {
             ResolvedMedia::Dash {
@@ -1570,57 +1584,40 @@ impl DownloadManager {
                             .await?;
 
                         signal.check()?;
+                        let mux_label = self.platform.mux_stage_label(MuxKind::VideoAudio);
                         self.update_entry_if_running(task_id, generation, signal, |t| {
                             t.status = TaskStatus::Muxing;
-                            t.stage_label = "FFmpeg 合并音视频".into();
+                            t.stage_label = mux_label.into();
                             t.speed_bytes_per_sec = 0;
                         })
                         .await;
 
+                        let mux_fut = self.platform.mux_video_audio(
+                            cfg.ffmpeg_path.clone(),
+                            video_assembled,
+                            audio_assembled,
+                            staging.path.clone(),
+                            signal.clone(),
+                            Box::new(writers.enter()) as Box<dyn Send + 'static>,
+                        );
                         #[cfg(test)]
-                        if let Some(ref hook) = self.test_hooks.panic_during_mux {
-                            let h = hook.clone();
-                            let ff_guard =
-                                Some(Box::new(writers.enter()) as Box<dyn Send + 'static>);
-                            tokio::select! {
-                                res = mux_video_audio_with_cancel(
-                                    &cfg.ffmpeg_path,
-                                    &video_assembled,
-                                    &audio_assembled,
-                                    &staging.path,
-                                    ffmpeg_timeout,
-                                    signal.wait_cancelled(),
-                                    ff_guard,
-                                ) => {
-                                    res?;
+                        {
+                            if let Some(ref hook) = self.test_hooks.panic_during_mux {
+                                let h = hook.clone();
+                                tokio::select! {
+                                    res = mux_fut => {
+                                        res?;
+                                    }
+                                    _ = h() => {
+                                        panic!("injected executor panic during ffmpeg mux");
+                                    }
                                 }
-                                _ = h() => {
-                                    panic!("injected executor panic during ffmpeg mux");
-                                }
+                            } else {
+                                mux_fut.await?;
                             }
-                        } else {
-                            mux_video_audio_with_cancel(
-                                &cfg.ffmpeg_path,
-                                &video_assembled,
-                                &audio_assembled,
-                                &staging.path,
-                                ffmpeg_timeout,
-                                signal.wait_cancelled(),
-                                Some(Box::new(writers.enter())),
-                            )
-                            .await?;
                         }
                         #[cfg(not(test))]
-                        mux_video_audio_with_cancel(
-                            &cfg.ffmpeg_path,
-                            &video_assembled,
-                            &audio_assembled,
-                            &staging.path,
-                            ffmpeg_timeout,
-                            signal.wait_cancelled(),
-                            Some(Box::new(writers.enter())),
-                        )
-                        .await?;
+                        mux_fut.await?;
                     }
                     (true, false) => {
                         let v_ctx = TransferCtx {
@@ -1637,22 +1634,23 @@ impl DownloadManager {
                             .download_stream_with_fallback(&v_ctx, &video_urls, &video_id, None)
                             .await?;
                         signal.check()?;
+                        let mux_label = self.platform.mux_stage_label(MuxKind::VideoOnly);
                         self.update_entry_if_running(task_id, generation, signal, |t| {
                             t.status = TaskStatus::Muxing;
-                            t.stage_label = "FFmpeg 封装视频".into();
+                            t.stage_label = mux_label.into();
                             t.speed_bytes_per_sec = 0;
                         })
                         .await;
-                        remux_single_with_cancel(
-                            &cfg.ffmpeg_path,
-                            &video_assembled,
-                            &staging.path,
-                            false,
-                            ffmpeg_timeout,
-                            signal.wait_cancelled(),
-                            Some(Box::new(writers.enter())),
-                        )
-                        .await?;
+                        self.platform
+                            .remux_single(
+                                cfg.ffmpeg_path.clone(),
+                                video_assembled,
+                                staging.path.clone(),
+                                false,
+                                signal.clone(),
+                                Box::new(writers.enter()) as Box<dyn Send + 'static>,
+                            )
+                            .await?;
                     }
                     (false, true) => {
                         let a_ctx = TransferCtx {
@@ -1669,22 +1667,23 @@ impl DownloadManager {
                             .download_stream_with_fallback(&a_ctx, &audio_urls, &audio_id, None)
                             .await?;
                         signal.check()?;
+                        let mux_label = self.platform.mux_stage_label(MuxKind::AudioOnly);
                         self.update_entry_if_running(task_id, generation, signal, |t| {
                             t.status = TaskStatus::Muxing;
-                            t.stage_label = "FFmpeg 封装音频".into();
+                            t.stage_label = mux_label.into();
                             t.speed_bytes_per_sec = 0;
                         })
                         .await;
-                        remux_single_with_cancel(
-                            &cfg.ffmpeg_path,
-                            &audio_assembled,
-                            &staging.path,
-                            true,
-                            ffmpeg_timeout,
-                            signal.wait_cancelled(),
-                            Some(Box::new(writers.enter())),
-                        )
-                        .await?;
+                        self.platform
+                            .remux_single(
+                                cfg.ffmpeg_path.clone(),
+                                audio_assembled,
+                                staging.path.clone(),
+                                true,
+                                signal.clone(),
+                                Box::new(writers.enter()) as Box<dyn Send + 'static>,
+                            )
+                            .await?;
                     }
                     (false, false) => {
                         staging.remove_now();
@@ -1773,21 +1772,22 @@ impl DownloadManager {
                         assembled_segs.push(seg_assembled);
                     }
                     signal.check()?;
+                    let mux_label = self.platform.mux_stage_label(MuxKind::ConcatSegments);
                     self.update_entry_if_running(task_id, generation, signal, |t| {
                         t.status = TaskStatus::Muxing;
-                        t.stage_label = "合并分段视频".into();
+                        t.stage_label = mux_label.into();
                         t.speed_bytes_per_sec = 0;
                     })
                     .await;
-                    concat_segments_with_cancel(
-                        &cfg.ffmpeg_path,
-                        &assembled_segs,
-                        &staging.path,
-                        ffmpeg_timeout,
-                        signal.wait_cancelled(),
-                        Some(Box::new(writers.enter())),
-                    )
-                    .await?;
+                    self.platform
+                        .concat_segments(
+                            cfg.ffmpeg_path.clone(),
+                            assembled_segs,
+                            staging.path.clone(),
+                            signal.clone(),
+                            Box::new(writers.enter()) as Box<dyn Send + 'static>,
+                        )
+                        .await?;
                 }
                 (staging, base, stem, extension, real_qn)
             }
@@ -1912,6 +1912,11 @@ impl DownloadManager {
             });
         }
 
+        if let Some(label) = self.platform.publish_stage_label() {
+            self.update_committing_stage(task_id, generation, signal, label)
+                .await;
+        }
+
         #[cfg(test)]
         if let Some(ref notify) = self.test_hooks.commit_entered_notify {
             notify.notify_one();
@@ -1921,16 +1926,24 @@ impl DownloadManager {
             hook().await;
         }
 
-        // Non-overwriting atomic commit (`hard_link` -> remove staging link).
-        let final_path = commit_with_candidates(
-            &mut staging,
-            &base,
-            &stem,
-            &ext,
-            cfg.auto_number_when_exists,
-            #[cfg(test)]
-            self.test_hooks.inject_install_error.as_deref(),
-        )?;
+        // Publish the finished staging file through the platform abstraction.
+        // Desktop uses non-overwriting atomic hard-link commit; Android may export
+        // to MediaStore while `StagingFile` Drop cleans up the private staging file.
+        let published: PublishedOutput = self
+            .platform
+            .publish_output(
+                PublishRequest {
+                    staging_path: staging.path.clone(),
+                    target_base_dir: base.clone(),
+                    stem: stem.clone(),
+                    extension: ext.clone(),
+                    auto_number_when_exists: cfg.auto_number_when_exists,
+                    is_sidecar: false,
+                },
+                signal.clone(),
+            )
+            .await?;
+        drop(staging);
 
         // Sidecars also stage exclusively and commit without overwrite; failures never roll back main media.
         let sidecar_notice = if req.qn != 800
@@ -1938,14 +1951,22 @@ impl DownloadManager {
             && !req.clip.av_id.starts_with("cv")
             && !req.clip.av_id.starts_with("opus")
         {
-            self.download_sidecars_no_overwrite(&req.clip, &final_path, req)
-                .await
+            self.download_sidecars_no_overwrite(
+                &req.clip,
+                &published.output_path,
+                &base,
+                req,
+                signal,
+            )
+            .await
         } else {
             None
         };
 
         Ok(CommittedOutcome {
-            output_path: final_path,
+            output_path: published.output_path,
+            file_size: published.file_size,
+            content_uri: published.content_uri,
             real_qn,
             sidecar_notice,
         })
@@ -1954,27 +1975,35 @@ impl DownloadManager {
     async fn download_sidecars_no_overwrite(
         &self,
         clip: &ClipInfo,
-        video_output: &Path,
+        video_output: &str,
+        staging_base: &Path,
         req: &DownloadRequest,
+        signal: &TaskSignal,
     ) -> Option<String> {
         let mut warnings = Vec::new();
-        let parent = video_output.parent().unwrap_or_else(|| Path::new("."));
+        let video_path = Path::new(video_output);
+        let parent = video_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = video_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video")
+            .to_string();
 
         if req.download_danmaku && clip.cid > 0 {
             let url = format!("https://api.bilibili.com/x/v1/dm/list.so?oid={}", clip.cid);
-            let ass_path = video_output.with_extension("ass");
-            if let Ok(mut staging) = StagingFile::create_exclusive(parent, ".ass") {
+            if let Ok(staging) = StagingFile::create_exclusive(staging_base, ".ass") {
                 if self
                     .download_danmaku_to_ass(&url, &staging.path)
                     .await
                     .is_ok()
                 {
-                    if let Err(e) = commit_exact_no_overwrite(
-                        &mut staging,
-                        &ass_path,
-                        #[cfg(test)]
-                        None,
-                    ) {
+                    if let Err(e) = self
+                        .publish_sidecar(&staging, parent, &stem, ".ass", signal)
+                        .await
+                    {
                         warnings.push(format!("弹幕未写入: {e}"));
                     }
                 }
@@ -1988,21 +2017,17 @@ impl DownloadManager {
                 .await
                 .map(ResolvedMediaWithMeta::plain)
             {
-                let stem = video_output.with_extension("");
                 let ext = format!(".{lang}.srt");
-                let srt_path = PathBuf::from(format!("{}{ext}", stem.to_string_lossy()));
-                if let Ok(mut staging) = StagingFile::create_exclusive(parent, &ext) {
+                if let Ok(staging) = StagingFile::create_exclusive(staging_base, &ext) {
                     if self
                         .download_subtitle_to_srt(&url, &staging.path)
                         .await
                         .is_ok()
                     {
-                        if let Err(e) = commit_exact_no_overwrite(
-                            &mut staging,
-                            &srt_path,
-                            #[cfg(test)]
-                            None,
-                        ) {
+                        if let Err(e) = self
+                            .publish_sidecar(&staging, parent, &stem, &ext, signal)
+                            .await
+                        {
                             warnings.push(format!("字幕未写入: {e}"));
                         }
                     }
@@ -2010,19 +2035,16 @@ impl DownloadManager {
             }
         }
         if req.download_cover && !clip.pic_preview.is_empty() {
-            let cover_path = video_output.with_extension("jpg");
-            if let Ok(mut staging) = StagingFile::create_exclusive(parent, ".jpg") {
+            if let Ok(staging) = StagingFile::create_exclusive(staging_base, ".jpg") {
                 if self
                     .download_raw_bytes_to_file(&clip.pic_preview, &clip.av_id, &staging.path)
                     .await
                     .is_ok()
                 {
-                    if let Err(e) = commit_exact_no_overwrite(
-                        &mut staging,
-                        &cover_path,
-                        #[cfg(test)]
-                        None,
-                    ) {
+                    if let Err(e) = self
+                        .publish_sidecar(&staging, parent, &stem, ".jpg", signal)
+                        .await
+                    {
                         warnings.push(format!("封面未写入: {e}"));
                     }
                 }
@@ -2034,6 +2056,30 @@ impl DownloadManager {
         } else {
             Some(warnings.join("；"))
         }
+    }
+
+    async fn publish_sidecar(
+        &self,
+        staging: &StagingFile,
+        target_base_dir: &Path,
+        stem: &str,
+        extension: &str,
+        signal: &TaskSignal,
+    ) -> Result<()> {
+        self.platform
+            .publish_output(
+                PublishRequest {
+                    staging_path: staging.path.clone(),
+                    target_base_dir: target_base_dir.to_path_buf(),
+                    stem: stem.to_string(),
+                    extension: extension.to_string(),
+                    auto_number_when_exists: false,
+                    is_sidecar: true,
+                },
+                signal.clone(),
+            )
+            .await
+            .map(|_| ())
     }
 
     async fn fetch_subtitle_srt(&self, url: &str) -> Result<String> {
@@ -3818,7 +3864,7 @@ impl DownloadManager {
         qn: u32,
         mode: DownloadMode,
         cfg: &AppConfig,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<String>)> {
         let matches = self.history.read().await.find_matching(
             &clip.av_id,
             clip.page,
@@ -3828,10 +3874,13 @@ impl DownloadManager {
         if !matches.is_empty() {
             for entry in &matches {
                 let p = Path::new(&entry.output_path);
-                if p.is_file()
-                    && path_matches_download_mode(p, clip, mode, &cfg.suffix_for_audio_only)
+                if path_matches_download_mode(p, clip, mode, &cfg.suffix_for_audio_only)
+                    && self
+                        .platform
+                        .output_exists(entry.output_path.clone(), entry.content_uri.clone())
+                        .await
                 {
-                    return Some(entry.output_path.clone());
+                    return Some((entry.output_path.clone(), entry.content_uri.clone()));
                 }
             }
             return None;
@@ -3849,8 +3898,13 @@ impl DownloadManager {
             };
         for ext in candidate_exts {
             let candidate = resolve_output_path(&save_dir, &rel, ext, false);
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().to_string());
+            let candidate_str = candidate.to_string_lossy().to_string();
+            if self
+                .platform
+                .output_exists(candidate_str.clone(), None)
+                .await
+            {
+                return Some((candidate_str, None));
             }
         }
         None
@@ -3894,6 +3948,29 @@ impl DownloadManager {
         let snap = entry.snapshot.clone();
         QueueState::emit(&self.events_tx, &snap);
         true
+    }
+
+    async fn update_committing_stage(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        signal: &TaskSignal,
+        label: &'static str,
+    ) {
+        if task_id.is_empty() {
+            return;
+        }
+        let mut q = self.queue.write().await;
+        if let Some(entry) = q.entries.get_mut(task_id) {
+            if entry.generation == generation
+                && entry.phase == TaskPhase::Committing
+                && entry.control.signal.same_instance(signal)
+            {
+                entry.snapshot.stage_label = label.into();
+                let snap = entry.snapshot.clone();
+                QueueState::emit(&self.events_tx, &snap);
+            }
+        }
     }
 
     async fn update_progress_if_running<F>(
@@ -3947,7 +4024,13 @@ impl DownloadManager {
         }
     }
 
-    async fn settle_skipped(&self, task_id: &str, generation: Generation, existing_path: String) {
+    async fn settle_skipped(
+        &self,
+        task_id: &str,
+        generation: Generation,
+        existing_path: String,
+        content_uri: Option<String>,
+    ) {
         let mut q = self.queue.write().await;
         if let Some(entry) = q.entries.get_mut(task_id) {
             if entry.generation == generation && entry.phase == TaskPhase::Committing {
@@ -3957,6 +4040,7 @@ impl DownloadManager {
                 entry.snapshot.status = TaskStatus::Skipped;
                 entry.snapshot.stage_label = "本地文件已存在，已跳过".into();
                 entry.snapshot.output_path = Some(existing_path);
+                entry.snapshot.content_uri = content_uri;
                 entry.snapshot.progress = 1.0;
                 entry.snapshot.speed_bytes_per_sec = 0;
                 let snap = entry.snapshot.clone();
@@ -3974,6 +4058,7 @@ impl DownloadManager {
         generation: Generation,
         real_qn: u32,
         output_path: String,
+        content_uri: Option<String>,
         sidecar_notice: Option<String>,
     ) {
         let mut q = self.queue.write().await;
@@ -3988,6 +4073,7 @@ impl DownloadManager {
                 entry.snapshot.progress = 1.0;
                 entry.snapshot.speed_bytes_per_sec = 0;
                 entry.snapshot.output_path = Some(output_path);
+                entry.snapshot.content_uri = content_uri;
                 entry.snapshot.error = None;
                 if let Some(sn) = sidecar_notice {
                     entry.snapshot.notice = match entry.snapshot.notice.take() {
@@ -4311,7 +4397,9 @@ struct TransferCtx<'a> {
 }
 
 struct CommittedOutcome {
-    output_path: PathBuf,
+    output_path: String,
+    file_size: u64,
+    content_uri: Option<String>,
     real_qn: u32,
     sidecar_notice: Option<String>,
 }
@@ -4781,11 +4869,34 @@ fn finish_result(snap: DownloadTaskSnapshot) -> Result<DownloadTaskSnapshot> {
     }
 }
 
+/// Explicit non-retryable errors (FFmpeg/native mux failures, overwrite refusals,
+/// zero-byte outputs, etc.) must fail fast instead of burning retry attempts.
+fn is_retryable_download_error(err: &BiliError) -> bool {
+    if matches!(
+        err,
+        BiliError::Ffmpeg(_)
+            | BiliError::NoSubtitle(_)
+            | BiliError::Config(_)
+            | BiliError::UnsupportedInput(_)
+    ) {
+        return false;
+    }
+    let msg = err.to_string();
+    !(msg.contains("目标文件已存在")
+        || msg.contains("已拒绝覆盖")
+        || msg.contains("无覆盖")
+        || msg.contains("零字节"))
+}
+
 #[cfg(test)]
 mod p0_whitebox_tests {
     use super::*;
     use crate::model::{ClipInfo, DownloadMode, DownloadRequest, TaskStatus};
     use crate::parsers::StreamTrackMeta;
+    use crate::platform::{
+        BoxFuture, DesktopPlatform, DownloadPlatform, MuxKind, PublishRequest, PublishedOutput,
+        StreamPolicy,
+    };
     use std::collections::BTreeMap;
     use std::sync::{Mutex, OnceLock};
     use tokio::net::TcpListener;
@@ -4818,10 +4929,236 @@ mod p0_whitebox_tests {
             .collect()
     }
 
+    /// Test-only desktop platform wrapper preserving the historical ffmpeg timeout hook.
+    struct TimeoutDesktopPlatform(Duration);
+
+    impl DownloadPlatform for TimeoutDesktopPlatform {
+        fn stream_policy(&self) -> StreamPolicy {
+            DesktopPlatform.stream_policy()
+        }
+
+        fn mux_stage_label(&self, kind: MuxKind) -> &'static str {
+            DesktopPlatform.mux_stage_label(kind)
+        }
+
+        fn publish_stage_label(&self) -> Option<&'static str> {
+            DesktopPlatform.publish_stage_label()
+        }
+
+        fn mux_video_audio(
+            &self,
+            ffmpeg_path: String,
+            video_path: PathBuf,
+            audio_path: PathBuf,
+            output_path: PathBuf,
+            signal: TaskSignal,
+            on_drop_guard: Box<dyn Send + 'static>,
+        ) -> BoxFuture<'static, Result<()>> {
+            let timeout = self.0;
+            Box::pin(async move {
+                crate::ffmpeg::mux_video_audio_with_cancel(
+                    &ffmpeg_path,
+                    &video_path,
+                    &audio_path,
+                    &output_path,
+                    timeout,
+                    signal.wait_cancelled(),
+                    Some(on_drop_guard),
+                )
+                .await
+            })
+        }
+
+        fn remux_single(
+            &self,
+            ffmpeg_path: String,
+            input_path: PathBuf,
+            output_path: PathBuf,
+            audio_only: bool,
+            signal: TaskSignal,
+            on_drop_guard: Box<dyn Send + 'static>,
+        ) -> BoxFuture<'static, Result<()>> {
+            let timeout = self.0;
+            Box::pin(async move {
+                crate::ffmpeg::remux_single_with_cancel(
+                    &ffmpeg_path,
+                    &input_path,
+                    &output_path,
+                    audio_only,
+                    timeout,
+                    signal.wait_cancelled(),
+                    Some(on_drop_guard),
+                )
+                .await
+            })
+        }
+
+        fn concat_segments(
+            &self,
+            ffmpeg_path: String,
+            segment_paths: Vec<PathBuf>,
+            output_path: PathBuf,
+            signal: TaskSignal,
+            on_drop_guard: Box<dyn Send + 'static>,
+        ) -> BoxFuture<'static, Result<()>> {
+            let timeout = self.0;
+            Box::pin(async move {
+                crate::ffmpeg::concat_segments_with_cancel(
+                    &ffmpeg_path,
+                    &segment_paths,
+                    &output_path,
+                    timeout,
+                    signal.wait_cancelled(),
+                    Some(on_drop_guard),
+                )
+                .await
+            })
+        }
+
+        fn publish_output(
+            &self,
+            req: PublishRequest,
+            signal: TaskSignal,
+        ) -> BoxFuture<'static, Result<PublishedOutput>> {
+            Box::pin(async move { DesktopPlatform.publish_output(req, signal).await })
+        }
+
+        fn output_exists(
+            &self,
+            output_path: String,
+            content_uri: Option<String>,
+        ) -> BoxFuture<'static, bool> {
+            Box::pin(async move {
+                DesktopPlatform
+                    .output_exists(output_path, content_uri)
+                    .await
+            })
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MockPlatformState {
+        existing_uris: Arc<Mutex<std::collections::HashSet<String>>>,
+        publish_count: Arc<AtomicU64>,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockPlatform {
+        state: MockPlatformState,
+    }
+
+    impl DownloadPlatform for MockPlatform {
+        fn stream_policy(&self) -> StreamPolicy {
+            StreamPolicy::android_media_muxer()
+        }
+
+        fn publish_stage_label(&self) -> Option<&'static str> {
+            Some("正在导出到 Download/BilibiliDown")
+        }
+
+        fn mux_video_audio(
+            &self,
+            _ffmpeg_path: String,
+            _video_path: PathBuf,
+            _audio_path: PathBuf,
+            _output_path: PathBuf,
+            _signal: TaskSignal,
+            _on_drop_guard: Box<dyn Send + 'static>,
+        ) -> BoxFuture<'static, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn remux_single(
+            &self,
+            _ffmpeg_path: String,
+            _input_path: PathBuf,
+            _output_path: PathBuf,
+            _audio_only: bool,
+            _signal: TaskSignal,
+            _on_drop_guard: Box<dyn Send + 'static>,
+        ) -> BoxFuture<'static, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn concat_segments(
+            &self,
+            _ffmpeg_path: String,
+            _segment_paths: Vec<PathBuf>,
+            _output_path: PathBuf,
+            _signal: TaskSignal,
+            _on_drop_guard: Box<dyn Send + 'static>,
+        ) -> BoxFuture<'static, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn publish_output(
+            &self,
+            req: PublishRequest,
+            _signal: TaskSignal,
+        ) -> BoxFuture<'static, Result<PublishedOutput>> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                let bytes = std::fs::read(&req.staging_path).unwrap_or_default();
+                let seq = state.publish_count.fetch_add(1, Ordering::SeqCst) + 1;
+                let ext = if req.extension.is_empty() || req.extension.starts_with('.') {
+                    req.extension.clone()
+                } else {
+                    format!(".{}", req.extension)
+                };
+                let display_name = format!("{}{}", req.stem, ext);
+                let output_path = format!("Download/BilibiliDown/{display_name}");
+                let uri = format!("content://media/external/downloads/{seq}");
+                state
+                    .existing_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(uri.clone());
+                Ok(PublishedOutput {
+                    output_path,
+                    file_size: bytes.len() as u64,
+                    content_uri: Some(uri),
+                    display_name: Some(display_name),
+                })
+            })
+        }
+
+        fn output_exists(
+            &self,
+            output_path: String,
+            content_uri: Option<String>,
+        ) -> BoxFuture<'static, bool> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                if let Some(uri) = content_uri {
+                    state
+                        .existing_uris
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&uri)
+                } else {
+                    Path::new(&output_path).is_file()
+                }
+            })
+        }
+    }
+
     async fn make_manager(
         dir: &Path,
         max_concurrent: usize,
         hooks: TestHooks,
+    ) -> (DownloadManager, Arc<RwLock<AppConfig>>) {
+        let platform: Arc<dyn DownloadPlatform> = match hooks.ffmpeg_timeout_override {
+            Some(timeout) => Arc::new(TimeoutDesktopPlatform(timeout)),
+            None => Arc::new(DesktopPlatform),
+        };
+        make_manager_with_platform(dir, max_concurrent, hooks, platform).await
+    }
+
+    async fn make_manager_with_platform(
+        dir: &Path,
+        max_concurrent: usize,
+        hooks: TestHooks,
+        platform: Arc<dyn DownloadPlatform>,
     ) -> (DownloadManager, Arc<RwLock<AppConfig>>) {
         seed_fp(dir);
         let cfg = AppConfig {
@@ -4842,8 +5179,15 @@ mod p0_whitebox_tests {
         let history = Arc::new(RwLock::new(
             DownloadHistory::open(dir.join("history.json")).unwrap(),
         ));
-        let mgr = DownloadManager::new(client, cfg_arc.clone(), repo, history, max_concurrent)
-            .with_test_hooks(hooks);
+        let mgr = DownloadManager::new_with_platform(
+            client,
+            cfg_arc.clone(),
+            repo,
+            history,
+            max_concurrent,
+            platform,
+        )
+        .with_test_hooks(hooks);
         (mgr, cfg_arc)
     }
 
@@ -5145,6 +5489,7 @@ fn main() {
                 speed_bytes_per_sec: 0,
                 progress: 0.0,
                 output_path: None,
+                content_uri: None,
                 notice: None,
                 error: None,
             };
@@ -5318,7 +5663,7 @@ fn main() {
                 Some("stale".into()),
             )
             .await;
-            mgr.settle_completed(&tid, old_gen, 16, "stale.mp4".into(), None)
+            mgr.settle_completed(&tid, old_gen, 16, "stale.mp4".into(), None, None)
                 .await;
 
             // Check no stale event was broadcast
@@ -5621,6 +5966,7 @@ fn main() {
                     speed_bytes_per_sec: 0,
                     progress: 0.1,
                     output_path: None,
+                    content_uri: None,
                     notice: None,
                     error: None,
                 },
@@ -7223,6 +7569,7 @@ fn main() {
             speed_bytes_per_sec: 0,
             progress: 0.1,
             output_path: None,
+            content_uri: None,
             notice: None,
             error: None,
         };
@@ -7383,6 +7730,7 @@ fn main() {
                 speed_bytes_per_sec: 0,
                 progress: 0.0,
                 output_path: None,
+                content_uri: None,
                 notice: None,
                 error: None,
             };
@@ -7530,6 +7878,7 @@ fn main() {
             speed_bytes_per_sec: 0,
             progress: 0.0,
             output_path: None,
+            content_uri: None,
             notice: None,
             error: None,
         };
@@ -8132,5 +8481,112 @@ fn main() {
             srv.abort();
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn platform_mock_records_content_uri_and_repo_dedup_uses_output_exists() {
+        let dir = mk_temp_dir("platform_mock");
+        let (srv, srv_handle) = spawn_simple_data_server(
+            Arc::new(b"ANDROID-EXPORTED-BYTES".to_vec()),
+            Some("\"mock-export\""),
+            0,
+        )
+        .await;
+
+        let platform = Arc::new(MockPlatform::default());
+        let (mgr, cfg_arc) =
+            make_manager_with_platform(&dir, 2, TestHooks::default(), platform.clone()).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.use_repo = true;
+            c.save_to_repo = true;
+            c.name_format = "MockItem".into();
+        }
+
+        let clip = sample_clip("opusMock", 7, "MockItem", &format!("{srv}/cover.jpg"));
+        let req = sample_req(clip.clone(), 80, DownloadMode::All);
+
+        // 1) First download exports via MockPlatform and records content_uri.
+        let done = mgr.download_and_wait(req.clone()).await.unwrap();
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(
+            done.output_path.as_deref(),
+            Some("Download/BilibiliDown/MockItem.jpg")
+        );
+        let uri1 = done
+            .content_uri
+            .clone()
+            .expect("snapshot must keep content_uri");
+        assert_eq!(uri1, "content://media/external/downloads/1");
+        assert_eq!(platform.state.publish_count.load(Ordering::SeqCst), 1);
+
+        let history_entries = mgr.history.read().await.list(None);
+        assert_eq!(history_entries.len(), 1);
+        assert_eq!(
+            history_entries[0].output_path,
+            "Download/BilibiliDown/MockItem.jpg"
+        );
+        assert_eq!(
+            history_entries[0].content_uri.as_deref(),
+            Some(uri1.as_str())
+        );
+        assert_eq!(
+            history_entries[0].file_size,
+            b"ANDROID-EXPORTED-BYTES".len() as u64
+        );
+
+        // MockPlatform did NOT delete the private staging file; StagingFile::Drop must.
+        let save_root = dir.join("downloads");
+        let leftover_staging: Vec<_> = std::fs::read_dir(&save_root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file() && e.file_name().to_string_lossy().starts_with(".bili-"))
+            .collect();
+        assert!(
+            leftover_staging.is_empty(),
+            "private staging files must be removed on Drop: {leftover_staging:?}"
+        );
+
+        // 2) Repo already has record and MediaStore URI exists -> skip without re-export.
+        let skipped = mgr.download_and_wait(req.clone()).await.unwrap();
+        assert_eq!(skipped.status, TaskStatus::Skipped);
+        assert_eq!(
+            skipped.output_path.as_deref(),
+            Some("Download/BilibiliDown/MockItem.jpg")
+        );
+        assert_eq!(skipped.content_uri.as_deref(), Some(uri1.as_str()));
+        assert_eq!(
+            platform.state.publish_count.load(Ordering::SeqCst),
+            1,
+            "skip must not export again"
+        );
+
+        // 3) Simulate MediaStore file deletion: output_exists now false -> repo record
+        //    removed and the file is downloaded/exported again.
+        platform
+            .state
+            .existing_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let redownloaded = mgr.download_and_wait(req).await.unwrap();
+        assert_eq!(redownloaded.status, TaskStatus::Completed);
+        let uri2 = redownloaded
+            .content_uri
+            .clone()
+            .expect("redownload must keep content_uri");
+        assert_ne!(uri2, uri1);
+        assert_eq!(platform.state.publish_count.load(Ordering::SeqCst), 2);
+        let rec = DownloadRepo::make_record("opusMock", 80, 1);
+        assert!(
+            mgr.repo.read().await.contains(&rec),
+            "repo record must be restored after successful re-download"
+        );
+        let history_after = mgr.history.read().await.list(None);
+        assert_eq!(history_after.len(), 2);
+        assert_eq!(history_after[0].content_uri.as_deref(), Some(uri2.as_str()));
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

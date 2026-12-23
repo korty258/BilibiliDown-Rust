@@ -409,6 +409,12 @@ body {
   margin-bottom: 8px;
 }
 
+.task-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .task-title {
   font-size: 14px;
   font-weight: 600;
@@ -445,6 +451,17 @@ body {
   justify-content: space-between;
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.history-meta-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-meta-info {
+  flex-shrink: 0;
+  margin-left: 12px;
 }
 
 .status-pill {

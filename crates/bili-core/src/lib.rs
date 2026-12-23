@@ -13,6 +13,7 @@ pub mod model;
 pub mod naming;
 pub mod notifier;
 pub mod parsers;
+pub mod platform;
 pub mod repo;
 pub mod wbi;
 
@@ -26,6 +27,7 @@ use crate::model::{
     CookieRefreshResult, DownloadMode, DownloadRequest, DownloadTaskSnapshot, QrLoginSession,
     QrPollStatus, UserInfo, VideoInfo,
 };
+use crate::platform::{DesktopPlatform, DownloadPlatform};
 use crate::repo::DownloadRepo;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,7 +52,21 @@ impl BiliEngine {
         config_dir: impl AsRef<Path>,
         default_save_dir: Option<&Path>,
     ) -> Result<Self> {
-        let cfg = AppConfig::load_or_default_with_save_dir(config_dir, default_save_dir)?;
+        Self::init_with_platform(
+            config_dir.as_ref().to_path_buf(),
+            default_save_dir.map(Path::to_path_buf),
+            Arc::new(DesktopPlatform),
+        )
+        .await
+    }
+
+    pub async fn init_with_platform(
+        config_dir: PathBuf,
+        default_save_dir: Option<PathBuf>,
+        platform: Arc<dyn DownloadPlatform>,
+    ) -> Result<Self> {
+        let cfg =
+            AppConfig::load_or_default_with_save_dir(&config_dir, default_save_dir.as_deref())?;
         let max_concurrent = cfg.max_concurrent_downloads;
         let repo_path = cfg.repo_file_path();
         let history_path = cfg.history_file_path();
@@ -62,12 +78,13 @@ impl BiliEngine {
 
         let repo = Arc::new(RwLock::new(DownloadRepo::open(repo_path, strict)?));
         let history = Arc::new(RwLock::new(DownloadHistory::open(history_path)?));
-        let downloads = DownloadManager::new(
+        let downloads = DownloadManager::new_with_platform(
             client.clone(),
             config_arc.clone(),
             repo.clone(),
             history.clone(),
             max_concurrent,
+            platform,
         );
 
         Ok(Self {

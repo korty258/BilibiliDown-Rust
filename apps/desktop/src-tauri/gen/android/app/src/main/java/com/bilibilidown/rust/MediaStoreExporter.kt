@@ -1,0 +1,295 @@
+package com.bilibilidown.rust
+
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.MediaStore
+import java.io.File
+import java.io.FileInputStream
+import java.io.OutputStream
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
+const val TARGET_SUBDIR = "Download/BilibiliDown"
+
+data class ExportResult(
+    val contentUri: String,
+    val displayName: String,
+    val visiblePath: String,
+    val sizeBytes: Long
+)
+
+/**
+ * Android 12+ MediaStore.Downloads export and content:// verification helper.
+ */
+class MediaStoreExporter(private val context: Context) {
+    companion object {
+        const val TARGET_SUBDIR = "Download/BilibiliDown"
+        private const val TARGET_SUBDIR_WITH_SLASH = "Download/BilibiliDown/"
+        private const val COPY_BUFFER_SIZE = 128 * 1024
+        private const val MAX_ATTEMPT = 104
+    }
+
+    fun exportToDownloads(
+        source: File,
+        rawStem: String,
+        rawExt: String,
+        mimeType: String,
+        autoNumber: Boolean,
+        cancel: AtomicBoolean
+    ): ExportResult {
+        if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+        if (!source.isFile || !source.exists()) {
+            throw MediaBridgeException("INVALID_INPUT", "源文件不存在: ${source.path}")
+        }
+        if (source.length() <= 0L) {
+            throw MediaBridgeException("INVALID_INPUT", "源文件为空: ${source.path}")
+        }
+
+        val stem = MediaFileNaming.sanitizeStem(rawStem)
+        val ext = MediaFileNaming.normalizeExtension(rawExt)
+        val resolvedMimeType = mimeType.trim().ifEmpty { MediaFileNaming.inferMimeType(ext) }
+
+        val nowMs = System.currentTimeMillis()
+        val fallbackSuffix = UUID.randomUUID().toString()
+        val displayName = if (!autoNumber) {
+            if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+            val candidate = MediaFileNaming.candidateDisplayName(stem, ext, 0, nowMs, fallbackSuffix)
+            if (existsDisplayName(candidate)) {
+                throw MediaBridgeException("TARGET_EXISTS", "目标文件已存在")
+            }
+            candidate
+        } else {
+            var selected: String? = null
+            for (attempt in 0..MAX_ATTEMPT) {
+                if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+                val suffix = if (attempt >= 101) UUID.randomUUID().toString() else fallbackSuffix
+                val candidate = MediaFileNaming.candidateDisplayName(stem, ext, attempt, nowMs, suffix)
+                if (!existsDisplayName(candidate)) {
+                    selected = candidate
+                    break
+                }
+            }
+            selected ?: throw MediaBridgeException("TARGET_EXISTS", "无法生成可用的目标文件名")
+        }
+
+        val resolver = context.contentResolver
+        var createdUri: Uri? = null
+        var published = false
+        var stream: OutputStream? = null
+        try {
+            if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, resolvedMimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, TARGET_SUBDIR)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val inserted = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw MediaBridgeException("EXPORT_FAILED", "无法在下载目录创建文件")
+            createdUri = inserted
+
+            if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+            val output = resolver.openOutputStream(inserted, "w")
+                ?: throw MediaBridgeException("EXPORT_FAILED", "无法打开目标文件写入流")
+            stream = output
+
+            FileInputStream(source).use { input ->
+                val buffer = ByteArray(COPY_BUFFER_SIZE)
+                while (true) {
+                    if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read > 0) {
+                        if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+                        output.write(buffer, 0, read)
+                    }
+                }
+            }
+            output.flush()
+            output.close()
+            stream = null
+
+            if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+            val publishValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            val updated = resolver.update(inserted, publishValues, null, null)
+            if (updated <= 0) {
+                throw MediaBridgeException("EXPORT_FAILED", "发布导出文件失败")
+            }
+            published = true
+
+            val (actualName, actualSize) = readBackExport(inserted, displayName, source.length())
+            return ExportResult(
+                contentUri = inserted.toString(),
+                displayName = actualName,
+                visiblePath = "$TARGET_SUBDIR/$actualName",
+                sizeBytes = actualSize
+            )
+        } catch (e: Exception) {
+            runCatching { stream?.close() }
+            stream = null
+            val pendingUri = createdUri
+            if (!published && pendingUri != null) {
+                runCatching { resolver.delete(pendingUri, null, null) }
+            }
+            throw when (e) {
+                is MediaBridgeException -> e
+                else -> MediaBridgeException(
+                    "EXPORT_FAILED",
+                    "导出失败: ${e.message ?: e.javaClass.simpleName}",
+                    e
+                )
+            }
+        } finally {
+            runCatching { stream?.close() }
+        }
+    }
+
+    /**
+     * Returns (exists, sizeBytes). Rejects pending/invisible rows and verifies the underlying
+     * file is actually readable so externally deleted ghost entries are reported as missing.
+     */
+    fun mediaExists(contentUri: String): Pair<Boolean, Long> {
+        val trimmedUri = contentUri.trim()
+        if (!trimmedUri.startsWith("content://")) return false to 0L
+        val uri = runCatching { Uri.parse(trimmedUri) }.getOrNull() ?: return false to 0L
+        val resolver = context.contentResolver
+        return try {
+            val projection = arrayOf(
+                MediaStore.MediaColumns.IS_PENDING,
+                MediaStore.MediaColumns.SIZE
+            )
+            var rowFound = false
+            var isPending = false
+            var queriedSize = -1L
+            resolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    rowFound = true
+                    val pendingIndex = cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                    if (pendingIndex >= 0 && !cursor.isNull(pendingIndex)) {
+                        isPending = cursor.getInt(pendingIndex) != 0
+                    }
+                    val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                        queriedSize = cursor.getLong(sizeIndex)
+                    }
+                }
+            }
+            if (!rowFound || isPending) {
+                false to 0L
+            } else {
+                val descriptor = runCatching { resolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
+                    ?: return false to 0L
+                var realSize = -1L
+                descriptor.use { afd ->
+                    val length = afd.length
+                    val statSize = runCatching { afd.parcelFileDescriptor.statSize }.getOrDefault(-1L)
+                    realSize = when {
+                        length > 0L -> length
+                        statSize > 0L -> statSize
+                        else -> -1L
+                    }
+                }
+                val effectiveSize = if (realSize > 0L) realSize else queriedSize
+                if (effectiveSize > 0L) true to effectiveSize else false to 0L
+            }
+        } catch (e: Exception) {
+            false to 0L
+        }
+    }
+
+    fun openMedia(activity: Activity, contentUri: String, mimeType: String?) {
+        val trimmedUri = contentUri.trim()
+        if (!trimmedUri.startsWith("content://")) {
+            throw MediaBridgeException("OPEN_FAILED", "无效的媒体地址")
+        }
+        val uri = runCatching { Uri.parse(trimmedUri) }.getOrElse {
+            throw MediaBridgeException("OPEN_FAILED", "无效的媒体地址", it)
+        }
+        val resolvedMime = mimeType?.trim()?.takeIf { it.isNotEmpty() }
+            ?: runCatching { context.contentResolver.getType(uri) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+            ?: MediaFileNaming.inferMimeType(trimmedUri.substringAfterLast('.', ""))
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, resolvedMime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            activity.startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            throw MediaBridgeException("OPEN_FAILED", "未找到可打开该文件的应用")
+        } catch (e: Exception) {
+            throw MediaBridgeException(
+                "OPEN_FAILED",
+                "打开媒体文件失败: ${e.message ?: e.javaClass.simpleName}",
+                e
+            )
+        }
+    }
+
+    private fun existsDisplayName(displayName: String): Boolean {
+        val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND (" +
+            "${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR " +
+            "${MediaStore.MediaColumns.RELATIVE_PATH} = ?)"
+        val selectionArgs = arrayOf(displayName, TARGET_SUBDIR_WITH_SLASH, TARGET_SUBDIR)
+        return context.contentResolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.MediaColumns._ID),
+            selection,
+            selectionArgs,
+            null
+        )?.use { cursor -> cursor.moveToFirst() } ?: false
+    }
+
+    private fun readBackExport(
+        uri: Uri,
+        fallbackName: String,
+        fallbackSize: Long
+    ): Pair<String, Long> {
+        var actualName = fallbackName
+        var actualSize = -1L
+        try {
+            val projection = arrayOf(
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                MediaStore.MediaColumns.SIZE
+            )
+            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
+                        val queriedName = cursor.getString(nameIndex)
+                        if (!queriedName.isNullOrEmpty()) actualName = queriedName
+                    }
+                    val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                        val queriedSize = cursor.getLong(sizeIndex)
+                        if (queriedSize > 0L) actualSize = queriedSize
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (actualSize <= 0L) {
+            val length = runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+            }.getOrDefault(-1L)
+            if (length > 0L) actualSize = length
+        }
+        if (actualSize <= 0L) {
+            val statSize = runCatching {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+            }.getOrDefault(-1L)
+            if (statSize > 0L) actualSize = statSize
+        }
+        if (actualSize <= 0L) actualSize = fallbackSize
+        return actualName to actualSize
+    }
+}

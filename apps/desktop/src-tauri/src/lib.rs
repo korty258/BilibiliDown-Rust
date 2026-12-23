@@ -20,10 +20,14 @@ use tauri::{Emitter, Manager, State};
 
 #[cfg(target_os = "android")]
 mod android_auth;
+#[cfg(target_os = "android")]
+mod android_media;
 
 struct AppState {
     #[cfg(target_os = "android")]
     auth: android_auth::AndroidAuth,
+    #[cfg(target_os = "android")]
+    media: std::sync::Arc<android_media::AndroidMediaPlatform>,
     engine: BiliEngine,
 }
 
@@ -112,6 +116,13 @@ async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
 
 #[tauri::command]
 async fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, String> {
+    #[cfg(target_os = "android")]
+    let config = {
+        let mut config = config;
+        let current = state.engine.get_config().await;
+        config.save_path = current.save_path;
+        config
+    };
     state.engine.update_config(config).await.map_err(err_str)
 }
 
@@ -394,6 +405,23 @@ async fn open_in_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_media_file(
+    content_uri: String,
+    mime_type: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        state.media.open_media(content_uri, mime_type).await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (content_uri, mime_type, state);
+        Err("仅安卓端支持通过媒体 URI 打开文件".into())
+    }
+}
+
+#[tauri::command]
 async fn preview_name(state: State<'_, AppState>, name_format: String) -> Result<String, String> {
     let mut cfg = state.engine.get_config().await;
     cfg.name_format = name_format;
@@ -479,6 +507,36 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .setup(|app| {
             let (config_dir, default_save_dir) = resolve_app_dirs(app);
+            #[cfg(target_os = "android")]
+            let media = std::sync::Arc::new(android_media::AndroidMediaPlatform::new(app)?);
+
+            #[cfg(target_os = "android")]
+            let engine = match tauri::async_runtime::block_on(BiliEngine::init_with_platform(
+                config_dir.clone(),
+                default_save_dir.clone(),
+                media.clone(),
+            )) {
+                Ok(e) => e,
+                Err(primary_err) => {
+                    eprintln!(
+                        "Warning: failed to initialize BiliEngine in {}: {primary_err}; falling back to temp config dir",
+                        config_dir.display()
+                    );
+                    let fallback_dir = std::env::temp_dir().join("bilibilidown-rust-config");
+                    tauri::async_runtime::block_on(BiliEngine::init_with_platform(
+                        fallback_dir,
+                        default_save_dir.clone(),
+                        media.clone(),
+                    ))
+                    .map_err(|fallback_err| {
+                        format!(
+                            "Failed to initialize BiliEngine (primary: {primary_err}; fallback: {fallback_err})"
+                        )
+                    })?
+                }
+            };
+
+            #[cfg(not(target_os = "android"))]
             let engine = match tauri::async_runtime::block_on(BiliEngine::init_with_defaults(
                 &config_dir,
                 default_save_dir.as_deref(),
@@ -501,6 +559,30 @@ pub fn run() {
                     })?
                 }
             };
+
+            // Android must never keep a stale desktop/relative save path: force the
+            // private downloads directory and keep `ffmpeg_path` at a harmless value.
+            #[cfg(target_os = "android")]
+            if let Some(ref downloads_dir) = default_save_dir {
+                let private_data_dir = app
+                    .path()
+                    .app_data_dir()
+                    .unwrap_or_else(|_| std::env::temp_dir().join("bilibilidown-rust-config"));
+                let mut cfg = tauri::async_runtime::block_on(engine.get_config());
+                let current_save_path = cfg.save_path.trim();
+                let save_path_in_private = !current_save_path.is_empty()
+                    && PathBuf::from(current_save_path).starts_with(&private_data_dir);
+                let ffmpeg_harmless = matches!(cfg.ffmpeg_path.trim(), "" | "ffmpeg");
+                if !save_path_in_private || !ffmpeg_harmless {
+                    cfg.save_path = downloads_dir.to_string_lossy().to_string();
+                    if !ffmpeg_harmless {
+                        cfg.ffmpeg_path = "ffmpeg".to_string();
+                    }
+                    if let Err(err) = tauri::async_runtime::block_on(engine.update_config(cfg)) {
+                        eprintln!("Warning: failed to persist Android private save path: {err}");
+                    }
+                }
+            }
 
             // Emit real-time download progress updates to the frontend
             let mut rx = engine.subscribe_downloads();
@@ -586,6 +668,8 @@ pub fn run() {
                 engine,
                 #[cfg(target_os = "android")]
                 auth: android_auth::AndroidAuth::new(app)?,
+                #[cfg(target_os = "android")]
+                media,
             });
             Ok(())
         });
@@ -593,7 +677,8 @@ pub fn run() {
     #[cfg(target_os = "android")]
     let builder = builder
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(android_auth::plugin());
+        .plugin(android_auth::plugin())
+        .plugin(android_media::plugin());
 
     #[cfg(desktop)]
     let builder = builder.on_window_event(|window, event| match event {
@@ -655,6 +740,7 @@ pub fn run() {
             pick_directory,
             pick_ffmpeg_file,
             open_in_folder,
+            open_media_file,
             preview_name,
         ])
         .run(tauri::generate_context!())

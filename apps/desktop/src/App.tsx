@@ -174,9 +174,13 @@ export default function App() {
             />
           </div>
           {tab === "queue" && (
-            <QueueView tasks={tasks} onRefresh={async () => setTasks(await api.listTasks())} />
+            <QueueView
+              tasks={tasks}
+              isAndroid
+              onRefresh={async () => setTasks(await api.listTasks())}
+            />
           )}
-          {tab === "history" && <HistoryView />}
+          {tab === "history" && <HistoryView isAndroid />}
           {tab === "settings" && (
             <section className="m-preferences">
               <h2>账号与偏好</h2>

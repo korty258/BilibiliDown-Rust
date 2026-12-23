@@ -4,6 +4,7 @@ use crate::error::{BiliError, Result};
 use crate::model::{
     ClipInfo, DownloadFormat, DownloadMode, QualityOption, ResolvedMedia, VideoInfo, VideoQuality,
 };
+use crate::platform::StreamPolicy;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -361,6 +362,27 @@ pub(crate) async fn resolve_video_stream_with_meta(
     format: DownloadFormat,
     mode: DownloadMode,
 ) -> Result<crate::parsers::ResolvedMediaWithMeta> {
+    resolve_video_stream_with_meta_and_policy(
+        client,
+        bv_id,
+        cid,
+        qn,
+        format,
+        mode,
+        &StreamPolicy::desktop_default(),
+    )
+    .await
+}
+
+pub(crate) async fn resolve_video_stream_with_meta_and_policy(
+    client: &BiliClient,
+    bv_id: &str,
+    cid: u64,
+    qn: u32,
+    format: DownloadFormat,
+    mode: DownloadMode,
+    policy: &StreamPolicy,
+) -> Result<crate::parsers::ResolvedMediaWithMeta> {
     let referer = format!("https://www.bilibili.com/video/{bv_id}");
     let fnval = match format {
         DownloadFormat::Dash => "4048",
@@ -408,7 +430,7 @@ pub(crate) async fn resolve_video_stream_with_meta(
     };
 
     let cfg = client.config_snapshot().await;
-    parse_playurl_payload_with_meta(&play_obj, qn, mode, &cfg, bv_id, cid)
+    parse_playurl_payload_with_meta_and_policy(&play_obj, qn, mode, &cfg, bv_id, cid, policy)
 }
 
 /// Shared DASH + durl stream selector used by both regular video and Cheese parsers.
@@ -423,6 +445,20 @@ pub fn parse_playurl_payload(
     parse_playurl_payload_with_meta(play_obj, qn, mode, cfg, bv_id, cid).map(|r| r.media)
 }
 
+/// Public DASH + durl selector with an explicit platform stream policy.
+pub fn parse_playurl_payload_with_policy(
+    play_obj: &Value,
+    qn: u32,
+    mode: DownloadMode,
+    cfg: &crate::config::AppConfig,
+    bv_id: &str,
+    cid: u64,
+    policy: &StreamPolicy,
+) -> Result<ResolvedMedia> {
+    parse_playurl_payload_with_meta_and_policy(play_obj, qn, mode, cfg, bv_id, cid, policy)
+        .map(|r| r.media)
+}
+
 pub(crate) fn parse_playurl_payload_with_meta(
     play_obj: &Value,
     qn: u32,
@@ -430,6 +466,26 @@ pub(crate) fn parse_playurl_payload_with_meta(
     cfg: &crate::config::AppConfig,
     bv_id: &str,
     cid: u64,
+) -> Result<crate::parsers::ResolvedMediaWithMeta> {
+    parse_playurl_payload_with_meta_and_policy(
+        play_obj,
+        qn,
+        mode,
+        cfg,
+        bv_id,
+        cid,
+        &StreamPolicy::desktop_default(),
+    )
+}
+
+pub(crate) fn parse_playurl_payload_with_meta_and_policy(
+    play_obj: &Value,
+    qn: u32,
+    mode: DownloadMode,
+    cfg: &crate::config::AppConfig,
+    bv_id: &str,
+    cid: u64,
+    policy: &StreamPolicy,
 ) -> Result<crate::parsers::ResolvedMediaWithMeta> {
     let mut real_qn = play_obj
         .get("quality")
@@ -455,19 +511,66 @@ pub(crate) fn parse_playurl_payload_with_meta(
                         }
                     }
 
-                    let mut matching: Vec<&Value> = videos
-                        .iter()
-                        .filter(|v| v.get("id").and_then(Value::as_u64) == Some(real_qn as u64))
-                        .collect();
-                    if matching.is_empty() {
-                        matching.push(&videos[0]);
-                        real_qn = videos[0]
-                            .get("id")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(real_qn as u64) as u32;
-                    }
+                    let preferred_codecs: Vec<u32> = policy
+                        .preferred_video_codecs
+                        .clone()
+                        .unwrap_or_else(|| cfg.video_codec_priority.clone());
+                    let use_legacy_selection = policy.preferred_video_codecs.is_none()
+                        && policy.disallowed_video_codecs.is_empty();
 
-                    let selected = select_by_codec(&matching, &cfg.video_codec_priority);
+                    let selected = if use_legacy_selection {
+                        let mut matching: Vec<&Value> = videos
+                            .iter()
+                            .filter(|v| v.get("id").and_then(Value::as_u64) == Some(real_qn as u64))
+                            .collect();
+                        if matching.is_empty() {
+                            matching.push(&videos[0]);
+                            real_qn = videos[0]
+                                .get("id")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(real_qn as u64)
+                                as u32;
+                        }
+                        select_by_codec(&matching, &preferred_codecs)
+                    } else {
+                        let allowed: Vec<&Value> = videos
+                            .iter()
+                            .filter(|v| {
+                                !is_video_codec_disallowed(v, &policy.disallowed_video_codecs)
+                            })
+                            .collect();
+                        if allowed.is_empty() {
+                            return Err(BiliError::Other(format!(
+                                "No compatible video codec available for {bv_id} cid={cid}: all DASH video streams use disallowed codecs {:?}",
+                                policy.disallowed_video_codecs
+                            )));
+                        }
+                        let mut matching: Vec<&Value> = allowed
+                            .iter()
+                            .copied()
+                            .filter(|v| v.get("id").and_then(Value::as_u64) == Some(real_qn as u64))
+                            .collect();
+                        if matching.is_empty() {
+                            // Current quality is missing or only has disallowed codecs:
+                            // downgrade to the highest compatible quality in this list.
+                            let best_qn = allowed
+                                .iter()
+                                .filter_map(|v| {
+                                    v.get("id").and_then(Value::as_u64).map(|id| id as u32)
+                                })
+                                .max()
+                                .unwrap_or(real_qn);
+                            real_qn = best_qn;
+                            matching = allowed
+                                .iter()
+                                .copied()
+                                .filter(|v| {
+                                    v.get("id").and_then(Value::as_u64) == Some(best_qn as u64)
+                                })
+                                .collect();
+                        }
+                        select_by_codec(&matching, &preferred_codecs)
+                    };
                     video_urls = extract_stream_urls(selected);
                     video_meta = extract_track_meta(selected);
                 }
@@ -490,9 +593,21 @@ pub(crate) fn parse_playurl_payload_with_meta(
                 }
             }
             if !all_audios.is_empty() {
-                let selected_audio = select_by_audio_id(&all_audios, &cfg.audio_quality_priority);
-                audio_urls = extract_stream_urls(selected_audio);
-                audio_meta = extract_track_meta(selected_audio);
+                let has_video_track = !video_urls.is_empty();
+                if has_video_track && !policy.disallowed_mux_audio_ids.is_empty() {
+                    all_audios.retain(|item| {
+                        !is_audio_id_disallowed(item, &policy.disallowed_mux_audio_ids)
+                    });
+                }
+                if !all_audios.is_empty() {
+                    let preferred_audio: Vec<i32> = policy
+                        .preferred_audio_ids
+                        .clone()
+                        .unwrap_or_else(|| cfg.audio_quality_priority.clone());
+                    let selected_audio = select_by_audio_id(&all_audios, &preferred_audio);
+                    audio_urls = extract_stream_urls(selected_audio);
+                    audio_meta = extract_track_meta(selected_audio);
+                }
             }
         }
 
@@ -702,6 +817,28 @@ fn select_by_codec<'a>(candidates: &[&'a Value], priorities: &[u32]) -> &'a Valu
     candidates[0]
 }
 
+fn is_video_codec_disallowed(stream: &Value, disallowed: &[u32]) -> bool {
+    if disallowed.is_empty() {
+        return false;
+    }
+    stream
+        .get("codecid")
+        .and_then(Value::as_u64)
+        .map(|codec| disallowed.contains(&(codec as u32)))
+        .unwrap_or(false)
+}
+
+fn is_audio_id_disallowed(stream: &Value, disallowed: &[i32]) -> bool {
+    if disallowed.is_empty() {
+        return false;
+    }
+    stream
+        .get("id")
+        .and_then(Value::as_i64)
+        .map(|id| disallowed.contains(&(id as i32)))
+        .unwrap_or(false)
+}
+
 fn select_by_audio_id<'a>(candidates: &[&'a Value], priorities: &[i32]) -> &'a Value {
     for &prio in priorities {
         if prio == -1 {
@@ -778,6 +915,8 @@ pub fn check_api_code(json: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AppConfig;
+    use serde_json::json;
 
     #[test]
     fn extracts_bv_and_av_from_urls() {
@@ -789,5 +928,198 @@ mod tests {
             extract_bv_or_av("https://www.bilibili.com/video/av250000").unwrap(),
             Some("BV1Yx411w777".to_string())
         );
+    }
+
+    #[test]
+    fn android_policy_prefers_avc_or_hevc_over_av1_at_same_quality() {
+        let cfg = AppConfig::default();
+        let policy = StreamPolicy::android_media_muxer();
+
+        let payload = json!({
+            "quality": 80,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 13, "baseUrl": "https://cdn.example/av1.m4s" },
+                    { "id": 80, "codecid": 12, "baseUrl": "https://cdn.example/hevc.m4s" },
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/avc.m4s" }
+                ]
+            }
+        });
+        match parse_playurl_payload_with_policy(
+            &payload,
+            80,
+            DownloadMode::VideoOnly,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .unwrap()
+        {
+            ResolvedMedia::Dash {
+                video_urls,
+                real_qn,
+                ..
+            } => {
+                assert_eq!(video_urls, vec!["https://cdn.example/avc.m4s"]);
+                assert_eq!(real_qn, 80);
+            }
+            other => panic!("expected Dash, got {other:?}"),
+        }
+
+        // Without AVC, HEVC is preferred over AV1 at the same quality.
+        let payload_hevc = json!({
+            "quality": 80,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 13, "baseUrl": "https://cdn.example/av1.m4s" },
+                    { "id": 80, "codecid": 12, "baseUrl": "https://cdn.example/hevc.m4s" }
+                ]
+            }
+        });
+        match parse_playurl_payload_with_policy(
+            &payload_hevc,
+            80,
+            DownloadMode::VideoOnly,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .unwrap()
+        {
+            ResolvedMedia::Dash { video_urls, .. } => {
+                assert_eq!(video_urls, vec!["https://cdn.example/hevc.m4s"]);
+            }
+            other => panic!("expected Dash, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn android_policy_downgrades_from_av1_only_quality_to_compatible_quality() {
+        let cfg = AppConfig::default();
+        let policy = StreamPolicy::android_media_muxer();
+        let payload = json!({
+            "quality": 120,
+            "dash": {
+                "video": [
+                    { "id": 120, "codecid": 13, "baseUrl": "https://cdn.example/av1-4k.m4s" },
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/avc-1080.m4s" },
+                    { "id": 64, "codecid": 12, "baseUrl": "https://cdn.example/hevc-720.m4s" }
+                ]
+            }
+        });
+        match parse_playurl_payload_with_policy(
+            &payload,
+            120,
+            DownloadMode::VideoOnly,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .unwrap()
+        {
+            ResolvedMedia::Dash {
+                video_urls,
+                real_qn,
+                ..
+            } => {
+                assert_eq!(real_qn, 80, "must downgrade to highest compatible quality");
+                assert_eq!(video_urls, vec!["https://cdn.example/avc-1080.m4s"]);
+            }
+            other => panic!("expected Dash, got {other:?}"),
+        }
+
+        // All streams disallowed -> clear error instead of selecting AV1.
+        let only_av1 = json!({
+            "quality": 120,
+            "dash": {
+                "video": [
+                    { "id": 120, "codecid": 13, "baseUrl": "https://cdn.example/av1-4k.m4s" }
+                ]
+            }
+        });
+        let err = parse_playurl_payload_with_policy(
+            &only_av1,
+            120,
+            DownloadMode::VideoOnly,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("No compatible video codec"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn android_policy_skips_flac_and_dolby_when_muxing_video() {
+        let cfg = AppConfig::default();
+        let policy = StreamPolicy::android_media_muxer();
+        let payload = json!({
+            "quality": 80,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/v80.m4s" }
+                ],
+                "audio": [
+                    { "id": 30250, "baseUrl": "https://cdn.example/dolby.m4s" },
+                    { "id": 30216, "baseUrl": "https://cdn.example/aac64.m4s" },
+                    { "id": 30280, "baseUrl": "https://cdn.example/aac320.m4s" }
+                ],
+                "flac": {
+                    "audio": { "id": 30251, "baseUrl": "https://cdn.example/flac.m4s" }
+                }
+            }
+        });
+        match parse_playurl_payload_with_policy(
+            &payload,
+            80,
+            DownloadMode::All,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .unwrap()
+        {
+            ResolvedMedia::Dash { audio_urls, .. } => {
+                assert_eq!(audio_urls, vec!["https://cdn.example/aac320.m4s"]);
+            }
+            other => panic!("expected Dash, got {other:?}"),
+        }
+
+        // Pure audio fallback may still use FLAC/Dolby when no AAC is available.
+        let flac_only = json!({
+            "quality": 80,
+            "dash": {
+                "audio": [
+                    { "id": 30251, "baseUrl": "https://cdn.example/flac.m4s" }
+                ],
+                "flac": {
+                    "audio": { "id": 30251, "baseUrl": "https://cdn.example/flac.m4s" }
+                }
+            }
+        });
+        match parse_playurl_payload_with_policy(
+            &flac_only,
+            80,
+            DownloadMode::AudioOnly,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .unwrap()
+        {
+            ResolvedMedia::Dash { audio_urls, .. } => {
+                assert_eq!(audio_urls, vec!["https://cdn.example/flac.m4s"]);
+            }
+            other => panic!("expected Dash, got {other:?}"),
+        }
     }
 }

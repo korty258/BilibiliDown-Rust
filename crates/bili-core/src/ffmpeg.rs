@@ -8,7 +8,7 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 const FFMPEG_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
-const FFMPEG_PROCESS_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub(crate) const FFMPEG_PROCESS_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 struct RemoveOnDrop(PathBuf);
 

@@ -1,13 +1,15 @@
 import { useState } from "react";
 import { api } from "../api";
+import { inferMimeFromPath } from "../media";
 import type { DownloadTaskSnapshot } from "../types";
 
 interface Props {
   tasks: DownloadTaskSnapshot[];
   onRefresh: () => Promise<void>;
+  isAndroid?: boolean;
 }
 
-export function QueueView({ tasks, onRefresh }: Props) {
+export function QueueView({ tasks, onRefresh, isAndroid = false }: Props) {
   const [error, setError] = useState<string | null>(null);
 
   const runAction = async (fn: () => Promise<unknown>, refresh = true) => {
@@ -31,6 +33,11 @@ export function QueueView({ tasks, onRefresh }: Props) {
   const handleCancelAll = () => runAction(() => api.cancelAllTasks());
   const handleOpenFolder = (path: string) =>
     runAction(() => api.openInFolder(path), false);
+  const handleOpenMedia = (contentUri: string, outputPath?: string | null) =>
+    runAction(
+      () => api.openMediaFile(contentUri, inferMimeFromPath(outputPath)),
+      false
+    );
   const handleClear = () => runAction(() => api.clearFinishedTasks());
 
   const pausableCount = tasks.filter((t) =>
@@ -52,7 +59,9 @@ export function QueueView({ tasks, onRefresh }: Props) {
         <div>
           <h1 className="page-title">下载队列</h1>
           <p className="page-desc">
-            多线程 Range 分片加速 · 断点续传 · 暂停/恢复/重试 · FFmpeg 无损混流
+            {isAndroid
+              ? "原生无损混流 · 自动导出到 Download/BilibiliDown · 支持暂停/取消/重试"
+              : "多线程 Range 分片加速 · 断点续传 · 暂停/恢复/重试 · FFmpeg 无损混流"}
           </p>
         </div>
         <div className="toolbar-group">
@@ -106,6 +115,9 @@ export function QueueView({ tasks, onRefresh }: Props) {
           const canResume = task.status === "paused";
           const canRetry =
             task.status === "failed" || task.status === "cancelled";
+          const contentUri = task.contentUri ?? null;
+          const isFinished =
+            task.status === "completed" || task.status === "skipped";
 
           return (
             <div key={task.id} className="task-item">
@@ -127,7 +139,7 @@ export function QueueView({ tasks, onRefresh }: Props) {
                     )
                   </span>
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <div className="task-actions">
                   <span className={`status-pill status-${task.status}`}>
                     {task.stageLabel}
                   </span>
@@ -163,8 +175,17 @@ export function QueueView({ tasks, onRefresh }: Props) {
                       取消
                     </button>
                   )}
-                  {(task.status === "completed" || task.status === "skipped") &&
-                    task.outputPath && (
+                  {isFinished && isAndroid && contentUri && (
+                    <button
+                      className="btn btn-sm btn-primary"
+                      onClick={() =>
+                        void handleOpenMedia(contentUri, task.outputPath)
+                      }
+                    >
+                      打开播放
+                    </button>
+                  )}
+                  {isFinished && !isAndroid && task.outputPath && (
                       <button
                         className="btn btn-sm m-desktop-only"
                         onClick={() => void handleOpenFolder(task.outputPath!)}
@@ -183,14 +204,28 @@ export function QueueView({ tasks, onRefresh }: Props) {
               </div>
 
               <div className="task-meta">
-                <span>
-                  {task.outputPath
-                    ? task.outputPath
-                    : task.error
-                      ? `错误: ${task.error}`
-                      : `${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}`}
-                </span>
-                <span>
+                {task.outputPath ? (
+                  <span className="task-meta-path">
+                    {isAndroid
+                      ? `已保存：${task.outputPath}`
+                      : task.outputPath}
+                  </span>
+                ) : task.error ? (
+                  <span className="task-meta-error">
+                    错误: {task.error}
+                  </span>
+                ) : (
+                  <span>
+                    {formatBytes(task.downloadedBytes)} /{" "}
+                    {formatBytes(task.totalBytes)}
+                  </span>
+                )}
+                {task.outputPath && task.error && (
+                  <span className="task-meta-error">
+                    错误: {task.error}
+                  </span>
+                )}
+                <span className="task-meta-stats">
                   {task.speedBytesPerSec > 0
                     ? `${formatBytes(task.speedBytesPerSec)}/s · `
                     : ""}

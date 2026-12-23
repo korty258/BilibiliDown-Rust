@@ -286,6 +286,8 @@ pub struct DownloadTaskSnapshot {
     pub speed_bytes_per_sec: u64,
     pub progress: f64,
     pub output_path: Option<String>,
+    #[serde(default)]
+    pub content_uri: Option<String>,
     pub notice: Option<String>,
     pub error: Option<String>,
 }

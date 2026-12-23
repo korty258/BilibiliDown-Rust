@@ -281,7 +281,14 @@ export function MobileResult({
       const tasks = await api.enqueueBatch(requests);
       if (!mountedRef.current) return;
       const count = Array.isArray(tasks) ? tasks.length : requests.length;
-      setSubmitSuccess(`已加入队列（${count} 项）`);
+      const failedCount = Array.isArray(tasks)
+        ? tasks.filter((task) => task.status === "failed").length
+        : 0;
+      setSubmitSuccess(
+        failedCount > 0
+          ? `已加入队列（${count} 项），其中 ${failedCount} 项失败，正在跳转到队列查看原因`
+          : `已加入队列（${count} 项）`
+      );
     } catch (err) {
       if (mountedRef.current) {
         setSubmitError(`加入队列失败：${describeError(err)}`);
@@ -292,6 +299,8 @@ export function MobileResult({
       if (mountedRef.current) setSubmitting(false);
     }
 
+    // Always jump to the queue, including when duplicate tasks failed immediately,
+    // so the user can see the failure reason right away.
     if (mountedRef.current) onTasksEnqueued();
   };
 

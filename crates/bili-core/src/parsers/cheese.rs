@@ -3,9 +3,10 @@ use crate::convert::av_to_bv;
 use crate::error::{BiliError, Result};
 use crate::model::{ClipInfo, DownloadFormat, DownloadMode, ResolvedMedia, VideoInfo};
 use crate::parsers::video::{
-    check_api_code, default_quality_options, normalize_cover_url, parse_playurl_payload_with_meta,
-    resolve_subtitle,
+    check_api_code, default_quality_options, normalize_cover_url,
+    parse_playurl_payload_with_meta_and_policy, resolve_subtitle,
 };
+use crate::platform::StreamPolicy;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -172,6 +173,25 @@ pub(crate) async fn resolve_cheese_stream_with_meta(
     format: DownloadFormat,
     mode: DownloadMode,
 ) -> Result<crate::parsers::ResolvedMediaWithMeta> {
+    resolve_cheese_stream_with_meta_and_policy(
+        client,
+        clip,
+        qn,
+        format,
+        mode,
+        &StreamPolicy::desktop_default(),
+    )
+    .await
+}
+
+pub(crate) async fn resolve_cheese_stream_with_meta_and_policy(
+    client: &BiliClient,
+    clip: &ClipInfo,
+    qn: u32,
+    format: DownloadFormat,
+    mode: DownloadMode,
+    policy: &StreamPolicy,
+) -> Result<crate::parsers::ResolvedMediaWithMeta> {
     let (ss_id, ep_id, aid_str) = parse_cheese_clip_id(&clip.av_id)
         .ok_or_else(|| BiliError::InvalidId(clip.av_id.clone()))?;
 
@@ -206,5 +226,13 @@ pub(crate) async fn resolve_cheese_stream_with_meta(
         .get("data")
         .ok_or_else(|| BiliError::Other("Missing data in cheese playurl".into()))?;
     let cfg = client.config_snapshot().await;
-    parse_playurl_payload_with_meta(play_obj, qn, mode, &cfg, &clip.av_id, clip.cid)
+    parse_playurl_payload_with_meta_and_policy(
+        play_obj,
+        qn,
+        mode,
+        &cfg,
+        &clip.av_id,
+        clip.cid,
+        policy,
+    )
 }

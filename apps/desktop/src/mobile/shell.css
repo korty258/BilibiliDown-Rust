@@ -746,6 +746,8 @@
 
 /* Queue / History cards */
 .m-shell .task-item {
+  min-width: 0;
+  max-width: 100%;
   margin-bottom: 12px;
   padding: 14px;
   border: 1px solid var(--m-line);
@@ -766,12 +768,23 @@
   min-width: 0;
 }
 
+.m-shell .task-top > .task-actions,
 .m-shell .task-top > div:last-child {
+  display: flex;
   flex: 1 1 100%;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-start;
-  gap: 6px;
+  gap: 6px 8px;
   min-width: 0;
+}
+
+.m-shell .task-actions .btn {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 8px 13px;
+  font-size: 12.5px;
+  white-space: nowrap;
 }
 
 .m-shell .task-title {
@@ -786,6 +799,7 @@
 }
 
 .m-shell .status-pill {
+  flex: 0 0 auto;
   padding: 3px 9px;
   font-size: 11px;
   line-height: 1.35;
@@ -810,11 +824,14 @@
 }
 
 .m-shell .task-meta {
+  display: flex;
   flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
   gap: 4px 10px;
   color: var(--m-muted);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
 .m-shell .task-meta > span {
@@ -822,10 +839,51 @@
   min-width: 0;
   max-width: 100%;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .m-shell .task-meta > span + span {
   margin-left: 0 !important;
+}
+
+.m-shell .task-meta > .task-meta-path {
+  flex: 1 1 100% !important;
+  width: 100%;
+  padding: 7px 10px;
+  overflow: visible;
+  border-radius: 10px;
+  background: var(--m-field);
+  color: var(--m-ink);
+  font-size: 12px;
+  line-height: 1.55;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.m-shell .task-meta > .history-meta-info {
+  flex: 1 1 100% !important;
+  margin-left: 0 !important;
+  color: var(--m-muted);
+  font-size: 11.5px;
+}
+
+.m-shell .task-meta > .task-meta-error {
+  flex: 1 1 100% !important;
+  color: var(--m-danger);
+  font-weight: 600;
+  line-height: 1.55;
+}
+
+.m-shell .task-meta > .task-meta-stats {
+  flex: 0 0 auto !important;
+  margin-left: auto;
+  color: var(--m-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* --------------------------------------------------------------------------

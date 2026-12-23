@@ -9,6 +9,7 @@ pub mod video;
 use crate::client::BiliClient;
 use crate::error::{BiliError, Result};
 use crate::model::{ClipInfo, DownloadFormat, DownloadMode, ResolvedMedia, VideoInfo};
+use crate::platform::StreamPolicy;
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -126,6 +127,26 @@ pub(crate) async fn resolve_media_with_meta(
     format: DownloadFormat,
     mode: DownloadMode,
 ) -> Result<ResolvedMediaWithMeta> {
+    resolve_media_with_meta_and_policy(
+        client,
+        clip,
+        qn,
+        format,
+        mode,
+        &StreamPolicy::desktop_default(),
+    )
+    .await
+}
+
+/// Resolve media while applying a platform-specific stream selection policy.
+pub(crate) async fn resolve_media_with_meta_and_policy(
+    client: &BiliClient,
+    clip: &ClipInfo,
+    qn: u32,
+    format: DownloadFormat,
+    mode: DownloadMode,
+    policy: &StreamPolicy,
+) -> Result<ResolvedMediaWithMeta> {
     if clip.av_id.starts_with("cv") || clip.av_id.starts_with("opus") {
         let url = clip
             .links
@@ -136,7 +157,10 @@ pub(crate) async fn resolve_media_with_meta(
         return Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Cover { url }));
     }
     if clip.av_id.starts_with("season") {
-        return cheese::resolve_cheese_stream_with_meta(client, clip, qn, format, mode).await;
+        return cheese::resolve_cheese_stream_with_meta_and_policy(
+            client, clip, qn, format, mode, policy,
+        )
+        .await;
     }
     if qn == 801 {
         return Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Danmaku {
@@ -151,7 +175,30 @@ pub(crate) async fn resolve_media_with_meta(
     if clip.av_id.starts_with("au") {
         return audio::resolve_audio_stream_with_meta(client, &clip.av_id, qn.min(3)).await;
     }
-    video::resolve_video_stream_with_meta(client, &clip.av_id, clip.cid, qn, format, mode).await
+    video::resolve_video_stream_with_meta_and_policy(
+        client,
+        &clip.av_id,
+        clip.cid,
+        qn,
+        format,
+        mode,
+        policy,
+    )
+    .await
+}
+
+/// Public resolver variant that applies a platform stream selection policy.
+pub async fn resolve_media_with_policy(
+    client: &BiliClient,
+    clip: &ClipInfo,
+    qn: u32,
+    format: DownloadFormat,
+    mode: DownloadMode,
+    policy: &StreamPolicy,
+) -> Result<ResolvedMedia> {
+    resolve_media_with_meta_and_policy(client, clip, qn, format, mode, policy)
+        .await
+        .map(|r| r.media)
 }
 
 fn is_b23_url(input: &str) -> bool {

@@ -1,8 +1,13 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { inferMimeFromPath } from "../media";
 import type { DownloadHistoryEntry } from "../types";
 
-export function HistoryView() {
+interface Props {
+  isAndroid?: boolean;
+}
+
+export function HistoryView({ isAndroid = false }: Props) {
   const [items, setItems] = useState<DownloadHistoryEntry[]>([]);
   const [keyword, setKeyword] = useState("");
   const [loading, setLoading] = useState(false);
@@ -65,6 +70,18 @@ export function HistoryView() {
     }
   };
 
+  const handleOpenMedia = async (
+    contentUri: string,
+    outputPath?: string | null
+  ) => {
+    setError(null);
+    try {
+      await api.openMediaFile(contentUri, inferMimeFromPath(outputPath));
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
   const totalBytes = items.reduce((acc, it) => acc + it.fileSize, 0);
 
   return (
@@ -73,7 +90,9 @@ export function HistoryView() {
         <div>
           <h1 className="page-title">下载历史</h1>
           <p className="page-desc">
-            共 {items.length} 条记录 · 累计体积 {formatBytes(totalBytes)} · 支持快速定位文件或移除去重记录重下
+            {isAndroid
+              ? `共 ${items.length} 条记录 · 累计体积 ${formatBytes(totalBytes)} · 导出文件保存在 Download/BilibiliDown`
+              : `共 ${items.length} 条记录 · 累计体积 ${formatBytes(totalBytes)} · 支持快速定位文件或移除去重记录重下`}
           </p>
         </div>
         <div className="toolbar-group">
@@ -134,50 +153,67 @@ export function HistoryView() {
           {loading ? "正在加载下载历史..." : "暂无下载历史记录。完成下载后会自动记录在这里。"}
         </div>
       ) : (
-        items.map((item) => (
-          <div key={item.id} className="task-item">
-            <div className="task-top">
-              <div className="task-title">
-                {item.avTitle}
-                {item.title && item.title !== item.avTitle ? ` - ${item.title}` : ""}{" "}
-                <span style={{ color: "var(--text-muted)", fontWeight: 400 }}>
-                  ({item.avId} · P{item.page} · QN {item.qn})
+        items.map((item) => {
+          const contentUri = item.contentUri ?? null;
+          return (
+            <div key={item.id} className="task-item">
+              <div className="task-top">
+                <div className="task-title">
+                  {item.avTitle}
+                  {item.title && item.title !== item.avTitle
+                    ? ` - ${item.title}`
+                    : ""}{" "}
+                  <span style={{ color: "var(--text-muted)", fontWeight: 400 }}>
+                    ({item.avId} · P{item.page} · QN {item.qn})
+                  </span>
+                </div>
+                <div className="task-actions">
+                  {isAndroid && contentUri && (
+                    <button
+                      className="btn btn-sm btn-primary"
+                      onClick={() =>
+                        void handleOpenMedia(contentUri, item.outputPath)
+                      }
+                    >
+                      打开播放
+                    </button>
+                  )}
+                  {!isAndroid && (
+                    <button
+                      className="btn btn-sm m-desktop-only"
+                      onClick={() => void handleOpenFolder(item.outputPath)}
+                    >
+                      打开目录
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-sm"
+                    title="删除历史并移出去重仓库，允许重新下载"
+                    onClick={() => void handleDelete(item.id, true)}
+                  >
+                    允许重下
+                  </button>
+                  <button
+                    className="btn btn-sm btn-danger"
+                    onClick={() => void handleDelete(item.id, false)}
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+
+              <div className="task-meta">
+                <span className="task-meta-path history-meta-path">
+                  {isAndroid ? `已保存：${item.outputPath}` : item.outputPath}
+                </span>
+                <span className="history-meta-info">
+                  {item.upName} · {formatBytes(item.fileSize)} ·{" "}
+                  {new Date(item.downloadedAtMs).toLocaleString()}
                 </span>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <button
-                  className="btn btn-sm m-desktop-only"
-                  onClick={() => void handleOpenFolder(item.outputPath)}
-                >
-                  打开目录
-                </button>
-                <button
-                  className="btn btn-sm"
-                  title="删除历史并移出去重仓库，允许重新下载"
-                  onClick={() => void handleDelete(item.id, true)}
-                >
-                  允许重下
-                </button>
-                <button
-                  className="btn btn-sm btn-danger"
-                  onClick={() => void handleDelete(item.id, false)}
-                >
-                  删除
-                </button>
-              </div>
             </div>
-
-            <div className="task-meta">
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {item.outputPath}
-              </span>
-              <span style={{ flexShrink: 0, marginLeft: 12 }}>
-                {item.upName} · {formatBytes(item.fileSize)} ·{" "}
-                {new Date(item.downloadedAtMs).toLocaleString()}
-              </span>
-            </div>
-          </div>
-        ))
+          );
+        })
       )}
     </div>
   );

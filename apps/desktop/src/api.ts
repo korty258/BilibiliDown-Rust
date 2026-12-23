@@ -100,6 +100,12 @@ export const api = {
 
   openInFolder: (path: string) => invoke<void>("open_in_folder", { path }),
 
+  openMediaFile: (contentUri: string, mimeType?: string | null) =>
+    invoke<void>("open_media_file", {
+      contentUri,
+      mimeType: mimeType ?? null,
+    }),
+
   previewName: (nameFormat: string) =>
     invoke<string>("preview_name", { nameFormat }),
 

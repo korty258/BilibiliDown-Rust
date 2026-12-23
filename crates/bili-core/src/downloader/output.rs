@@ -524,29 +524,71 @@ pub(crate) fn install_file_no_overwrite(
 }
 
 /// Commit a completed staging file to an exact path with NO auto-numbering and NO overwrite.
+pub(crate) fn commit_exact_no_overwrite_path(
+    staging_path: &Path,
+    dst: &Path,
+    #[cfg(test)] inject_install_err: Option<&str>,
+) -> Result<PathBuf> {
+    install_file_no_overwrite(
+        staging_path,
+        dst,
+        #[cfg(test)]
+        inject_install_err,
+    )
+    .map(|()| dst.to_path_buf())
+    .map_err(CommitError::into_bili_error)
+}
+
+/// Commit a completed staging file to an exact path with NO auto-numbering and NO overwrite.
 pub(crate) fn commit_exact_no_overwrite(
     staging: &mut StagingFile,
     dst: &Path,
     #[cfg(test)] inject_install_err: Option<&str>,
 ) -> Result<PathBuf> {
-    match install_file_no_overwrite(
+    match commit_exact_no_overwrite_path(
         &staging.path,
         dst,
         #[cfg(test)]
         inject_install_err,
     ) {
-        Ok(()) => {
+        Ok(path) => {
             staging.disarm();
-            Ok(dst.to_path_buf())
+            Ok(path)
         }
-        Err(e) => Err(e.into_bili_error()),
+        Err(e) => Err(e),
     }
 }
 
 /// Commit a completed staging file using candidate naming (base name, then `(01)`..`(99)`,
 /// timestamp ms, UUID when `auto_number` is true). Only `TargetExists` triggers renumbering.
+#[allow(dead_code)]
 pub(crate) fn commit_with_candidates(
     staging: &mut StagingFile,
+    base: &Path,
+    stem: &str,
+    extension_with_dot: &str,
+    auto_number: bool,
+    #[cfg(test)] inject_install_err: Option<&str>,
+) -> Result<PathBuf> {
+    match commit_with_candidates_path(
+        &staging.path,
+        base,
+        stem,
+        extension_with_dot,
+        auto_number,
+        #[cfg(test)]
+        inject_install_err,
+    ) {
+        Ok(path) => {
+            staging.disarm();
+            Ok(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn commit_with_candidates_path(
+    staging_path: &Path,
     base: &Path,
     stem: &str,
     extension_with_dot: &str,
@@ -558,15 +600,12 @@ pub(crate) fn commit_with_candidates(
     for attempt in 0..max_attempts {
         let candidate = candidate_output_path(base, stem, extension_with_dot, attempt);
         match install_file_no_overwrite(
-            &staging.path,
+            staging_path,
             &candidate,
             #[cfg(test)]
             inject_install_err,
         ) {
-            Ok(()) => {
-                staging.disarm();
-                return Ok(candidate);
-            }
+            Ok(()) => return Ok(candidate),
             Err(CommitError::TargetExists(p)) => {
                 if !auto_number {
                     return Err(CommitError::TargetExists(p).into_bili_error());

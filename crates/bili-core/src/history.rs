@@ -20,6 +20,8 @@ pub struct DownloadHistoryEntry {
     pub qn: u32,
     pub output_path: String,
     pub file_size: u64,
+    #[serde(default)]
+    pub content_uri: Option<String>,
     pub downloaded_at_ms: i64,
 }
 
@@ -77,6 +79,34 @@ impl DownloadHistory {
         output_path: &str,
         file_size: u64,
     ) -> Result<DownloadHistoryEntry> {
+        self.record_with_uri(
+            av_id,
+            cid,
+            page,
+            av_title,
+            title,
+            up_name,
+            qn,
+            output_path,
+            file_size,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_uri(
+        &self,
+        av_id: &str,
+        cid: u64,
+        page: u32,
+        av_title: &str,
+        title: &str,
+        up_name: &str,
+        qn: u32,
+        output_path: &str,
+        file_size: u64,
+        content_uri: Option<String>,
+    ) -> Result<DownloadHistoryEntry> {
         let entry = DownloadHistoryEntry {
             id: Uuid::new_v4().to_string(),
             av_id: av_id.to_string(),
@@ -88,6 +118,7 @@ impl DownloadHistory {
             qn,
             output_path: output_path.to_string(),
             file_size,
+            content_uri,
             downloaded_at_ms: Utc::now().timestamp_millis(),
         };
 

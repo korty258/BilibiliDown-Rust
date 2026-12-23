@@ -357,7 +357,7 @@ impl TaskSignal {
         }
     }
 
-    pub(crate) async fn wait_cancelled(&self) -> BiliError {
+    pub async fn wait_cancelled(&self) -> BiliError {
         loop {
             if self.is_cancelled() {
                 return BiliError::Cancelled;
