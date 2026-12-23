@@ -146,7 +146,7 @@ export function HistoryView() {
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <button
-                  className="btn btn-sm"
+                  className="btn btn-sm m-desktop-only"
                   onClick={() => void handleOpenFolder(item.outputPath)}
                 >
                   打开目录

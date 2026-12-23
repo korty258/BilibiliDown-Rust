@@ -166,7 +166,7 @@ export function QueueView({ tasks, onRefresh }: Props) {
                   {(task.status === "completed" || task.status === "skipped") &&
                     task.outputPath && (
                       <button
-                        className="btn btn-sm"
+                        className="btn btn-sm m-desktop-only"
                         onClick={() => void handleOpenFolder(task.outputPath!)}
                       >
                         打开目录

@@ -1,0 +1,7 @@
+{
+  "identifier": "android-paste",
+  "description": "Allow pasting text into the local Android parser",
+  "platforms": ["android"],
+  "windows": ["main"],
+  "permissions": ["clipboard-manager:allow-read-text"]
+}

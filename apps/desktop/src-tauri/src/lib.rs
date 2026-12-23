@@ -521,8 +521,10 @@ pub fn run() {
 
             app.manage(AppState { engine });
             Ok(())
-        })
-        ;
+        });
+
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
 
     #[cfg(desktop)]
     let builder = builder.on_window_event(|window, event| match event {

@@ -1,0 +1,860 @@
+/* ==========================================================================
+   MobileShell — Android-only app shell
+   All rules are scoped under .m-shell (root) and use the m- class prefix.
+   ========================================================================== */
+
+.m-shell {
+  /* Required root tokens */
+  --m-ink: #2b2229;
+  --m-muted: #736872;
+  --m-paper: #f5f7fb;
+  --m-line: rgba(63, 42, 56, 0.12);
+  --m-accent: #fb7299;
+  --m-soft: #ffe4ed;
+
+  /* Supporting light-theme tokens */
+  --m-surface: #ffffff;
+  --m-surface-2: #f0f2f8;
+  --m-field: #f0f2f8;
+  --m-tint: #fff3f7;
+  --m-chip: #eef0f6;
+  --m-nav-bg: rgba(253, 252, 255, 0.9);
+  --m-blush-top: #ffdce8;
+  --m-blush-mid: #fdf3f7;
+  --m-glow: rgba(255, 178, 204, 0.55);
+  --m-accent-strong: #ee5b86;
+  --m-accent-ink: #c73a68;
+  --m-danger: #c53b58;
+  --m-danger-soft: #fff0f3;
+  --m-success: #2e9b6c;
+  --m-vip-ink: #9c5b12;
+  --m-vip-bg: #fff1d9;
+  --m-shadow: 0 1px 2px rgba(52, 33, 46, 0.04), 0 8px 22px rgba(52, 33, 46, 0.05);
+  --m-shadow-nav: 0 -6px 22px rgba(52, 33, 46, 0.06);
+  --m-shadow-accent: 0 6px 16px rgba(251, 114, 153, 0.28);
+  --m-press: rgba(52, 33, 46, 0.06);
+  --m-account-bg-1: #fff5f9;
+  --m-account-bg-2: #ffffff;
+  --m-account-line: #ffe0ea;
+  --m-account-orb: rgba(251, 114, 153, 0.14);
+  --m-avatar-ring: #ffffff;
+  --m-font: "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
+    system-ui, sans-serif;
+
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  color: var(--m-ink);
+  font-family: var(--m-font);
+  font-size: 14px;
+  line-height: 1.5;
+  background:
+    radial-gradient(130% 60% at 8% -12%, var(--m-glow) 0%, transparent 62%),
+    linear-gradient(
+      180deg,
+      var(--m-blush-top) 0%,
+      var(--m-blush-mid) 20%,
+      var(--m-paper) 46%,
+      var(--m-paper) 100%
+    );
+  color-scheme: light;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  -webkit-tap-highlight-color: transparent;
+}
+
+[data-theme="dark"] .m-shell,
+.m-shell[data-theme="dark"] {
+  --m-ink: #f4eef2;
+  --m-muted: #beb3be;
+  --m-paper: #11141b;
+  --m-line: rgba(255, 255, 255, 0.1);
+  --m-accent: #fb7299;
+  --m-soft: rgba(251, 114, 153, 0.18);
+
+  --m-surface: #1a1d27;
+  --m-surface-2: #232735;
+  --m-field: #232735;
+  --m-tint: #2a1c25;
+  --m-chip: #282c3a;
+  --m-nav-bg: rgba(22, 25, 34, 0.92);
+  --m-blush-top: #38212f;
+  --m-blush-mid: #201c27;
+  --m-glow: rgba(251, 114, 153, 0.16);
+  --m-accent-strong: #ff8caf;
+  --m-accent-ink: #ffb3cb;
+  --m-danger: #ff9aaa;
+  --m-danger-soft: rgba(255, 146, 162, 0.12);
+  --m-success: #63d3a1;
+  --m-vip-ink: #ffd596;
+  --m-vip-bg: rgba(255, 197, 114, 0.14);
+  --m-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 10px 26px rgba(0, 0, 0, 0.26);
+  --m-shadow-nav: 0 -8px 26px rgba(0, 0, 0, 0.34);
+  --m-shadow-accent: 0 6px 18px rgba(251, 114, 153, 0.24);
+  --m-press: rgba(255, 255, 255, 0.08);
+  --m-account-bg-1: #2b1d27;
+  --m-account-bg-2: #1a1d27;
+  --m-account-line: rgba(251, 114, 153, 0.22);
+  --m-account-orb: rgba(251, 114, 153, 0.12);
+  --m-avatar-ring: #1a1d27;
+
+  color-scheme: dark;
+}
+
+.m-shell,
+.m-shell *,
+.m-shell *::before,
+.m-shell *::after {
+  box-sizing: border-box;
+}
+
+.m-shell button {
+  font-family: inherit;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.m-icon {
+  display: block;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+}
+
+.m-shell button:focus-visible,
+.m-shell a:focus-visible {
+  outline: 2px solid var(--m-accent);
+  outline-offset: 2px;
+}
+
+/* --------------------------------------------------------------------------
+   Top bar
+   -------------------------------------------------------------------------- */
+
+.m-topbar {
+  position: relative;
+  z-index: 3;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: calc(58px + env(safe-area-inset-top));
+  padding: calc(10px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right))
+    10px calc(16px + env(safe-area-inset-left));
+}
+
+.m-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--m-ink);
+}
+
+.m-brand-mark {
+  display: block;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  filter: drop-shadow(0 4px 8px rgba(251, 114, 153, 0.24));
+}
+
+.m-brand-name {
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
+.m-top-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.m-icon-btn,
+.m-avatar-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--m-line);
+  border-radius: 50%;
+  background: var(--m-surface);
+  color: var(--m-ink);
+  box-shadow: 0 1px 2px rgba(52, 33, 46, 0.04);
+  cursor: pointer;
+  transition:
+    background 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.18s ease,
+    transform 0.14s ease;
+}
+
+.m-icon-btn:hover,
+.m-avatar-btn:hover {
+  background: var(--m-surface-2);
+}
+
+.m-icon-btn:active,
+.m-avatar-btn:active {
+  background: var(--m-soft);
+  transform: scale(0.93);
+}
+
+.m-icon-btn .m-icon {
+  width: 21px;
+  height: 21px;
+}
+
+.m-avatar-btn > .m-icon {
+  width: 21px;
+  height: 21px;
+}
+
+.m-avatar-btn--user {
+  border: 2px solid var(--m-avatar-ring);
+  background: linear-gradient(135deg, #ff9dbb, var(--m-accent));
+  color: #fff;
+  box-shadow:
+    0 0 0 1.5px var(--m-accent),
+    0 3px 10px rgba(251, 114, 153, 0.22);
+}
+
+.m-avatar-btn--user:hover {
+  background: linear-gradient(135deg, #ff9dbb, var(--m-accent));
+}
+
+.m-avatar-btn--user:active {
+  background: linear-gradient(135deg, #ff9dbb, var(--m-accent));
+}
+
+.m-avatar-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
+}
+
+.m-avatar-initial {
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1;
+  color: #fff;
+}
+
+/* --------------------------------------------------------------------------
+   Scrollable content
+   -------------------------------------------------------------------------- */
+
+.m-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 4px calc(16px + env(safe-area-inset-right)) 28px
+    calc(16px + env(safe-area-inset-left));
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--m-line) transparent;
+}
+
+.m-main::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.m-main::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--m-line);
+}
+
+.m-main > * {
+  max-width: 760px;
+  margin-right: auto;
+  margin-left: auto;
+}
+
+/* --------------------------------------------------------------------------
+   Account card (rendered only inside the 我的 tab)
+   -------------------------------------------------------------------------- */
+
+.m-account {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 760px;
+  margin: 4px auto 16px;
+  padding: 16px;
+  overflow: hidden;
+  border: 1px solid var(--m-account-line);
+  border-radius: 22px;
+  background: linear-gradient(
+    135deg,
+    var(--m-account-bg-1) 0%,
+    var(--m-account-bg-2) 100%
+  );
+  box-shadow: var(--m-shadow);
+}
+
+.m-account::after {
+  position: absolute;
+  top: -42px;
+  right: -32px;
+  width: 132px;
+  height: 132px;
+  border-radius: 50%;
+  background: var(--m-account-orb);
+  content: "";
+  pointer-events: none;
+}
+
+.m-account-main {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.m-account-avatar {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  overflow: hidden;
+  border: 2px solid var(--m-surface);
+  border-radius: 50%;
+  background: var(--m-soft);
+  color: var(--m-accent-ink);
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1;
+  box-shadow: 0 0 0 1px var(--m-line);
+}
+
+.m-account-avatar--user {
+  background: linear-gradient(135deg, #ff9dbb, var(--m-accent));
+  color: #fff;
+}
+
+.m-account-avatar .m-icon {
+  width: 25px;
+  height: 25px;
+}
+
+.m-account-avatar-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.m-account-info {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.m-account-name {
+  overflow: hidden;
+  color: var(--m-ink);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.m-account-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  color: var(--m-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.m-vip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--m-vip-bg);
+  color: var(--m-vip-ink);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.m-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 18px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    background 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.18s ease,
+    transform 0.12s ease;
+}
+
+.m-btn:active {
+  transform: scale(0.985);
+}
+
+.m-btn--primary {
+  background: var(--m-accent);
+  color: #fff;
+  box-shadow: var(--m-shadow-accent);
+}
+
+.m-btn--primary:hover {
+  background: var(--m-accent-strong);
+}
+
+.m-btn--danger {
+  border-color: var(--m-line);
+  background: var(--m-surface);
+  color: var(--m-danger);
+}
+
+.m-btn--danger:hover {
+  background: var(--m-danger-soft);
+}
+
+.m-account .m-btn {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+}
+
+/* --------------------------------------------------------------------------
+   Bottom navigation (in normal flow, never overlaps the scroller)
+   -------------------------------------------------------------------------- */
+
+.m-nav {
+  position: relative;
+  z-index: 5;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px calc(8px + env(safe-area-inset-right))
+    calc(6px + env(safe-area-inset-bottom))
+    calc(8px + env(safe-area-inset-left));
+  border-top: 1px solid var(--m-line);
+  background: var(--m-nav-bg);
+  box-shadow: var(--m-shadow-nav);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  backdrop-filter: blur(18px) saturate(1.2);
+}
+
+.m-nav-item {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 180px;
+  min-height: 54px;
+  padding: 6px 4px 4px;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
+  color: var(--m-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition:
+    color 0.18s ease,
+    background 0.18s ease;
+}
+
+.m-nav-item:hover {
+  color: var(--m-ink);
+}
+
+.m-nav-item:active {
+  background: var(--m-press);
+}
+
+.m-nav-item--active,
+.m-nav-item--active:hover {
+  color: var(--m-accent-ink);
+}
+
+.m-nav-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 28px;
+  border-radius: 14px;
+  transition: background 0.2s ease;
+}
+
+.m-nav-item--active .m-nav-icon {
+  background: var(--m-soft);
+}
+
+.m-nav-item .m-icon {
+  width: 23px;
+  height: 23px;
+}
+
+.m-nav-label {
+  line-height: 1;
+}
+
+.m-nav-badge {
+  position: absolute;
+  top: -4px;
+  right: -6px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--m-accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 17px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--m-paper);
+  pointer-events: none;
+}
+
+/* --------------------------------------------------------------------------
+   Mobile layout adaptations for the existing desktop pages
+   (QueueView / HistoryView / SettingsView), strictly scoped to .m-shell
+   -------------------------------------------------------------------------- */
+
+.m-shell .page-header {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.m-shell .page-title {
+  margin: 0;
+  color: var(--m-ink);
+  font-size: 21px;
+  font-weight: 750;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+
+.m-shell .page-desc {
+  margin-top: 5px;
+  color: var(--m-muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.m-shell .page-header > .toolbar-group {
+  width: 100%;
+  gap: 8px;
+}
+
+.m-shell .toolbar-group {
+  gap: 8px;
+}
+
+.m-shell .toolbar {
+  gap: 10px;
+  padding: 10px 0;
+  border-color: var(--m-line);
+}
+
+.m-shell .card {
+  margin-bottom: 14px;
+  padding: 16px;
+  border: 1px solid var(--m-line);
+  border-radius: 18px;
+  background: var(--m-surface);
+  box-shadow: var(--m-shadow);
+}
+
+.m-shell .card.empty-state {
+  padding: 36px 18px;
+  color: var(--m-muted);
+  font-size: 13.5px;
+}
+
+/* Buttons */
+.m-shell .btn {
+  min-height: 36px;
+  padding: 9px 14px;
+  border: 1px solid var(--m-line);
+  border-radius: 999px;
+  background: var(--m-surface);
+  color: var(--m-ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  box-shadow: none;
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease,
+    transform 0.12s ease;
+}
+
+.m-shell .btn:hover:not(:disabled) {
+  background: var(--m-surface-2);
+}
+
+.m-shell .btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.m-shell .btn-sm {
+  min-height: 34px;
+  padding: 7px 12px;
+  font-size: 12.5px;
+}
+
+.m-shell .btn-primary {
+  border-color: transparent;
+  background: var(--m-accent);
+  color: #fff;
+  box-shadow: 0 3px 10px rgba(251, 114, 153, 0.25);
+}
+
+.m-shell .btn-primary:hover:not(:disabled) {
+  background: var(--m-accent-strong);
+}
+
+.m-shell .btn-ghost {
+  background: transparent;
+}
+
+.m-shell .btn-danger {
+  border-color: var(--m-line);
+  background: var(--m-surface);
+  color: var(--m-danger);
+}
+
+.m-shell .btn-danger:hover:not(:disabled) {
+  background: var(--m-danger-soft);
+}
+
+.m-shell .btn:disabled {
+  opacity: 0.45;
+}
+
+/* Inputs */
+.m-shell .input,
+.m-shell .select,
+.m-shell .textarea {
+  min-height: 44px;
+  padding: 11px 13px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: var(--m-field);
+  color: var(--m-ink);
+  font-family: inherit;
+  font-size: 14px;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.m-shell .input::placeholder,
+.m-shell .textarea::placeholder {
+  color: var(--m-muted);
+  opacity: 0.85;
+}
+
+.m-shell .input:focus,
+.m-shell .select:focus,
+.m-shell .textarea:focus {
+  border-color: var(--m-accent);
+  background: var(--m-surface);
+  box-shadow: 0 0 0 3px var(--m-soft);
+}
+
+.m-shell .search-bar {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.m-shell .search-bar .input {
+  flex: 1 1 190px;
+  width: auto;
+  min-width: 0;
+}
+
+.m-shell .search-bar .btn {
+  flex: 0 0 auto;
+}
+
+/* Alerts and notices */
+.m-shell .alert {
+  margin-bottom: 12px;
+  padding: 11px 14px;
+  border-radius: 14px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.m-shell .task-notice {
+  border-radius: 10px;
+}
+
+.m-shell .guide-box,
+.m-shell .preview-box {
+  border-radius: 12px;
+  background: var(--m-field);
+  border-color: var(--m-line);
+}
+
+/* Queue / History cards */
+.m-shell .task-item {
+  margin-bottom: 12px;
+  padding: 14px;
+  border: 1px solid var(--m-line);
+  border-radius: 18px;
+  background: var(--m-surface);
+  box-shadow: var(--m-shadow);
+}
+
+.m-shell .task-top {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.m-shell .task-top > div:first-child {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.m-shell .task-top > div:last-child {
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.m-shell .task-title {
+  overflow: visible;
+  color: var(--m-ink);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.45;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.m-shell .status-pill {
+  padding: 3px 9px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.m-shell .progress-track {
+  height: 6px;
+  margin: 8px 0;
+  background: var(--m-field);
+}
+
+.m-shell .progress-bar {
+  background: linear-gradient(90deg, var(--m-accent), #ff9fbd);
+}
+
+.m-shell .progress-bar.completed {
+  background: var(--m-success);
+}
+
+.m-shell .progress-bar.failed {
+  background: var(--m-danger);
+}
+
+.m-shell .task-meta {
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--m-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.m-shell .task-meta > span {
+  flex-shrink: 1 !important;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.m-shell .task-meta > span + span {
+  margin-left: 0 !important;
+}
+
+/* --------------------------------------------------------------------------
+   Reduced motion
+   -------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .m-shell *,
+  .m-shell *::before,
+  .m-shell *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Android chooses status icon colors from the system mode, even with an app override. */
+.m-shell::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: env(safe-area-inset-top);
+  pointer-events: none;
+}
+@media (prefers-color-scheme: light) {
+  [data-theme="dark"] .m-shell::before { background: #f3d9e4; }
+}
+@media (prefers-color-scheme: dark) {
+  [data-theme="light"] .m-shell::before { background: #432938; }
+}
+.m-shell .page-header > .toolbar-group:not(:has(button:enabled)) { display: none; }

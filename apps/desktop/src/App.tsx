@@ -1,3 +1,5 @@
+import { MobileShell } from "./mobile/MobileShell";
+import { MobileParse } from "./mobile/MobileParse";
 import { useEffect, useState } from "react";
 import { api } from "./api";
 import { BatchView } from "./components/BatchView";
@@ -133,6 +135,55 @@ export default function App() {
         ? "主题：浅色模式"
         : "主题：深色模式";
 
+  const loginDialog = showLogin && (
+    <LoginModal
+      onClose={() => setShowLogin(false)}
+      onSuccess={(u) => {
+        setUser(u);
+        setShowLogin(false);
+      }}
+    />
+  );
+
+  if (/Android/i.test(navigator.userAgent)) {
+    return (
+      <>
+        <MobileShell
+          tab={tab === "batch" ? "parse" : tab}
+          onTab={setTab}
+          activeCount={activeCount}
+          theme={themeMode}
+          onTheme={cycleTheme}
+          user={user}
+          onLogin={() => setShowLogin(true)}
+          onLogout={handleLogout}
+        >
+          <div hidden={tab !== "parse"}>
+            <MobileParse
+              key={user?.uid ?? "guest"}
+              defaultQn={config?.defaultQn ?? 80}
+              defaultMode={config?.downloadMode ?? "all"}
+              user={user}
+              onOpenLogin={() => setShowLogin(true)}
+              onTasksEnqueued={() => setTab("queue")}
+            />
+          </div>
+          {tab === "queue" && (
+            <QueueView tasks={tasks} onRefresh={async () => setTasks(await api.listTasks())} />
+          )}
+          {tab === "history" && <HistoryView />}
+          {tab === "settings" && (
+            <section className="m-preferences">
+              <h2>偏好设置</h2>
+              <button onClick={cycleTheme}>外观主题<span>{themeLabel.replace("主题：", "")} ›</span></button>
+            </section>
+          )}
+        </MobileShell>
+        {loginDialog}
+      </>
+    );
+  }
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -258,15 +309,7 @@ export default function App() {
         )}
       </main>
 
-      {showLogin && (
-        <LoginModal
-          onClose={() => setShowLogin(false)}
-          onSuccess={(u) => {
-            setUser(u);
-            setShowLogin(false);
-          }}
-        />
-      )}
+      {loginDialog}
     </div>
   );
 }
