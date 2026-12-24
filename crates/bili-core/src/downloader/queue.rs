@@ -40,6 +40,21 @@ pub(crate) struct PersistedQueueEntry {
     pub progress: f64,
     pub notice: Option<String>,
     pub was_paused: bool,
+    #[serde(default)]
+    pub published_main: Option<PublishedMainCheckpoint>,
+}
+
+/// Durable checkpoint recorded after the main output has been publicly exported
+/// but before sidecar downloads / final bookkeeping settle the task.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PublishedMainCheckpoint {
+    pub output_path: String,
+    #[serde(default)]
+    pub content_uri: Option<String>,
+    pub file_size: u64,
+    pub real_qn: u32,
+    pub staging_base: PathBuf,
 }
 
 /// Load persisted unfinished/paused queue entries from `path`.
@@ -215,6 +230,8 @@ pub(crate) struct TaskEntry {
     pub owner_key: Option<String>,
     /// True while an executor or cleanup task is actively draining this generation.
     pub has_executor: bool,
+    /// Publicly exported main output checkpoint for crash recovery across sidecars.
+    pub published_main: Option<PublishedMainCheckpoint>,
 }
 
 /// Unified queue state protected by ONE `RwLock`, eliminating AB-BA lock inversion.
