@@ -185,3 +185,17 @@ export interface NotificationPermissionResult {
   prompted: boolean;
   openedSettings: boolean;
 }
+
+export interface StorageSummary {
+  workCacheBytes: number;
+  workCacheFiles: number;
+  activeOrPausedTasks: number;
+  repoCount: number;
+  historyCount: number;
+  exportDirLabel: string;
+}
+
+export interface CacheCleanResult {
+  freedBytes: number;
+  removedFiles: number;
+}

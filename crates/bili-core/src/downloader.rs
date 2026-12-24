@@ -1994,60 +1994,67 @@ impl DownloadManager {
 
         if req.download_danmaku && clip.cid > 0 {
             let url = format!("https://api.bilibili.com/x/v1/dm/list.so?oid={}", clip.cid);
-            if let Ok(staging) = StagingFile::create_exclusive(staging_base, ".ass") {
-                if self
-                    .download_danmaku_to_ass(&url, &staging.path)
-                    .await
-                    .is_ok()
-                {
-                    if let Err(e) = self
-                        .publish_sidecar(&staging, parent, &stem, ".ass", signal)
-                        .await
-                    {
-                        warnings.push(format!("弹幕未写入: {e}"));
+            match StagingFile::create_exclusive(staging_base, ".ass") {
+                Ok(staging) => match self.download_danmaku_to_ass(&url, &staging.path).await {
+                    Ok(()) => {
+                        if let Err(e) = self
+                            .publish_sidecar(&staging, parent, &stem, ".ass", signal)
+                            .await
+                        {
+                            warnings.push(format!("弹幕未写入: {e}"));
+                        }
                     }
-                }
+                    Err(e) => warnings.push(format!("弹幕获取失败: {e}")),
+                },
+                Err(e) => warnings.push(format!("弹幕暂存失败: {e}")),
             }
         }
         if req.download_subtitle && clip.av_id.starts_with("BV") {
-            if let Ok(ResolvedMediaWithMeta {
-                media: ResolvedMedia::Subtitle { url, lang },
-                ..
-            }) = crate::parsers::video::resolve_subtitle(&self.client, &clip.av_id, clip.cid)
+            match crate::parsers::video::resolve_subtitle(&self.client, &clip.av_id, clip.cid)
                 .await
                 .map(ResolvedMediaWithMeta::plain)
             {
-                let ext = format!(".{lang}.srt");
-                if let Ok(staging) = StagingFile::create_exclusive(staging_base, &ext) {
-                    if self
-                        .download_subtitle_to_srt(&url, &staging.path)
-                        .await
-                        .is_ok()
-                    {
-                        if let Err(e) = self
-                            .publish_sidecar(&staging, parent, &stem, &ext, signal)
-                            .await
-                        {
-                            warnings.push(format!("字幕未写入: {e}"));
-                        }
+                Ok(ResolvedMediaWithMeta {
+                    media: ResolvedMedia::Subtitle { url, lang },
+                    ..
+                }) => {
+                    let ext = format!(".{lang}.srt");
+                    match StagingFile::create_exclusive(staging_base, &ext) {
+                        Ok(staging) => match self.download_subtitle_to_srt(&url, &staging.path).await {
+                            Ok(()) => {
+                                if let Err(e) = self
+                                    .publish_sidecar(&staging, parent, &stem, &ext, signal)
+                                    .await
+                                {
+                                    warnings.push(format!("字幕未写入: {e}"));
+                                }
+                            }
+                            Err(e) => warnings.push(format!("字幕下载失败: {e}")),
+                        },
+                        Err(e) => warnings.push(format!("字幕暂存失败: {e}")),
                     }
                 }
+                Ok(_) => {}
+                Err(e) => warnings.push(format!("字幕未获取: {e}")),
             }
         }
         if req.download_cover && !clip.pic_preview.is_empty() {
-            if let Ok(staging) = StagingFile::create_exclusive(staging_base, ".jpg") {
-                if self
+            match StagingFile::create_exclusive(staging_base, ".jpg") {
+                Ok(staging) => match self
                     .download_raw_bytes_to_file(&clip.pic_preview, &clip.av_id, &staging.path)
                     .await
-                    .is_ok()
                 {
-                    if let Err(e) = self
-                        .publish_sidecar(&staging, parent, &stem, ".jpg", signal)
-                        .await
-                    {
-                        warnings.push(format!("封面未写入: {e}"));
+                    Ok(()) => {
+                        if let Err(e) = self
+                            .publish_sidecar(&staging, parent, &stem, ".jpg", signal)
+                            .await
+                        {
+                            warnings.push(format!("封面未写入: {e}"));
+                        }
                     }
-                }
+                    Err(e) => warnings.push(format!("封面下载失败: {e}")),
+                },
+                Err(e) => warnings.push(format!("封面暂存失败: {e}")),
             }
         }
 
@@ -2104,9 +2111,12 @@ impl DownloadManager {
             .client
             .build_api_headers("https://www.bilibili.com/")
             .await;
+        // Bilibili's `dm/list.so` advertises `Content-Encoding: deflate` while returning a raw
+        // RFC 1951 deflate stream (no zlib header), which fails reqwest's automatic zlib decoder.
+        // Use `media_http()` (auto-decompression disabled) and decode explicitly below.
         let resp = self
             .client
-            .http()
+            .media_http()
             .get(url)
             .headers(headers)
             .send()
@@ -2117,11 +2127,31 @@ impl DownloadManager {
         let xml = if bytes.starts_with(b"<?xml") || bytes.starts_with(b"<i") {
             String::from_utf8_lossy(&bytes).to_string()
         } else {
-            let mut decoder = DeflateDecoder::new(&bytes[..]);
             let mut decoded = String::new();
-            match decoder.read_to_string(&mut decoded) {
-                Ok(_) => decoded,
-                Err(_) => String::from_utf8_lossy(&bytes).to_string(),
+            if DeflateDecoder::new(&bytes[..]).read_to_string(&mut decoded).is_ok()
+                && !decoded.is_empty()
+            {
+                decoded
+            } else {
+                let mut zlib_decoded = String::new();
+                if flate2::read::ZlibDecoder::new(&bytes[..])
+                    .read_to_string(&mut zlib_decoded)
+                    .is_ok()
+                    && !zlib_decoded.is_empty()
+                {
+                    zlib_decoded
+                } else {
+                    let mut gz_decoded = String::new();
+                    if flate2::read::GzDecoder::new(&bytes[..])
+                        .read_to_string(&mut gz_decoded)
+                        .is_ok()
+                        && !gz_decoded.is_empty()
+                    {
+                        gz_decoded
+                    } else {
+                        String::from_utf8_lossy(&bytes).to_string()
+                    }
+                }
             }
         };
         Ok(xml)

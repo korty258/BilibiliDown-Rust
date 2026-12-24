@@ -3,7 +3,7 @@ use bili_core::config::AppConfig;
 use bili_core::history::DownloadHistoryEntry;
 use bili_core::model::{
     ClipInfo, CookieRefreshResult, DownloadMode, DownloadRequest, DownloadTaskSnapshot,
-    QrLoginSession, QrPollStatus, UserInfo, VideoInfo,
+    QrLoginSession, QrPollStatus, TaskStatus, UserInfo, VideoInfo,
 };
 use bili_core::naming::format_clip_name;
 use bili_core::BiliEngine;
@@ -39,6 +39,24 @@ pub struct NotificationPermissionResult {
     pub granted: bool,
     pub prompted: bool,
     pub opened_settings: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageSummary {
+    pub work_cache_bytes: u64,
+    pub work_cache_files: u64,
+    pub active_or_paused_tasks: usize,
+    pub repo_count: usize,
+    pub history_count: usize,
+    pub export_dir_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheCleanResult {
+    pub freed_bytes: u64,
+    pub removed_files: u64,
 }
 
 struct AppState {
@@ -294,6 +312,243 @@ async fn check_ffmpeg(state: State<'_, AppState>) -> Result<String, String> {
 #[tauri::command]
 async fn get_repo_count(state: State<'_, AppState>) -> Result<usize, String> {
     Ok(state.engine.repo_count().await)
+}
+
+fn is_active_or_paused_status(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Queued
+            | TaskStatus::Resolving
+            | TaskStatus::Downloading
+            | TaskStatus::Muxing
+            | TaskStatus::Paused
+    )
+}
+
+fn is_orphan_staging_file_name(name: &str) -> bool {
+    name.starts_with(".bili-") && name.contains(".tmp")
+}
+
+fn is_real_directory(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn scan_cache_dir(dir: &std::path::Path, bytes: &mut u64, files: &mut u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            scan_cache_dir(&path, bytes, files);
+        } else if file_type.is_file() {
+            if let Ok(metadata) = entry.metadata() {
+                *bytes = bytes.saturating_add(metadata.len());
+                *files = files.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn scan_orphan_staging_files(
+    dir: &std::path::Path,
+    skip_work_dir: bool,
+    bytes: &mut u64,
+    files: &mut u64,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            if skip_work_dir && entry.file_name() == ".bili-work" {
+                continue;
+            }
+            scan_orphan_staging_files(&path, false, bytes, files);
+        } else if file_type.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if is_orphan_staging_file_name(&name) {
+                if let Ok(metadata) = entry.metadata() {
+                    *bytes = bytes.saturating_add(metadata.len());
+                    *files = files.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+fn scan_download_cache(save_root: &std::path::Path) -> (u64, u64) {
+    if !save_root.exists() {
+        return (0, 0);
+    }
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let work_dir = save_root.join(".bili-work");
+    if is_real_directory(&work_dir) {
+        scan_cache_dir(&work_dir, &mut bytes, &mut files);
+    }
+    scan_orphan_staging_files(save_root, true, &mut bytes, &mut files);
+    (bytes, files)
+}
+
+fn clean_cache_dir(dir: &std::path::Path, result: &mut CacheCleanResult) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_symlink() {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if file_type.is_dir() {
+            clean_cache_dir(&path, result);
+        } else if file_type.is_file() {
+            let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            if std::fs::remove_file(&path).is_ok() {
+                result.freed_bytes = result.freed_bytes.saturating_add(size);
+                result.removed_files = result.removed_files.saturating_add(1);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+fn clean_orphan_staging_files(
+    dir: &std::path::Path,
+    skip_work_dir: bool,
+    result: &mut CacheCleanResult,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            if skip_work_dir && entry.file_name() == ".bili-work" {
+                continue;
+            }
+            clean_orphan_staging_files(&path, false, result);
+        } else if file_type.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if is_orphan_staging_file_name(&name) {
+                let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                if std::fs::remove_file(&path).is_ok() {
+                    result.freed_bytes = result.freed_bytes.saturating_add(size);
+                    result.removed_files = result.removed_files.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+fn remove_empty_subdirs(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        remove_empty_subdirs(&path);
+        subdirs.push(path);
+    }
+    for subdir in subdirs {
+        let _ = std::fs::remove_dir(&subdir);
+    }
+}
+
+fn clean_download_cache(save_root: &std::path::Path) -> CacheCleanResult {
+    let mut result = CacheCleanResult {
+        freed_bytes: 0,
+        removed_files: 0,
+    };
+    if !save_root.exists() {
+        return result;
+    }
+    let work_dir = save_root.join(".bili-work");
+    if is_real_directory(&work_dir) {
+        clean_cache_dir(&work_dir, &mut result);
+    }
+    clean_orphan_staging_files(save_root, true, &mut result);
+    remove_empty_subdirs(save_root);
+    result
+}
+
+#[tauri::command]
+async fn get_storage_summary(state: State<'_, AppState>) -> Result<StorageSummary, String> {
+    let cfg = state.engine.get_config().await;
+    let tasks = state.engine.list_tasks().await;
+    let active_or_paused_tasks = tasks
+        .iter()
+        .filter(|task| is_active_or_paused_status(task.status))
+        .count();
+    let repo_count = state.engine.repo_count().await;
+    let history_count = state.engine.list_history(None).await.len();
+    let save_root = PathBuf::from(&cfg.save_path);
+    let (work_cache_bytes, work_cache_files) =
+        tokio::task::spawn_blocking(move || scan_download_cache(&save_root))
+            .await
+            .map_err(err_str)?;
+    #[cfg(target_os = "android")]
+    let export_dir_label = "Download/BilibiliDown".to_string();
+    #[cfg(not(target_os = "android"))]
+    let export_dir_label = cfg.save_path.clone();
+    Ok(StorageSummary {
+        work_cache_bytes,
+        work_cache_files,
+        active_or_paused_tasks,
+        repo_count,
+        history_count,
+        export_dir_label,
+    })
+}
+
+#[tauri::command]
+async fn clear_download_cache(state: State<'_, AppState>) -> Result<CacheCleanResult, String> {
+    let tasks = state.engine.list_tasks().await;
+    if tasks
+        .iter()
+        .any(|task| is_active_or_paused_status(task.status))
+    {
+        return Err("当前有进行中或已暂停的下载任务，请先完成或取消后再清理缓存".to_string());
+    }
+    let cfg = state.engine.get_config().await;
+    let save_root = PathBuf::from(&cfg.save_path);
+    tokio::task::spawn_blocking(move || clean_download_cache(&save_root))
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -832,7 +1087,76 @@ pub fn run() {
             request_notification_permission,
             sync_background_service,
             preview_name,
+            get_storage_summary,
+            clear_download_cache,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BilibiliDown Rust Tauri application");
+}
+
+#[cfg(test)]
+mod storage_cache_tests {
+    use super::{clean_download_cache, scan_download_cache};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempRoot {
+        path: PathBuf,
+    }
+
+    impl TempRoot {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "bili-storage-cache-test-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn scan_and_clean_only_private_cache_files() {
+        let root = TempRoot::new("scan-clean");
+        let work_dir = root.path.join(".bili-work").join("v1").join("abc");
+        fs::create_dir_all(&work_dir).unwrap();
+        let part_path = work_dir.join("seg-0000.part");
+        fs::write(&part_path, b"0123456789").unwrap();
+
+        let subdir = root.path.join("subdir");
+        fs::create_dir_all(&subdir).unwrap();
+        let staging_path = subdir.join(".bili-123-1.tmp.mp4");
+        fs::write(&staging_path, b"abcdef").unwrap();
+
+        let keep_path = root.path.join("keep.mp4");
+        fs::write(&keep_path, b"keep-video-content").unwrap();
+        let config_path = root.path.join("bili-rust.json");
+        fs::write(&config_path, b"{}").unwrap();
+
+        let (bytes, files) = scan_download_cache(&root.path);
+        assert_eq!(bytes, 16);
+        assert_eq!(files, 2);
+
+        let result = clean_download_cache(&root.path);
+        assert_eq!(result.freed_bytes, 16);
+        assert_eq!(result.removed_files, 2);
+        assert!(!part_path.exists());
+        assert!(!staging_path.exists());
+        assert!(!root.path.join(".bili-work").exists());
+        assert_eq!(fs::read(&keep_path).unwrap(), b"keep-video-content");
+        assert_eq!(fs::read(&config_path).unwrap(), b"{}");
+
+        assert_eq!(scan_download_cache(&root.path), (0, 0));
+    }
 }

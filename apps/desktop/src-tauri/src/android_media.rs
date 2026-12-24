@@ -862,15 +862,21 @@ fn normalize_extension(extension: &str) -> String {
 }
 
 fn mime_type_for_extension(extension: &str) -> &'static str {
-    match normalize_extension(extension).as_str() {
-        ".mp4" => "video/mp4",
-        ".m4a" => "audio/mp4",
-        ".flac" => "audio/flac",
-        ".mp3" => "audio/mpeg",
-        ".jpg" | ".jpeg" => "image/jpeg",
-        ".png" => "image/png",
-        ".webp" => "image/webp",
-        ".srt" | ".ass" => "text/plain",
+    let last_segment = extension
+        .trim()
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match last_segment.as_str() {
+        "mp4" => "video/mp4",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "mp3" => "audio/mpeg",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "srt" | "ass" => "application/octet-stream",
         _ => "application/octet-stream",
     }
 }

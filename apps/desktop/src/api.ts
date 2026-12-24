@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppConfig,
   BatchRunReport,
+  CacheCleanResult,
   CookieRefreshResult,
   DownloadHistoryEntry,
   DownloadMode,
@@ -12,6 +13,7 @@ import type {
   NotificationStatus,
   QrLoginSession,
   QrPollStatus,
+  StorageSummary,
   UserInfo,
   VideoInfo,
 } from "./types";
@@ -117,6 +119,10 @@ export const api = {
     }),
 
   syncBackgroundService: () => invoke<void>("sync_background_service"),
+
+  getStorageSummary: () => invoke<StorageSummary>("get_storage_summary"),
+
+  clearDownloadCache: () => invoke<CacheCleanResult>("clear_download_cache"),
 
   previewName: (nameFormat: string) =>
     invoke<string>("preview_name", { nameFormat }),

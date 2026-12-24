@@ -2,6 +2,7 @@ import { MobileLogin } from "./mobile/MobileLogin";
 import { useMobileSession } from "./mobile/useMobileSession";
 import { MobileShell } from "./mobile/MobileShell";
 import { MobileParse } from "./mobile/MobileParse";
+import { MobileSettings } from "./mobile/MobileSettings";
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { BatchView } from "./components/BatchView";
@@ -247,32 +248,42 @@ export default function App() {
           )}
           {tab === "history" && <HistoryView isAndroid />}
           {tab === "settings" && (
-            <section className="m-preferences">
-              <h2>账号与偏好</h2>
-              <button disabled={session.busy} onClick={() => void session.check()}>
-                登录状态<span>{session.busy ? "检查中…" : "检查并刷新"}</span>
-              </button>
-              {session.message && <p className="ml-note" role="status">{session.message}</p>}
-              {!user && session.canClear && (
-                <button disabled={session.busy} onClick={session.logout}>清除本机登录信息</button>
-              )}
-              <button onClick={cycleTheme}>外观主题<span>{themeLabel.replace("主题：", "")} ›</span></button>
-              <button
-                onClick={async () => {
-                  try {
-                    await api.requestNotificationPermission(true);
-                    setNotifStatus(await api.getNotificationStatus());
-                  } catch {
-                    // ignore notification permission errors
-                  }
-                }}
-              >
-                后台下载通知
-                <span>
-                  {notifStatus?.granted ? "已开启" : "未开启 · 去开启"}
-                </span>
-              </button>
-            </section>
+            <MobileSettings
+              config={config}
+              onConfigChange={(next) => {
+                setConfig(next);
+                if (
+                  next.theme === "light" ||
+                  next.theme === "dark" ||
+                  next.theme === "system"
+                ) {
+                  setThemeMode(next.theme);
+                }
+              }}
+              user={user}
+              session={{
+                busy: session.busy,
+                message: session.message,
+                canClear: session.canClear,
+                check: () => session.check(),
+                logout: () => {
+                  void session.logout();
+                },
+              }}
+              themeLabel={themeLabel}
+              onCycleTheme={() => {
+                void cycleTheme();
+              }}
+              notifStatus={notifStatus}
+              onRequestNotif={async () => {
+                try {
+                  await api.requestNotificationPermission(true);
+                  setNotifStatus(await api.getNotificationStatus());
+                } catch {
+                  // ignore notification permission errors
+                }
+              }}
+            />
           )}
           {showLogin && (
             <MobileLogin

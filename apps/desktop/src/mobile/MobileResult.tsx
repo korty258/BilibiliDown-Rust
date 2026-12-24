@@ -148,6 +148,9 @@ export function MobileResult({
   });
   const [qn, setQn] = useState<number>(defaultQn);
   const [mode, setMode] = useState<DownloadMode>(defaultMode);
+  const [downloadDanmaku, setDownloadDanmaku] = useState(false);
+  const [downloadSubtitle, setDownloadSubtitle] = useState(false);
+  const [downloadCover, setDownloadCover] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
@@ -176,6 +179,9 @@ export function MobileResult({
     setSelectedKeys(first ? new Set([clipKey(first, 0)]) : new Set());
     setQn(defaultQn);
     setMode(defaultMode);
+    setDownloadDanmaku(false);
+    setDownloadSubtitle(false);
+    setDownloadCover(false);
     userChangedQn.current = false;
     userChangedMode.current = false;
     setSubmitError(null);
@@ -272,9 +278,9 @@ export function MobileResult({
       clip,
       qn,
       mode: specialMode ? undefined : mode,
-      downloadDanmaku: false,
-      downloadSubtitle: false,
-      downloadCover: false,
+      downloadDanmaku: specialMode ? false : downloadDanmaku,
+      downloadSubtitle: specialMode ? false : downloadSubtitle,
+      downloadCover: specialMode ? false : downloadCover,
     }));
 
     try {
@@ -380,6 +386,51 @@ export function MobileResult({
             <ChevronDownIcon />
           </div>
         </div>
+        {!specialMode && (
+          <div className="mr-extras">
+            <span className="mr-extras-label">附带下载</span>
+            <div className="mr-extras-chips">
+              <button
+                type="button"
+                className={`mr-extra-chip${downloadDanmaku ? " mr-extra-chip--on" : ""}`}
+                aria-pressed={downloadDanmaku}
+                onClick={() => {
+                  setDownloadDanmaku((prev) => !prev);
+                  clearFeedback();
+                }}
+              >
+                弹幕 (.ass)
+              </button>
+              <button
+                type="button"
+                className={`mr-extra-chip${downloadSubtitle ? " mr-extra-chip--on" : ""}`}
+                aria-pressed={downloadSubtitle}
+                onClick={() => {
+                  setDownloadSubtitle((prev) => !prev);
+                  clearFeedback();
+                }}
+              >
+                字幕 (.srt)
+              </button>
+              <button
+                type="button"
+                className={`mr-extra-chip${downloadCover ? " mr-extra-chip--on" : ""}`}
+                aria-pressed={downloadCover}
+                onClick={() => {
+                  setDownloadCover((prev) => !prev);
+                  clearFeedback();
+                }}
+              >
+                封面 (.jpg)
+              </button>
+            </div>
+            {downloadSubtitle && !user && (
+              <p className="mr-extras-hint">
+                CC 字幕通常需登录后才可获取，主视频不受影响
+              </p>
+            )}
+          </div>
+        )}
         {notice && (
           <div className="mr-notice" role="status">
             <AlertIcon />
