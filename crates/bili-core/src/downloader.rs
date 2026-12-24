@@ -24,7 +24,7 @@ use crate::client::BiliClient;
 use crate::config::AppConfig;
 use crate::danmuku::{subtitle_json_to_srt, write_danmaku_ass_file};
 use crate::error::{BiliError, Result};
-use crate::history::DownloadHistory;
+use crate::history::{DownloadHistory, DownloadHistoryEntry};
 use crate::model::{
     ClipInfo, DownloadFormat, DownloadMode, DownloadRequest, DownloadTaskSnapshot,
     QualityRequirement, ResolvedMedia, TaskStatus, VideoQuality,
@@ -1347,7 +1347,7 @@ impl DownloadManager {
                     let out_str = committed.output_path.clone();
                     let file_size = committed.file_size;
                     let content_uri = committed.content_uri.clone();
-                    let _ = self.history.read().await.record_with_uri(
+                    let _ = self.history.read().await.record_full(
                         &req.clip.av_id,
                         req.clip.cid,
                         req.clip.page,
@@ -1358,6 +1358,7 @@ impl DownloadManager {
                         &out_str,
                         file_size,
                         content_uri.clone(),
+                        Some(frozen.effective_mode),
                     );
                     #[cfg(test)]
                     if let Some(ref counter) = self.test_hooks.side_effect_counter {
@@ -4138,8 +4139,18 @@ impl DownloadManager {
         );
         if !matches.is_empty() {
             for entry in &matches {
+                if clip.cid > 0 && entry.cid > 0 && entry.cid != clip.cid {
+                    continue;
+                }
                 let p = Path::new(&entry.output_path);
-                if path_matches_download_mode(p, clip, mode, &cfg.suffix_for_audio_only)
+                if history_entry_matches_download_mode(
+                    entry,
+                    p,
+                    clip,
+                    qn,
+                    mode,
+                    &cfg.suffix_for_audio_only,
+                )
                     && self
                         .platform
                         .output_exists(entry.output_path.clone(), entry.content_uri.clone())
@@ -4148,6 +4159,19 @@ impl DownloadManager {
                     return Some((entry.output_path.clone(), entry.content_uri.clone()));
                 }
             }
+            return None;
+        }
+
+        // Without any history entry we cannot tell whether an existing plain `.mp4` on disk
+        // was produced by `All` (with audio) or `VideoOnly` (silent), so never guess-skip
+        // normal video resources for those modes. Special resources and AudioOnly keep using
+        // the extension-based disk fallback.
+        let is_special_resource = clip.av_id.starts_with("cv")
+            || clip.av_id.starts_with("opus")
+            || clip.av_id.starts_with("au")
+            || qn == 800
+            || qn == 801;
+        if !is_special_resource && matches!(mode, DownloadMode::All | DownloadMode::VideoOnly) {
             return None;
         }
 
@@ -5156,6 +5180,37 @@ fn path_matches_download_mode(
     }
 }
 
+fn history_entry_matches_download_mode(
+    entry: &DownloadHistoryEntry,
+    path: &Path,
+    clip: &ClipInfo,
+    qn: u32,
+    mode: DownloadMode,
+    audio_suffix: &str,
+) -> bool {
+    let is_special_resource = clip.av_id.starts_with("cv")
+        || clip.av_id.starts_with("opus")
+        || clip.av_id.starts_with("au")
+        || qn == 800
+        || qn == 801;
+    if is_special_resource {
+        return path_matches_download_mode(path, clip, mode, audio_suffix);
+    }
+    match mode {
+        DownloadMode::All | DownloadMode::VideoOnly => {
+            entry.mode == Some(mode)
+                && path_matches_download_mode(path, clip, mode, audio_suffix)
+        }
+        DownloadMode::AudioOnly => {
+            let mode_ok = match entry.mode {
+                Some(m) => m == DownloadMode::AudioOnly,
+                None => path_matches_download_mode(path, clip, mode, audio_suffix),
+            };
+            mode_ok && path_matches_download_mode(path, clip, mode, audio_suffix)
+        }
+    }
+}
+
 fn guess_image_extension(url: &str) -> &'static str {
     let lower = url.to_lowercase();
     if lower.contains(".png") {
@@ -5197,7 +5252,10 @@ fn is_retryable_download_error(err: &BiliError) -> bool {
     !(msg.contains("目标文件已存在")
         || msg.contains("已拒绝覆盖")
         || msg.contains("无覆盖")
-        || msg.contains("零字节"))
+        || msg.contains("零字节")
+        || msg.contains("避免生成无声视频")
+        || msg.contains("暂无兼容编码流")
+        || msg.contains("No compatible video codec"))
 }
 
 #[cfg(test)]
@@ -9161,6 +9219,204 @@ fn main() {
             .collect();
         assert_eq!(backups.len(), 1, "expected exactly one corrupt queue backup");
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), corrupt);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_history_without_mode_is_not_treated_as_complete_video() {
+        let dir = mk_temp_dir("dedup_legacy_mode");
+        let platform = Arc::new(MockPlatform::default());
+        let (mgr, cfg_arc) =
+            make_manager_with_platform(&dir, 2, TestHooks::default(), platform.clone()).await;
+        let cfg = cfg_arc.read().await.clone();
+        let clip = sample_clip(
+            "BV1LegacyMode",
+            321,
+            "LegacyMovie",
+            "http://127.0.0.1:9/x.jpg",
+        );
+        let legacy_mp4 = dir.join("downloads").join("LegacyMovie.mp4");
+        std::fs::write(&legacy_mp4, b"legacy-silent-or-complete").unwrap();
+        mgr.history
+            .read()
+            .await
+            .record(
+                &clip.av_id,
+                clip.cid,
+                clip.page,
+                &clip.av_title,
+                &clip.title,
+                &clip.up_name,
+                80,
+                legacy_mp4.to_str().unwrap(),
+                27,
+            )
+            .unwrap();
+        assert_eq!(
+            mgr.history.read().await.list(None)[0].mode,
+            None,
+            "legacy record() must leave mode as None"
+        );
+
+        assert_eq!(
+            mgr.find_existing_downloaded_file(&clip, 80, DownloadMode::All, &cfg)
+                .await,
+            None,
+            "legacy history without mode must not be skipped for All"
+        );
+        assert_eq!(
+            mgr.find_existing_downloaded_file(&clip, 80, DownloadMode::VideoOnly, &cfg)
+                .await,
+            None,
+            "legacy history without mode must not be skipped for VideoOnly"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn history_dedup_tracks_mode_bidirectionally_and_rejects_cid_mismatch() {
+        let dir = mk_temp_dir("dedup_mode_aware");
+        let platform = Arc::new(MockPlatform::default());
+        let (mgr, cfg_arc) =
+            make_manager_with_platform(&dir, 2, TestHooks::default(), platform.clone()).await;
+        let cfg = cfg_arc.read().await.clone();
+        let clip = sample_clip("BV1ModeDedup", 432, "ModeDedup", "http://127.0.0.1:9/x.jpg");
+
+        let video_uri = "content://media/external/downloads/mode-video-only";
+        let add_uri = |uri: &str| {
+            platform
+                .state
+                .existing_uris
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(uri.to_string());
+        };
+        let clear_uris = || {
+            platform
+                .state
+                .existing_uris
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        };
+
+        mgr.history
+            .read()
+            .await
+            .record_full(
+                &clip.av_id,
+                clip.cid,
+                clip.page,
+                &clip.av_title,
+                &clip.title,
+                &clip.up_name,
+                80,
+                "Download/BilibiliDown/ModeVideo.mp4",
+                11,
+                Some(video_uri.to_string()),
+                Some(DownloadMode::VideoOnly),
+            )
+            .unwrap();
+        add_uri(video_uri);
+
+        assert_eq!(
+            mgr.find_existing_downloaded_file(&clip, 80, DownloadMode::All, &cfg)
+                .await,
+            None,
+            "VideoOnly file must not satisfy an All request"
+        );
+        assert_eq!(
+            mgr.find_existing_downloaded_file(&clip, 80, DownloadMode::VideoOnly, &cfg)
+                .await,
+            Some((
+                "Download/BilibiliDown/ModeVideo.mp4".to_string(),
+                Some(video_uri.to_string())
+            )),
+            "VideoOnly request must hit the existing VideoOnly file"
+        );
+
+        let all_uri = "content://media/external/downloads/mode-all";
+        mgr.history
+            .read()
+            .await
+            .record_full(
+                &clip.av_id,
+                clip.cid,
+                clip.page,
+                &clip.av_title,
+                &clip.title,
+                &clip.up_name,
+                80,
+                "Download/BilibiliDown/ModeAll.mp4",
+                22,
+                Some(all_uri.to_string()),
+                Some(DownloadMode::All),
+            )
+            .unwrap();
+        add_uri(all_uri);
+
+        assert_eq!(
+            mgr.find_existing_downloaded_file(&clip, 80, DownloadMode::VideoOnly, &cfg)
+                .await,
+            Some((
+                "Download/BilibiliDown/ModeVideo.mp4".to_string(),
+                Some(video_uri.to_string())
+            )),
+            "VideoOnly file must be hit even when a newer All entry also exists"
+        );
+        assert_eq!(
+            mgr.find_existing_downloaded_file(&clip, 80, DownloadMode::All, &cfg)
+                .await,
+            Some((
+                "Download/BilibiliDown/ModeAll.mp4".to_string(),
+                Some(all_uri.to_string())
+            )),
+            "All request must hit the existing All file, not the silent VideoOnly file"
+        );
+
+        // Simulate deletion of the MediaStore files: same-mode lookups must allow re-download.
+        clear_uris();
+        assert_eq!(
+            mgr.find_existing_downloaded_file(&clip, 80, DownloadMode::All, &cfg)
+                .await,
+            None,
+            "deleted All output must allow re-download"
+        );
+        assert_eq!(
+            mgr.find_existing_downloaded_file(&clip, 80, DownloadMode::VideoOnly, &cfg)
+                .await,
+            None,
+            "deleted VideoOnly output must allow re-download"
+        );
+
+        // Restore live files, then verify a different cid with the same av_id/page never matches.
+        add_uri(video_uri);
+        add_uri(all_uri);
+        let same_av_other_cid = sample_clip(
+            "BV1ModeDedup",
+            999,
+            "ModeDedup",
+            "http://127.0.0.1:9/x.jpg",
+        );
+        assert_eq!(
+            mgr.find_existing_downloaded_file(&same_av_other_cid, 80, DownloadMode::All, &cfg)
+                .await,
+            None,
+            "entry with a different cid must not be skipped"
+        );
+        assert_eq!(
+            mgr.find_existing_downloaded_file(
+                &same_av_other_cid,
+                80,
+                DownloadMode::VideoOnly,
+                &cfg
+            )
+            .await,
+            None,
+            "entry with a different cid must not be skipped for VideoOnly"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

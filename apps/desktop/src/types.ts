@@ -153,6 +153,7 @@ export interface DownloadHistoryEntry {
   upName: string;
   qn: number;
   outputPath: string;
+  mode?: DownloadMode | null;
   contentUri?: string | null;
   fileSize: number;
   downloadedAtMs: number;

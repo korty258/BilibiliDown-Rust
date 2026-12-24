@@ -22,6 +22,8 @@ pub struct DownloadHistoryEntry {
     pub file_size: u64,
     #[serde(default)]
     pub content_uri: Option<String>,
+    #[serde(default)]
+    pub mode: Option<crate::model::DownloadMode>,
     pub downloaded_at_ms: i64,
 }
 
@@ -107,6 +109,36 @@ impl DownloadHistory {
         file_size: u64,
         content_uri: Option<String>,
     ) -> Result<DownloadHistoryEntry> {
+        self.record_full(
+            av_id,
+            cid,
+            page,
+            av_title,
+            title,
+            up_name,
+            qn,
+            output_path,
+            file_size,
+            content_uri,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_full(
+        &self,
+        av_id: &str,
+        cid: u64,
+        page: u32,
+        av_title: &str,
+        title: &str,
+        up_name: &str,
+        qn: u32,
+        output_path: &str,
+        file_size: u64,
+        content_uri: Option<String>,
+        mode: Option<crate::model::DownloadMode>,
+    ) -> Result<DownloadHistoryEntry> {
         let entry = DownloadHistoryEntry {
             id: Uuid::new_v4().to_string(),
             av_id: av_id.to_string(),
@@ -119,6 +151,7 @@ impl DownloadHistory {
             output_path: output_path.to_string(),
             file_size,
             content_uri,
+            mode,
             downloaded_at_ms: Utc::now().timestamp_millis(),
         };
 
@@ -267,5 +300,58 @@ mod tests {
             })
             .collect();
         assert_eq!(backups.len(), 1);
+    }
+
+    #[test]
+    fn legacy_json_without_mode_defaults_to_none_and_record_full_persists_mode() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let legacy = r#"[
+            {
+                "id": "legacy-1",
+                "avId": "BV1Legacy",
+                "cid": 1,
+                "page": 1,
+                "avTitle": "Legacy",
+                "title": "P1",
+                "upName": "UP",
+                "qn": 80,
+                "outputPath": "/tmp/legacy.mp4",
+                "fileSize": 123,
+                "contentUri": null,
+                "downloadedAtMs": 1
+            }
+        ]"#;
+        fs::write(&path, legacy).unwrap();
+
+        let hist = DownloadHistory::open(&path).unwrap();
+        assert_eq!(hist.count(), 1);
+        assert_eq!(hist.list(None)[0].mode, None);
+
+        let recorded = hist
+            .record_full(
+                "BV1Legacy",
+                1,
+                1,
+                "Legacy",
+                "P1",
+                "UP",
+                80,
+                "/tmp/all.mp4",
+                456,
+                Some("content://uri".into()),
+                Some(crate::model::DownloadMode::All),
+            )
+            .unwrap();
+        assert_eq!(
+            recorded.mode,
+            Some(crate::model::DownloadMode::All)
+        );
+
+        let reloaded = DownloadHistory::open(&path).unwrap();
+        let entries = reloaded.list(None);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].mode, Some(crate::model::DownloadMode::All));
+        assert_eq!(entries[1].mode, None);
     }
 }

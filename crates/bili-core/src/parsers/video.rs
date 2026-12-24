@@ -545,6 +545,11 @@ pub(crate) fn parse_playurl_payload_with_meta_and_policy(
                                 policy.disallowed_video_codecs
                             )));
                         }
+                        // Never silently upgrade above the user's requested quality ceiling.
+                        let ceiling_qn = if qn > 0 { qn } else { u32::MAX };
+                        if real_qn > ceiling_qn {
+                            real_qn = ceiling_qn;
+                        }
                         let mut matching: Vec<&Value> = allowed
                             .iter()
                             .copied()
@@ -552,14 +557,26 @@ pub(crate) fn parse_playurl_payload_with_meta_and_policy(
                             .collect();
                         if matching.is_empty() {
                             // Current quality is missing or only has disallowed codecs:
-                            // downgrade to the highest compatible quality in this list.
+                            // downgrade to the highest compatible quality at or below the ceiling.
                             let best_qn = allowed
                                 .iter()
                                 .filter_map(|v| {
                                     v.get("id").and_then(Value::as_u64).map(|id| id as u32)
                                 })
+                                .filter(|id| *id <= ceiling_qn)
                                 .max()
-                                .unwrap_or(real_qn);
+                                .ok_or_else(|| {
+                                    let best_higher = allowed
+                                        .iter()
+                                        .filter_map(|v| {
+                                            v.get("id").and_then(Value::as_u64).map(|id| id as u32)
+                                        })
+                                        .max()
+                                        .unwrap_or(real_qn);
+                                    BiliError::Other(format!(
+                                        "所选画质 ({qn}) 及以下暂无兼容编码流，可用更高画质为 {best_higher}，请手动调整清晰度后重试"
+                                    ))
+                                })?;
                             real_qn = best_qn;
                             matching = allowed
                                 .iter()
@@ -579,35 +596,46 @@ pub(crate) fn parse_playurl_payload_with_meta_and_policy(
 
         if mode != DownloadMode::VideoOnly {
             let mut all_audios: Vec<&Value> = Vec::new();
+            let mut raw_audio_present = false;
             if let Some(audios) = dash.get("audio").and_then(Value::as_array) {
+                if !audios.is_empty() {
+                    raw_audio_present = true;
+                }
                 all_audios.extend(audios.iter());
             }
-            if real_qn == 126 {
-                if let Some(dolby_audios) = dash.pointer("/dolby/audio").and_then(Value::as_array) {
-                    all_audios.extend(dolby_audios.iter());
+            if let Some(dolby_audios) = dash.pointer("/dolby/audio").and_then(Value::as_array) {
+                if !dolby_audios.is_empty() {
+                    raw_audio_present = true;
                 }
+                all_audios.extend(dolby_audios.iter());
             }
             if let Some(flac_audio) = dash.pointer("/flac/audio") {
                 if flac_audio.is_object() {
+                    raw_audio_present = true;
                     all_audios.push(flac_audio);
                 }
             }
+            let has_video_track = !video_urls.is_empty();
+            if raw_audio_present && has_video_track && !policy.disallowed_mux_audio_ids.is_empty() {
+                all_audios.retain(|item| {
+                    !is_audio_id_disallowed(item, &policy.disallowed_mux_audio_ids)
+                });
+            }
             if !all_audios.is_empty() {
-                let has_video_track = !video_urls.is_empty();
-                if has_video_track && !policy.disallowed_mux_audio_ids.is_empty() {
-                    all_audios.retain(|item| {
-                        !is_audio_id_disallowed(item, &policy.disallowed_mux_audio_ids)
-                    });
-                }
-                if !all_audios.is_empty() {
-                    let preferred_audio: Vec<i32> = policy
-                        .preferred_audio_ids
-                        .clone()
-                        .unwrap_or_else(|| cfg.audio_quality_priority.clone());
-                    let selected_audio = select_by_audio_id(&all_audios, &preferred_audio);
-                    audio_urls = extract_stream_urls(selected_audio);
-                    audio_meta = extract_track_meta(selected_audio);
-                }
+                let preferred_audio: Vec<i32> = policy
+                    .preferred_audio_ids
+                    .clone()
+                    .unwrap_or_else(|| cfg.audio_quality_priority.clone());
+                let selected_audio = select_by_audio_id(&all_audios, &preferred_audio);
+                audio_urls = extract_stream_urls(selected_audio);
+                audio_meta = extract_track_meta(selected_audio);
+            } else if mode == DownloadMode::All && has_video_track && raw_audio_present {
+                // Bilibili DASH audio tracks are shared across all video qualities, so if every
+                // source audio track was rejected by the platform mux policy there is no
+                // compatible (video quality, audio track) combination to fall back to.
+                return Err(BiliError::Other(
+                    "当前视频仅提供当前平台原生封装不支持的音轨格式（如杜比/FLAC），已中止以避免生成无声视频；如需纯画面请切换为「仅视频」模式".into(),
+                ));
             }
         }
 
@@ -1121,5 +1149,318 @@ mod tests {
             }
             other => panic!("expected Dash, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn android_all_mode_rejects_dolby_only_audio_instead_of_silent_video() {
+        let cfg = AppConfig::default();
+        let policy = StreamPolicy::android_media_muxer();
+        let dolby_in_audio = json!({
+            "quality": 80,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/v80.m4s" }
+                ],
+                "audio": [
+                    { "id": 30250, "baseUrl": "https://cdn.example/dolby.m4s" }
+                ]
+            }
+        });
+        let err = parse_playurl_payload_with_policy(
+            &dolby_in_audio,
+            80,
+            DownloadMode::All,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .expect_err("All mode must not return a silent video for a dolby-only source");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("避免生成无声视频") && msg.contains("仅视频"),
+            "unexpected error: {msg}"
+        );
+
+        let dolby_section_only = json!({
+            "quality": 80,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/v80.m4s" }
+                ],
+                "dolby": {
+                    "audio": [
+                        { "id": 30250, "baseUrl": "https://cdn.example/dolby.m4s" }
+                    ]
+                }
+            }
+        });
+        let err = parse_playurl_payload_with_policy(
+            &dolby_section_only,
+            80,
+            DownloadMode::All,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .expect_err("All mode must reject dolby audio from dash.dolby.audio");
+        assert!(
+            err.to_string().contains("避免生成无声视频"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn android_all_mode_rejects_flac_only_audio_instead_of_silent_video() {
+        let cfg = AppConfig::default();
+        let policy = StreamPolicy::android_media_muxer();
+        let flac_only = json!({
+            "quality": 80,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/v80.m4s" }
+                ],
+                "audio": [
+                    { "id": 30251, "baseUrl": "https://cdn.example/flac.m4s" }
+                ],
+                "flac": {
+                    "audio": { "id": 30251, "baseUrl": "https://cdn.example/flac.m4s" }
+                }
+            }
+        });
+        let err = parse_playurl_payload_with_policy(
+            &flac_only,
+            80,
+            DownloadMode::All,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .expect_err("All mode must not return a silent video for a flac-only source");
+        assert!(
+            err.to_string().contains("避免生成无声视频"),
+            "unexpected error: {err}"
+        );
+
+        let flac_section_only = json!({
+            "quality": 80,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/v80.m4s" }
+                ],
+                "flac": {
+                    "audio": { "id": 30251, "baseUrl": "https://cdn.example/flac.m4s" }
+                }
+            }
+        });
+        let err = parse_playurl_payload_with_policy(
+            &flac_section_only,
+            80,
+            DownloadMode::All,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .expect_err("All mode must reject flac audio from dash.flac.audio");
+        assert!(
+            err.to_string().contains("避免生成无声视频"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn android_all_mode_selects_aac_when_mixed_with_dolby() {
+        let cfg = AppConfig::default();
+        let policy = StreamPolicy::android_media_muxer();
+        let payload = json!({
+            "quality": 80,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/v80.m4s" }
+                ],
+                "audio": [
+                    { "id": 30250, "baseUrl": "https://cdn.example/dolby.m4s" },
+                    { "id": 30216, "baseUrl": "https://cdn.example/aac64.m4s" },
+                    { "id": 30280, "baseUrl": "https://cdn.example/aac320.m4s" }
+                ]
+            }
+        });
+        match parse_playurl_payload_with_policy(
+            &payload,
+            80,
+            DownloadMode::All,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .unwrap()
+        {
+            ResolvedMedia::Dash {
+                video_urls,
+                audio_urls,
+                ..
+            } => {
+                assert_eq!(video_urls, vec!["https://cdn.example/v80.m4s"]);
+                assert_eq!(audio_urls, vec!["https://cdn.example/aac320.m4s"]);
+            }
+            other => panic!("expected Dash, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn all_mode_allows_true_silent_source() {
+        let cfg = AppConfig::default();
+        let policy = StreamPolicy::android_media_muxer();
+        let no_audio_field = json!({
+            "quality": 80,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/v80.m4s" }
+                ]
+            }
+        });
+        let empty_audio = json!({
+            "quality": 80,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/v80.m4s" }
+                ],
+                "audio": []
+            }
+        });
+        for payload in [no_audio_field, empty_audio] {
+            match parse_playurl_payload_with_policy(
+                &payload,
+                80,
+                DownloadMode::All,
+                &cfg,
+                "BV1Test",
+                1,
+                &policy,
+            )
+            .unwrap()
+            {
+                ResolvedMedia::Dash {
+                    video_urls,
+                    audio_urls,
+                    ..
+                } => {
+                    assert_eq!(video_urls, vec!["https://cdn.example/v80.m4s"]);
+                    assert!(audio_urls.is_empty());
+                }
+                other => panic!("expected Dash, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn video_only_allows_dolby_only_source() {
+        let cfg = AppConfig::default();
+        let policy = StreamPolicy::android_media_muxer();
+        let payload = json!({
+            "quality": 80,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/v80.m4s" }
+                ],
+                "audio": [
+                    { "id": 30250, "baseUrl": "https://cdn.example/dolby.m4s" }
+                ]
+            }
+        });
+        match parse_playurl_payload_with_policy(
+            &payload,
+            80,
+            DownloadMode::VideoOnly,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .unwrap()
+        {
+            ResolvedMedia::Dash {
+                video_urls,
+                audio_urls,
+                ..
+            } => {
+                assert_eq!(video_urls, vec!["https://cdn.example/v80.m4s"]);
+                assert!(audio_urls.is_empty());
+            }
+            other => panic!("expected Dash, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn android_policy_downgrade_never_exceeds_requested_quality() {
+        let cfg = AppConfig::default();
+        let policy = StreamPolicy::android_media_muxer();
+        let payload = json!({
+            "quality": 64,
+            "dash": {
+                "video": [
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/avc-80.m4s" },
+                    { "id": 64, "codecid": 13, "baseUrl": "https://cdn.example/av1-64.m4s" },
+                    { "id": 32, "codecid": 7, "baseUrl": "https://cdn.example/avc-32.m4s" }
+                ]
+            }
+        });
+        match parse_playurl_payload_with_policy(
+            &payload,
+            64,
+            DownloadMode::VideoOnly,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .unwrap()
+        {
+            ResolvedMedia::Dash {
+                video_urls,
+                real_qn,
+                ..
+            } => {
+                assert_eq!(real_qn, 32, "must downgrade at or below the requested ceiling");
+                assert_eq!(video_urls, vec!["https://cdn.example/avc-32.m4s"]);
+            }
+            other => panic!("expected Dash, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn android_policy_errors_when_only_higher_compatible_quality_exists() {
+        let cfg = AppConfig::default();
+        let policy = StreamPolicy::android_media_muxer();
+        let payload = json!({
+            "quality": 32,
+            "dash": {
+                "video": [
+                    { "id": 32, "codecid": 13, "baseUrl": "https://cdn.example/av1-32.m4s" },
+                    { "id": 80, "codecid": 7, "baseUrl": "https://cdn.example/avc-80.m4s" }
+                ]
+            }
+        });
+        let err = parse_playurl_payload_with_policy(
+            &payload,
+            32,
+            DownloadMode::VideoOnly,
+            &cfg,
+            "BV1Test",
+            1,
+            &policy,
+        )
+        .expect_err("must not silently upgrade to a higher quality");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("所选画质 (32) 及以下暂无兼容编码流")
+                && msg.contains("可用更高画质为 80")
+                && msg.contains("请手动调整清晰度后重试"),
+            "unexpected error: {msg}"
+        );
     }
 }
