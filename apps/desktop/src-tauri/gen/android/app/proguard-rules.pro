@@ -1,21 +1,36 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
+# Project-specific R8 / ProGuard rules for BilibiliDown (Tauri 2 Android).
 #
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# NOTE: The `:tauri-android` module ships its own consumer-rules.pro
+# (inspected: it keeps `app.tauri.**`, `@TauriPlugin`, `@InvokeArg`, Jackson
+# annotations/deserializers, etc.), so no duplicate `-keep class app.tauri.**`
+# rule is required here.
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Keep metadata needed for annotations, reflection, generics and readable traces.
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Tauri plugins (annotation-driven discovery) and their reflected argument classes.
+-keep @app.tauri.annotation.TauriPlugin class * { *; }
+-keep @app.tauri.annotation.InvokeArg class * { *; }
+-keepclassmembers class * {
+    @app.tauri.annotation.Command *;
+    @app.tauri.annotation.PermissionCallback *;
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Explicitly keep the project's native plugin entry points, foreground service,
+# activity, and generated Tauri/Wry bridge classes.
+-keep class com.bilibilidown.rust.SessionPlugin { *; }
+-keep class com.bilibilidown.rust.MediaPlugin { *; }
+-keep class com.bilibilidown.rust.DownloadForegroundService { *; }
+-keep class com.bilibilidown.rust.MainActivity { *; }
+-keep class com.bilibilidown.rust.generated.** { *; }
+
+# Jackson / Kotlin metadata reflection for `@InvokeArg` deserialization.
+-keep class kotlin.Metadata { *; }
+-keepclassmembers class com.bilibilidown.rust.** {
+    <init>(...);
+}
+
+# Keep JNI native methods and the descriptors they reference.
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}

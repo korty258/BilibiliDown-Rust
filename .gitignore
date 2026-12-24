@@ -29,3 +29,9 @@ Thumbs.db
 *.log
 .vscode/
 .idea/
+
+# Android signing secrets (NEVER commit!)
+*.jks
+*.keystore
+keystore.properties
+**/keystore.properties

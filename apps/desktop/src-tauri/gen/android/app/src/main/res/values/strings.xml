@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">"BilibiliDown Rust"</string>
-    <string name="main_activity_title">"BilibiliDown Rust"</string>
+    <string name="app_name">"BilibiliDown"</string>
+    <string name="main_activity_title">"BilibiliDown"</string>
 </resources>

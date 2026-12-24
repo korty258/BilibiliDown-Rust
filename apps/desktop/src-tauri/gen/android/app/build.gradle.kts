@@ -14,6 +14,34 @@ val tauriProperties = Properties().apply {
     }
 }
 
+// Optional release signing configuration.
+// Priority: keystore.properties (storeFile/storePassword/keyAlias/keyPassword),
+// falling back to ANDROID_* environment variables. Never commit real secrets.
+val keystoreProperties = Properties().apply {
+    val propFile = file("keystore.properties")
+    if (propFile.exists()) {
+        propFile.inputStream().use { load(it) }
+    }
+}
+
+fun signingValue(propertyName: String, envName: String): String? {
+    val fromFile = keystoreProperties.getProperty(propertyName)?.trim()
+    if (!fromFile.isNullOrEmpty()) return fromFile
+    return providers.environmentVariable(envName).orNull?.trim()?.takeIf { it.isNotEmpty() }
+}
+
+val releaseStoreFilePath = signingValue("storeFile", "ANDROID_KEYSTORE_PATH")
+val releaseStorePassword = signingValue("storePassword", "ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias = signingValue("keyAlias", "ANDROID_KEY_ALIAS")
+val releaseKeyPassword = signingValue("keyPassword", "ANDROID_KEY_PASSWORD")
+val releaseKeystoreFile = releaseStoreFilePath?.let { file(it) }
+val hasReleaseSigning = releaseKeystoreFile != null &&
+    releaseKeystoreFile.exists() &&
+    !releaseStorePassword.isNullOrEmpty() &&
+    !releaseKeyAlias.isNullOrEmpty() &&
+    !releaseKeyPassword.isNullOrEmpty()
+val useDebugSigningForRelease = providers.gradleProperty("useDebugSigningForRelease").orNull == "true"
+
 android {
     compileSdk = 37
     namespace = "com.bilibilidown.rust"
@@ -25,6 +53,16 @@ android {
         targetSdk = 37
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+    }
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
     buildTypes {
         getByName("debug") {
@@ -43,7 +81,15 @@ android {
             optimization {
                enable = true
             }
+            isMinifyEnabled = true
+            isShrinkResources = true
+            when {
+                hasReleaseSigning -> signingConfig = signingConfigs.getByName("release")
+                useDebugSigningForRelease -> signingConfig = signingConfigs.getByName("debug")
+                else -> Unit // no release signing configured: keep unsigned
+            }
             proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
                 *fileTree(".") {
                   include("**/*.pro")
                   exclude("build/**")
