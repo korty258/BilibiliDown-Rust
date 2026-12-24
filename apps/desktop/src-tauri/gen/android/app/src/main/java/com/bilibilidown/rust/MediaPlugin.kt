@@ -141,6 +141,15 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun takePendingShare(invoke: Invoke) {
+        if (invoke.isContextual) return invoke.reject("Native access only")
+        val text = ShareIntentBridge.takePending()
+        invoke.resolve(JSObject().apply {
+            put("text", text ?: "")
+        })
+    }
+
+    @Command
     fun muxVideoAudio(invoke: Invoke) {
         if (invoke.isContextual) return invoke.reject("Native access only")
         val request = try {

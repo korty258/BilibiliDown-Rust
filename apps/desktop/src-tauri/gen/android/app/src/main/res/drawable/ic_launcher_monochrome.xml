@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rounded antennas -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M42,38 L35,26.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M58,38 L65,26.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round" />
+    <!-- TV body silhouette with screen cutout and badge clearance notch -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M35,36 H65 A9,9 0 0 1 74,45 V59.79 A11.6,11.6 0 0 0 59.44,70 H35 A9,9 0 0 1 26,61 V45 A9,9 0 0 1 35,36 Z M37,42 H59 A5,5 0 0 1 64,47 V56 A5,5 0 0 1 59,61 H37 A5,5 0 0 1 32,56 V47 A5,5 0 0 1 37,42 Z" />
+    <!-- White face inside the cutout screen -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M41,47.7 A2,2.8 0 1 1 41,53.3 A2,2.8 0 1 1 41,47.7 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M55,47.7 A2,2.8 0 1 1 55,53.3 A2,2.8 0 1 1 55,47.7 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M44,56.4 Q48,58.8 52,56.4"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round" />
+    <!-- Download badge silhouette with arrow cutout -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M71,61.5 A9.5,9.5 0 1 1 71,80.5 A9.5,9.5 0 1 1 71,61.5 Z M69.9,65.2 H72.1 V70 H74.5 L71,73.6 L67.5,70 H69.9 Z M66.8,75.2 H75.2 V77 H66.8 Z" />
+</vector>

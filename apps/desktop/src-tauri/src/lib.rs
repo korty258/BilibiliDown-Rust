@@ -753,6 +753,19 @@ async fn sync_background_service(state: State<'_, AppState>) -> Result<(), Strin
 }
 
 #[tauri::command]
+async fn take_pending_share(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        state.media.take_pending_share().await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = state;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
 async fn preview_name(state: State<'_, AppState>, name_format: String) -> Result<String, String> {
     let mut cfg = state.engine.get_config().await;
     cfg.name_format = name_format;
@@ -1086,6 +1099,7 @@ pub fn run() {
             get_notification_status,
             request_notification_permission,
             sync_background_service,
+            take_pending_share,
             preview_name,
             get_storage_summary,
             clear_download_cache,

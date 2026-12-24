@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { api } from "../api";
 import type { DownloadMode, UserInfo, VideoInfo } from "../types";
@@ -12,6 +12,8 @@ interface Props {
   defaultMode: DownloadMode;
   onOpenLogin: () => void;
   onTasksEnqueued: () => void;
+  incomingShare?: { id: number; text: string } | null;
+  onIncomingShareHandled?: () => void;
 }
 
 function LaunchArt() {
@@ -67,11 +69,14 @@ export function MobileParse(props: Props) {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<VideoInfo | null>(null);
   const [recent, setRecent] = useState<{ title: string; target: string }[]>([]);
+  const [notice, setNotice] = useState("");
   const revision = useRef(0);
+  const handledIdRef = useRef<number | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   function edit(value: string) {
     ++revision.current;
     setError("");
+    setNotice("");
     setLoading(false);
     setResult(null);
     setQuery(value);
@@ -95,14 +100,15 @@ export function MobileParse(props: Props) {
     }
   }
 
-  async function parse(raw: string, page = 1) {
+  async function parse(raw: string, page = 1, force = false) {
     const target = parseTarget(raw);
-    if (!target || loading) return;
+    if (!target || (loading && !force)) return;
     input.current?.blur();
     const seq = ++revision.current;
     setQuery(target);
     setLoading(true);
     setError("");
+    if (!force) setNotice("");
     try {
       const info = await api.parseInput(target, page);
       if (seq !== revision.current) return;
@@ -113,9 +119,23 @@ export function MobileParse(props: Props) {
     } catch (err) {
       if (seq === revision.current) setError(message(err));
     } finally {
-      if (seq === revision.current) setLoading(false);
+      if (seq === revision.current) {
+        setLoading(false);
+        setNotice("");
+      }
     }
   }
+
+  useEffect(() => {
+    const incoming = props.incomingShare;
+    if (!incoming || handledIdRef.current === incoming.id) return;
+    handledIdRef.current = incoming.id;
+    const target = parseTarget(incoming.text);
+    props.onIncomingShareHandled?.();
+    if (!target) return;
+    setNotice("已收到系统分享，正在解析…");
+    void parse(target, 1, true);
+  }, [props.incomingShare?.id]);
 
   return <div className={result ? "mp mp-compact" : "mp"}>
     {!result && <div className="mp-intro">
@@ -142,6 +162,7 @@ export function MobileParse(props: Props) {
         </button>
       </div>
     </form>
+    {notice && <div role="status" aria-live="polite" style={{ marginTop: 12, padding: "10px 14px", borderRadius: 14, background: "var(--m-soft)", color: "var(--m-accent-ink)", fontSize: 13 }}>{notice}</div>}
     {error && <div role="alert" className="mp-error">{error}</div>}
     {result ? <fieldset className="mp-result" disabled={loading}>
       <MobileResult key={result.videoId + ":" + result.page} {...props} info={result} onPage={page => void parse(query, page)} />

@@ -237,6 +237,13 @@ struct OpenMediaResponse {
     message: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TakePendingShareResponse {
+    #[serde(default)]
+    text: String,
+}
+
 enum JobInvokeError {
     Cancelled,
     Plugin(String),
@@ -288,6 +295,20 @@ impl AndroidMediaPlatform {
             let code = response_code(response.code);
             let message = response_message(response.message, "打开媒体文件失败");
             Err(format!("{message} [{code}]"))
+        }
+    }
+
+    pub async fn take_pending_share(&self) -> std::result::Result<Option<String>, String> {
+        let response = self
+            .handle
+            .run_mobile_plugin_async::<TakePendingShareResponse>("takePendingShare", ())
+            .await
+            .map_err(|err| format!("获取待处理分享失败: {err}"))?;
+        let text = response.text.trim();
+        if text.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(text.to_string()))
         }
     }
 

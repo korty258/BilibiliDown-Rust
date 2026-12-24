@@ -34,6 +34,22 @@ export default function App() {
   const [notifStatus, setNotifStatus] = useState<NotificationStatus | null>(null);
   const [notifBannerDismissed, setNotifBannerDismissed] = useState(false);
   const autoPromptedNotifRef = useRef(false);
+  const [incomingShare, setIncomingShare] = useState<{ id: number; text: string } | null>(null);
+  const shareSeqRef = useRef(0);
+
+  const consumePendingShare = async () => {
+    if (!android) return;
+    try {
+      const text = (await api.takePendingShare())?.trim();
+      if (!text) return;
+      setShowLogin(false);
+      setTab("parse");
+      const id = ++shareSeqRef.current;
+      setIncomingShare({ id, text });
+    } catch {
+      // ignore pending share polling errors
+    }
+  };
 
   // Apply light/dark/system theme and react live to OS color scheme changes
   useEffect(() => {
@@ -65,6 +81,7 @@ export default function App() {
       } catch (err) {
         console.error("Failed to bootstrap app:", err);
       }
+      if (android) await consumePendingShare();
     })();
 
     let disposed = false;
@@ -116,6 +133,7 @@ export default function App() {
     if (!android) return;
     const refreshOnForeground = () => {
       if (document.visibilityState === "hidden") return;
+      void consumePendingShare();
       void api
         .listTasks()
         .then(setTasks)
@@ -204,6 +222,8 @@ export default function App() {
               defaultQn={config?.defaultQn ?? 80}
               defaultMode={config?.downloadMode ?? "all"}
               user={user}
+              incomingShare={incomingShare}
+              onIncomingShareHandled={() => setIncomingShare(null)}
               onOpenLogin={() => setShowLogin(true)}
               onTasksEnqueued={() => {
                 setTab("queue");

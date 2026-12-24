@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">"BilibiliDown"</string>
     <string name="main_activity_title">"BilibiliDown"</string>
+    <string name="share_target_label">用 BilibiliDown 解析</string>
 </resources>

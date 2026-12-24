@@ -120,6 +120,8 @@ export const api = {
 
   syncBackgroundService: () => invoke<void>("sync_background_service"),
 
+  takePendingShare: () => invoke<string | null>("take_pending_share"),
+
   getStorageSummary: () => invoke<StorageSummary>("get_storage_summary"),
 
   clearDownloadCache: () => invoke<CacheCleanResult>("clear_download_cache"),

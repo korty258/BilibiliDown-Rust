@@ -20,6 +20,7 @@
 # activity, and generated Tauri/Wry bridge classes.
 -keep class com.bilibilidown.rust.SessionPlugin { *; }
 -keep class com.bilibilidown.rust.MediaPlugin { *; }
+-keep class com.bilibilidown.rust.ShareIntentBridge { *; }
 -keep class com.bilibilidown.rust.DownloadForegroundService { *; }
 -keep class com.bilibilidown.rust.MainActivity { *; }
 -keep class com.bilibilidown.rust.generated.** { *; }
