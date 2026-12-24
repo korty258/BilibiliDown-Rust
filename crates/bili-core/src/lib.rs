@@ -86,6 +86,9 @@ impl BiliEngine {
             max_concurrent,
             platform,
         );
+        if let Err(err) = downloads.enable_persistence(cfg.queue_file_path()).await {
+            eprintln!("Warning: failed to restore persisted download queue: {err}");
+        }
 
         Ok(Self {
             config: config_arc,

@@ -291,6 +291,44 @@ impl WorkspaceLease {
         Ok(())
     }
 
+    /// Delete ALL candidate `<workspace_uuid>` directories under this exact request directory.
+    /// Must only be called while holding this request's exclusive `owner.lock` lease.
+    /// Invalidates `manifest.json` checkpoints first and records `.pending_cleanup` for any
+    /// workspace directory that cannot be fully removed (e.g. locked `.part` files on Windows).
+    pub(crate) fn cleanup_all_request_workspaces(&self) -> Result<()> {
+        let candidates = self.list_candidate_workspaces();
+        let mut first_err: Option<BiliError> = None;
+        for (id, dir) in candidates {
+            if !dir.exists() {
+                continue;
+            }
+            invalidate_manifests_in_dir(&dir);
+            if let Err(e) = fs::remove_dir_all(&dir) {
+                self.record_pending_cleanup(&id);
+                if first_err.is_none() {
+                    first_err = Some(BiliError::Io(e));
+                }
+                continue;
+            }
+            let mut guard = self.workspace_id.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_deref() == Some(id.as_str()) {
+                *guard = None;
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Async wrapper for `cleanup_all_request_workspaces` so Tokio workers are never blocked.
+    pub(crate) async fn cleanup_all_request_workspaces_async(self: &Arc<Self>) -> Result<()> {
+        let lease = self.clone();
+        tokio::task::spawn_blocking(move || lease.cleanup_all_request_workspaces())
+            .await
+            .map_err(|e| BiliError::Other(format!("清理工作区异常: {e}")))?
+    }
+
     /// Record a valid cancelled `<workspace_uuid>` that failed deletion so the next exclusive
     /// owner of the exact same `<request_digest>` retries deleting it.
     fn record_pending_cleanup(&self, ws_id: &str) {

@@ -5,12 +5,13 @@ mod resume;
 pub use queue::TaskSignal;
 
 use self::output::{
-    commit_exact_no_overwrite, compute_direct_request_digest, verify_staging_non_empty,
-    StagingFile, WorkspaceLease, DUPLICATE_TASK_MSG,
+    canonical_root_id, commit_exact_no_overwrite, compute_direct_request_digest,
+    verify_staging_non_empty, StagingFile, WorkspaceLease, DUPLICATE_TASK_MSG,
 };
 use self::queue::{
-    ActiveControl, ConcurrencyPermit, DynamicConcurrency, FrozenRequestParams, Generation,
-    QueueState, TaskEntry, TaskId, TaskPhase, WorkerStop,
+    load_persisted_queue, save_persisted_queue, ActiveControl, ConcurrencyPermit, DynamicConcurrency,
+    FrozenRequestParams, Generation, PersistedQueueEntry, QueueState, TaskEntry, TaskId, TaskPhase,
+    WorkerStop,
 };
 use self::resume::{
     empty_sha256_hex, is_416_verified_complete, parse_content_length_strict, parse_strong_etag,
@@ -52,6 +53,7 @@ use uuid::Uuid;
 const SUB_CHUNK_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB bounded sub-chunks (Akamai compatible)
 const MAX_SUB_CHUNK_ATTEMPTS: u32 = 3;
 const ASSEMBLY_BUF_SIZE: usize = 64 * 1024;
+const QUEUE_PROGRESS_FLUSH_INTERVAL_MS: u64 = 2000;
 
 #[cfg(test)]
 type BoxedUnitHook =
@@ -101,9 +103,26 @@ pub struct DownloadManager {
     platform: Arc<dyn DownloadPlatform>,
     limiter: Arc<DynamicConcurrency>,
     queue: Arc<RwLock<QueueState>>,
+    persistence: Arc<tokio::sync::RwLock<Option<Arc<QueuePersistence>>>>,
     events_tx: broadcast::Sender<DownloadTaskSnapshot>,
     #[cfg(test)]
     test_hooks: TestHooks,
+}
+
+struct QueuePersistence {
+    path: PathBuf,
+    io_lock: tokio::sync::Mutex<()>,
+    last_progress_flush_ms: AtomicU64,
+}
+
+impl QueuePersistence {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            io_lock: tokio::sync::Mutex::new(()),
+            last_progress_flush_ms: AtomicU64::new(0),
+        }
+    }
 }
 
 impl DownloadManager {
@@ -141,10 +160,168 @@ impl DownloadManager {
             platform,
             limiter: DynamicConcurrency::new(max_concurrent),
             queue: Arc::new(RwLock::new(QueueState::new())),
+            persistence: Arc::new(tokio::sync::RwLock::new(None)),
             events_tx,
             #[cfg(test)]
             test_hooks: TestHooks::default(),
         }
+    }
+
+    /// Enable persistent queue storage at `path` and restore previously persisted
+    /// unfinished/paused tasks into the queue as `Paused` entries (never auto-downloading).
+    pub async fn enable_persistence(&self, path: PathBuf) -> Result<usize> {
+        let load_path = path.clone();
+        let loaded = tokio::task::spawn_blocking(move || load_persisted_queue(&load_path))
+            .await
+            .map_err(|e| BiliError::Other(format!("恢复下载队列任务异常: {e}")))??;
+        *self.persistence.write().await = Some(Arc::new(QueuePersistence::new(path)));
+
+        let mut restored = 0usize;
+        let mut sanitized = false;
+        {
+            let mut q = self.queue.write().await;
+            let mut seen_ids: std::collections::HashSet<String> = q.order.iter().cloned().collect();
+            let mut seen_owners: std::collections::HashSet<String> =
+                q.owners.keys().cloned().collect();
+            for mut item in loaded {
+                if item.task_id.trim().is_empty() {
+                    sanitized = true;
+                    continue;
+                }
+                if !seen_ids.insert(item.task_id.clone()) {
+                    sanitized = true;
+                    continue;
+                }
+                let canonical = canonical_root_id(&item.frozen.save_root);
+                let owners_key = format!("{canonical}\0{}", item.frozen.request_digest);
+                if !seen_owners.insert(owners_key.clone()) {
+                    sanitized = true;
+                    continue;
+                }
+                item.frozen.owners_key = owners_key.clone();
+                let snapshot = DownloadTaskSnapshot {
+                    id: item.task_id.clone(),
+                    av_id: item.request.clip.av_id.clone(),
+                    cid: item.request.clip.cid,
+                    page: item.request.clip.page,
+                    title: item.title.clone(),
+                    requested_qn: item.request.qn,
+                    real_qn: item.real_qn,
+                    mode: item.frozen.effective_mode,
+                    status: TaskStatus::Paused,
+                    stage_label: if item.was_paused {
+                        "已暂停（重启后保留）".into()
+                    } else {
+                        "上次未完成，点击继续".into()
+                    },
+                    downloaded_bytes: item.downloaded_bytes,
+                    total_bytes: item.total_bytes,
+                    speed_bytes_per_sec: 0,
+                    progress: item.progress.clamp(0.0, 1.0),
+                    output_path: None,
+                    content_uri: None,
+                    notice: item.notice,
+                    error: None,
+                };
+                let control = ActiveControl::new_settled(snapshot.clone());
+                let entry = TaskEntry {
+                    snapshot,
+                    request: item.request,
+                    frozen: item.frozen,
+                    generation: 1,
+                    phase: TaskPhase::Settled,
+                    control,
+                    workspace: None,
+                    owner_key: Some(owners_key.clone()),
+                    has_executor: false,
+                };
+                q.owners.insert(owners_key, item.task_id.clone());
+                q.order.push(item.task_id.clone());
+                q.entries.insert(item.task_id, entry);
+                restored += 1;
+            }
+        }
+        if restored > 0 || sanitized {
+            self.persist_queue_now().await;
+        }
+        Ok(restored)
+    }
+
+    fn snapshot_persistable_entries(q: &QueueState) -> Vec<PersistedQueueEntry> {
+        q.order
+            .iter()
+            .filter_map(|id| {
+                let entry = q.entries.get(id)?;
+                if entry.phase == TaskPhase::Cancelling {
+                    return None;
+                }
+                let status = entry.snapshot.status;
+                if !matches!(
+                    status,
+                    TaskStatus::Queued
+                        | TaskStatus::Resolving
+                        | TaskStatus::Downloading
+                        | TaskStatus::Muxing
+                        | TaskStatus::Paused
+                ) {
+                    return None;
+                }
+                Some(PersistedQueueEntry {
+                    task_id: id.clone(),
+                    request: entry.request.clone(),
+                    frozen: entry.frozen.clone(),
+                    title: entry.snapshot.title.clone(),
+                    real_qn: entry.snapshot.real_qn,
+                    downloaded_bytes: entry.snapshot.downloaded_bytes,
+                    total_bytes: entry.snapshot.total_bytes,
+                    progress: entry.snapshot.progress,
+                    notice: entry.snapshot.notice.clone(),
+                    was_paused: status == TaskStatus::Paused
+                        || entry.phase == TaskPhase::Pausing,
+                })
+            })
+            .collect()
+    }
+
+    async fn persist_queue_now(&self) {
+        let Some(persistence) = ({ self.persistence.read().await.clone() }) else {
+            return;
+        };
+        let _io_guard = persistence.io_lock.lock().await;
+        let entries = {
+            let q = self.queue.read().await;
+            Self::snapshot_persistable_entries(&q)
+        };
+        let path = persistence.path.clone();
+        let save_res =
+            tokio::task::spawn_blocking(move || save_persisted_queue(&path, &entries)).await;
+        match save_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("Warning: failed to persist download queue: {err}");
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to persist download queue: {err}");
+            }
+        }
+    }
+
+    async fn persist_queue_throttled(&self) {
+        let Some(persistence) = ({ self.persistence.read().await.clone() }) else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let last = persistence.last_progress_flush_ms.load(Ordering::Acquire);
+        if now.saturating_sub(last) < QUEUE_PROGRESS_FLUSH_INTERVAL_MS {
+            return;
+        }
+        persistence
+            .last_progress_flush_ms
+            .store(now, Ordering::Release);
+        self.persist_queue_now().await;
     }
 
     #[cfg(test)]
@@ -303,8 +480,11 @@ impl DownloadManager {
     /// Remove only settled terminal entries (`Completed`, `Skipped`, `Failed`, `Cancelled`).
     /// Keeps active, stopping, committing, and `Paused` entries under a single write lock.
     pub async fn clear_finished(&self) {
-        let mut q = self.queue.write().await;
-        q.clear_finished();
+        {
+            let mut q = self.queue.write().await;
+            q.clear_finished();
+        }
+        self.persist_queue_now().await;
     }
 
     /// Enqueue a download request.
@@ -553,6 +733,9 @@ impl DownloadManager {
             }
         };
 
+        if spawn_signal.is_some() {
+            self.persist_queue_now().await;
+        }
         if let Some((signal, generation, frozen)) = spawn_signal {
             let manager = self.clone();
             tokio::spawn(async move {
@@ -634,6 +817,8 @@ impl DownloadManager {
                 let control = ActiveControl::new(signal);
                 entry.control = control.clone();
                 let workspace = entry.workspace.take();
+                let save_root = entry.frozen.save_root.clone();
+                let request_digest = entry.frozen.request_digest.clone();
                 let generation = entry.generation;
                 let rx = control.settled_rx.clone();
                 let snap = entry.snapshot.clone();
@@ -641,8 +826,15 @@ impl DownloadManager {
                 let mgr = self.clone();
                 let tid = task_id.to_string();
                 tokio::spawn(async move {
-                    mgr.finish_paused_cancel_guarded(tid, generation, workspace, control)
-                        .await;
+                    mgr.finish_paused_cancel_guarded(
+                        tid,
+                        generation,
+                        workspace,
+                        save_root,
+                        request_digest,
+                        control,
+                    )
+                    .await;
                 });
                 Some(rx)
             }
@@ -655,6 +847,8 @@ impl DownloadManager {
         task_id: String,
         generation: Generation,
         workspace: Option<Arc<WorkspaceLease>>,
+        save_root: PathBuf,
+        request_digest: String,
         control: ActiveControl,
     ) {
         let shared_lease = Arc::new(std::sync::Mutex::new(workspace.clone()));
@@ -678,6 +872,31 @@ impl DownloadManager {
                 cleanup_err = Some(format!("清理临时工作区失败: {e}"));
             }
             drop(lease);
+        } else {
+            // Restart-restored paused tasks hold no in-memory lease; re-acquire the exclusive
+            // request lock and delete every leftover workspace/shard from previous runs.
+            match WorkspaceLease::acquire(
+                save_root,
+                request_digest,
+                #[cfg(test)]
+                self.test_hooks.inject_lock_error.clone(),
+            )
+            .await
+            {
+                Ok(lease) => {
+                    let res = lease.cleanup_all_request_workspaces_async().await;
+                    drop(lease);
+                    if let Err(e) = res {
+                        cleanup_err = Some(format!("清理临时工作区失败: {e}"));
+                    }
+                }
+                Err(e) => {
+                    cleanup_err = Some(format!(
+                        "清理临时工作区失败: {}",
+                        e.into_bili_error()
+                    ));
+                }
+            }
         }
 
         #[cfg(test)]
@@ -714,6 +933,7 @@ impl DownloadManager {
                 None
             }
         };
+        self.persist_queue_now().await;
         if let Some(snap) = snap_opt {
             control.notify_settled(snap);
         }
@@ -792,6 +1012,7 @@ impl DownloadManager {
         };
 
         let (generation, req, frozen, signal, existing_lease) = spawn_args;
+        self.persist_queue_now().await;
         let manager = self.clone();
         let id = task_id.to_string();
         tokio::spawn(async move {
@@ -1306,6 +1527,7 @@ impl DownloadManager {
         active_lease: &Arc<std::sync::Mutex<Option<Arc<WorkspaceLease>>>>,
     ) {
         // Check atomically under QueueState write lock whether cancel already upgraded this pause!
+        let mut pause_notify: Option<(ActiveControl, DownloadTaskSnapshot)> = None;
         let upgraded_to_cancel = {
             let mut q = self.queue.write().await;
             let Some(entry) = q.entries.get_mut(task_id) else {
@@ -1333,7 +1555,7 @@ impl DownloadManager {
                 let snap = entry.snapshot.clone();
                 let ctrl = entry.control.clone();
                 QueueState::emit(&self.events_tx, &snap);
-                ctrl.notify_settled(snap);
+                pause_notify = Some((ctrl, snap));
                 false
             }
         };
@@ -1347,6 +1569,11 @@ impl DownloadManager {
                 active_lease,
             )
             .await;
+        } else {
+            self.persist_queue_now().await;
+            if let Some((ctrl, snap)) = pause_notify {
+                ctrl.notify_settled(snap);
+            }
         }
     }
 
@@ -1371,30 +1598,38 @@ impl DownloadManager {
         drop(lease.take());
         drop(permit.take());
 
-        let mut q = self.queue.write().await;
-        if let Some(entry) = q.entries.get_mut(task_id) {
-            if entry.generation == generation
-                && entry.control.signal.same_instance(signal)
-                && entry.phase != TaskPhase::Settled
-            {
-                entry.phase = TaskPhase::Settled;
-                entry.has_executor = false;
-                entry.workspace = None;
-                entry.snapshot.speed_bytes_per_sec = 0;
-                if let Some(err) = cleanup_err {
-                    entry.snapshot.status = TaskStatus::Failed;
-                    entry.snapshot.stage_label = "取消清理失败".into();
-                    entry.snapshot.error = Some(err);
-                } else {
-                    entry.snapshot.status = TaskStatus::Cancelled;
-                    entry.snapshot.stage_label = "已取消".into();
+        let cancel_notify = {
+            let mut q = self.queue.write().await;
+            let mut notify = None;
+            if let Some(entry) = q.entries.get_mut(task_id) {
+                if entry.generation == generation
+                    && entry.control.signal.same_instance(signal)
+                    && entry.phase != TaskPhase::Settled
+                {
+                    entry.phase = TaskPhase::Settled;
+                    entry.has_executor = false;
+                    entry.workspace = None;
+                    entry.snapshot.speed_bytes_per_sec = 0;
+                    if let Some(err) = cleanup_err {
+                        entry.snapshot.status = TaskStatus::Failed;
+                        entry.snapshot.stage_label = "取消清理失败".into();
+                        entry.snapshot.error = Some(err);
+                    } else {
+                        entry.snapshot.status = TaskStatus::Cancelled;
+                        entry.snapshot.stage_label = "已取消".into();
+                    }
+                    let snap = entry.snapshot.clone();
+                    let ctrl = entry.control.clone();
+                    q.release_owner(task_id);
+                    QueueState::emit(&self.events_tx, &snap);
+                    notify = Some((ctrl, snap));
                 }
-                let snap = entry.snapshot.clone();
-                let ctrl = entry.control.clone();
-                q.release_owner(task_id);
-                QueueState::emit(&self.events_tx, &snap);
-                ctrl.notify_settled(snap);
             }
+            notify
+        };
+        self.persist_queue_now().await;
+        if let Some((ctrl, snap)) = cancel_notify {
+            ctrl.notify_settled(snap);
         }
     }
 
@@ -4015,17 +4250,27 @@ impl DownloadManager {
         if task_id.is_empty() || signal.is_paused() || signal.is_cancelled() {
             return;
         }
-        let mut q = self.queue.write().await;
-        if let Some(entry) = q.entries.get_mut(task_id) {
-            if entry.generation == generation
-                && entry.phase == TaskPhase::Running
-                && entry.control.signal.same_instance(signal)
-                && entry.snapshot.status == TaskStatus::Downloading
-            {
-                f(&mut entry.snapshot);
-                let snap = entry.snapshot.clone();
-                QueueState::emit(&self.events_tx, &snap);
+        let updated = {
+            let mut q = self.queue.write().await;
+            if let Some(entry) = q.entries.get_mut(task_id) {
+                if entry.generation == generation
+                    && entry.phase == TaskPhase::Running
+                    && entry.control.signal.same_instance(signal)
+                    && entry.snapshot.status == TaskStatus::Downloading
+                {
+                    f(&mut entry.snapshot);
+                    let snap = entry.snapshot.clone();
+                    QueueState::emit(&self.events_tx, &snap);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        };
+        if updated {
+            self.persist_queue_throttled().await;
         }
     }
 
@@ -4061,24 +4306,34 @@ impl DownloadManager {
         existing_path: String,
         content_uri: Option<String>,
     ) {
-        let mut q = self.queue.write().await;
-        if let Some(entry) = q.entries.get_mut(task_id) {
-            if entry.generation == generation && entry.phase == TaskPhase::Committing {
-                entry.phase = TaskPhase::Settled;
-                entry.has_executor = false;
-                entry.workspace = None;
-                entry.snapshot.status = TaskStatus::Skipped;
-                entry.snapshot.stage_label = "本地文件已存在，已跳过".into();
-                entry.snapshot.output_path = Some(existing_path);
-                entry.snapshot.content_uri = content_uri;
-                entry.snapshot.progress = 1.0;
-                entry.snapshot.speed_bytes_per_sec = 0;
-                let snap = entry.snapshot.clone();
-                let ctrl = entry.control.clone();
-                q.release_owner(task_id);
-                QueueState::emit(&self.events_tx, &snap);
-                ctrl.notify_settled(snap);
+        let notify = {
+            let mut q = self.queue.write().await;
+            let mut notify = None;
+            if let Some(entry) = q.entries.get_mut(task_id) {
+                if entry.generation == generation && entry.phase == TaskPhase::Committing {
+                    entry.phase = TaskPhase::Settled;
+                    entry.has_executor = false;
+                    entry.workspace = None;
+                    entry.snapshot.status = TaskStatus::Skipped;
+                    entry.snapshot.stage_label = "本地文件已存在，已跳过".into();
+                    entry.snapshot.output_path = Some(existing_path);
+                    entry.snapshot.content_uri = content_uri;
+                    entry.snapshot.progress = 1.0;
+                    entry.snapshot.speed_bytes_per_sec = 0;
+                    let snap = entry.snapshot.clone();
+                    let ctrl = entry.control.clone();
+                    q.release_owner(task_id);
+                    QueueState::emit(&self.events_tx, &snap);
+                    notify = Some((ctrl, snap));
+                }
             }
+            notify
+        };
+        if notify.is_some() {
+            self.persist_queue_now().await;
+        }
+        if let Some((ctrl, snap)) = notify {
+            ctrl.notify_settled(snap);
         }
     }
 
@@ -4091,32 +4346,42 @@ impl DownloadManager {
         content_uri: Option<String>,
         sidecar_notice: Option<String>,
     ) {
-        let mut q = self.queue.write().await;
-        if let Some(entry) = q.entries.get_mut(task_id) {
-            if entry.generation == generation && entry.phase == TaskPhase::Committing {
-                entry.phase = TaskPhase::Settled;
-                entry.has_executor = false;
-                entry.workspace = None;
-                entry.snapshot.status = TaskStatus::Completed;
-                entry.snapshot.real_qn = real_qn;
-                entry.snapshot.stage_label = "已完成".into();
-                entry.snapshot.progress = 1.0;
-                entry.snapshot.speed_bytes_per_sec = 0;
-                entry.snapshot.output_path = Some(output_path);
-                entry.snapshot.content_uri = content_uri;
-                entry.snapshot.error = None;
-                if let Some(sn) = sidecar_notice {
-                    entry.snapshot.notice = match entry.snapshot.notice.take() {
-                        Some(prev) => Some(format!("{prev}；{sn}")),
-                        None => Some(sn),
-                    };
+        let notify = {
+            let mut q = self.queue.write().await;
+            let mut notify = None;
+            if let Some(entry) = q.entries.get_mut(task_id) {
+                if entry.generation == generation && entry.phase == TaskPhase::Committing {
+                    entry.phase = TaskPhase::Settled;
+                    entry.has_executor = false;
+                    entry.workspace = None;
+                    entry.snapshot.status = TaskStatus::Completed;
+                    entry.snapshot.real_qn = real_qn;
+                    entry.snapshot.stage_label = "已完成".into();
+                    entry.snapshot.progress = 1.0;
+                    entry.snapshot.speed_bytes_per_sec = 0;
+                    entry.snapshot.output_path = Some(output_path);
+                    entry.snapshot.content_uri = content_uri;
+                    entry.snapshot.error = None;
+                    if let Some(sn) = sidecar_notice {
+                        entry.snapshot.notice = match entry.snapshot.notice.take() {
+                            Some(prev) => Some(format!("{prev}；{sn}")),
+                            None => Some(sn),
+                        };
+                    }
+                    let snap = entry.snapshot.clone();
+                    let ctrl = entry.control.clone();
+                    q.release_owner(task_id);
+                    QueueState::emit(&self.events_tx, &snap);
+                    notify = Some((ctrl, snap));
                 }
-                let snap = entry.snapshot.clone();
-                let ctrl = entry.control.clone();
-                q.release_owner(task_id);
-                QueueState::emit(&self.events_tx, &snap);
-                ctrl.notify_settled(snap);
             }
+            notify
+        };
+        if notify.is_some() {
+            self.persist_queue_now().await;
+        }
+        if let Some((ctrl, snap)) = notify {
+            ctrl.notify_settled(snap);
         }
     }
 
@@ -4139,6 +4404,7 @@ impl DownloadManager {
             Cancel,
             Pause,
         }
+        let mut done_notify: Option<(ActiveControl, DownloadTaskSnapshot)> = None;
         let action = {
             let mut q = self.queue.write().await;
             let Some(entry) = q.entries.get_mut(task_id) else {
@@ -4168,7 +4434,7 @@ impl DownloadManager {
                 let ctrl = entry.control.clone();
                 q.release_owner(task_id);
                 QueueState::emit(&self.events_tx, &snap);
-                ctrl.notify_settled(snap);
+                done_notify = Some((ctrl, snap));
                 Action::Done
             } else if entry.phase == TaskPhase::Cancelling || signal.is_cancelled() {
                 Action::Cancel
@@ -4190,7 +4456,7 @@ impl DownloadManager {
                 let ctrl = entry.control.clone();
                 q.release_owner(task_id);
                 QueueState::emit(&self.events_tx, &snap);
-                ctrl.notify_settled(snap);
+                done_notify = Some((ctrl, snap));
                 Action::Done
             }
         };
@@ -4199,6 +4465,12 @@ impl DownloadManager {
                 *active_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 drop(lease.take());
                 drop(permit.take());
+                if done_notify.is_some() {
+                    self.persist_queue_now().await;
+                }
+                if let Some((ctrl, snap)) = done_notify {
+                    ctrl.notify_settled(snap);
+                }
             }
             Action::Cancel => {
                 self.finish_cancel_and_cleanup(
@@ -4234,25 +4506,35 @@ impl DownloadManager {
         output_path: Option<String>,
         error: Option<String>,
     ) {
-        let mut q = self.queue.write().await;
-        if let Some(entry) = q.entries.get_mut(task_id) {
-            if entry.generation == generation && entry.phase != TaskPhase::Settled {
-                entry.phase = TaskPhase::Settled;
-                entry.has_executor = false;
-                entry.workspace = None;
-                entry.snapshot.status = status;
-                entry.snapshot.stage_label = stage_label.into();
-                entry.snapshot.speed_bytes_per_sec = 0;
-                if output_path.is_some() {
-                    entry.snapshot.output_path = output_path;
+        let notify = {
+            let mut q = self.queue.write().await;
+            let mut notify = None;
+            if let Some(entry) = q.entries.get_mut(task_id) {
+                if entry.generation == generation && entry.phase != TaskPhase::Settled {
+                    entry.phase = TaskPhase::Settled;
+                    entry.has_executor = false;
+                    entry.workspace = None;
+                    entry.snapshot.status = status;
+                    entry.snapshot.stage_label = stage_label.into();
+                    entry.snapshot.speed_bytes_per_sec = 0;
+                    if output_path.is_some() {
+                        entry.snapshot.output_path = output_path;
+                    }
+                    entry.snapshot.error = error;
+                    let snap = entry.snapshot.clone();
+                    let ctrl = entry.control.clone();
+                    q.release_owner(task_id);
+                    QueueState::emit(&self.events_tx, &snap);
+                    notify = Some((ctrl, snap));
                 }
-                entry.snapshot.error = error;
-                let snap = entry.snapshot.clone();
-                let ctrl = entry.control.clone();
-                q.release_owner(task_id);
-                QueueState::emit(&self.events_tx, &snap);
-                ctrl.notify_settled(snap);
             }
+            notify
+        };
+        if notify.is_some() {
+            self.persist_queue_now().await;
+        }
+        if let Some((ctrl, snap)) = notify {
+            ctrl.notify_settled(snap);
         }
     }
 }
@@ -8617,6 +8899,269 @@ fn main() {
         assert_eq!(history_after[0].content_uri.as_deref(), Some(uri2.as_str()));
 
         srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_persisted_entry(
+        cfg: &AppConfig,
+        task_id: &str,
+        req: &DownloadRequest,
+        was_paused: bool,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        progress: f64,
+    ) -> PersistedQueueEntry {
+        PersistedQueueEntry {
+            task_id: task_id.to_string(),
+            request: req.clone(),
+            frozen: FrozenRequestParams::from_request(req, cfg),
+            title: format!("{} - {}", req.clip.av_title, req.clip.title),
+            real_qn: req.qn,
+            downloaded_bytes,
+            total_bytes,
+            progress,
+            notice: None,
+            was_paused,
+        }
+    }
+
+    async fn wait_persisted_entries_empty(path: &Path) -> Vec<PersistedQueueEntry> {
+        for _ in 0..400 {
+            if let Ok(entries) = load_persisted_queue(path) {
+                if entries.is_empty() {
+                    return entries;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "timeout waiting for persisted queue at '{}' to become empty: {:?}",
+            path.display(),
+            load_persisted_queue(path)
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_paused_task_restores_as_paused_and_blocks_duplicate_enqueue() {
+        let dir = mk_temp_dir("persist_restore_paused");
+        let (_mgr0, cfg_arc) = make_manager(&dir, 2, TestHooks::default()).await;
+        let cfg = cfg_arc.read().await.clone();
+        let qpath = cfg.queue_file_path();
+        let req = sample_req(
+            sample_clip(
+                "BV1Persist1",
+                11,
+                "PersistPaused",
+                "http://127.0.0.1:9/x",
+            ),
+            80,
+            DownloadMode::All,
+        );
+        let entry =
+            sample_persisted_entry(&cfg, "persist-task-1", &req, true, 512, 2048, 0.25);
+        let owners_key = entry.frozen.owners_key.clone();
+        save_persisted_queue(&qpath, std::slice::from_ref(&entry)).unwrap();
+
+        let (mgr, _) = make_manager(&dir, 2, TestHooks::default()).await;
+        assert_eq!(mgr.enable_persistence(qpath.clone()).await.unwrap(), 1);
+        let tasks = mgr.list_tasks().await;
+        assert_eq!(tasks.len(), 1);
+        let t = &tasks[0];
+        assert_eq!(t.id, "persist-task-1");
+        assert_eq!(t.status, TaskStatus::Paused);
+        assert_eq!(t.stage_label, "已暂停（重启后保留）");
+        assert_eq!(t.downloaded_bytes, 512);
+        assert_eq!(t.total_bytes, 2048);
+        assert!((t.progress - 0.25).abs() < f64::EPSILON);
+        assert_eq!(t.speed_bytes_per_sec, 0);
+        assert!(t.output_path.is_none());
+        assert!(t.content_uri.is_none());
+        assert!(t.error.is_none());
+        {
+            let q = mgr.queue.read().await;
+            q.assert_invariants();
+            let e = q.entries.get("persist-task-1").unwrap();
+            assert_eq!(e.phase, TaskPhase::Settled);
+            assert!(!e.has_executor);
+            assert!(e.workspace.is_none());
+            assert_eq!(e.snapshot.status, TaskStatus::Paused);
+            assert_eq!(
+                q.owners.get(&owners_key).map(String::as_str),
+                Some("persist-task-1")
+            );
+        }
+
+        // A duplicate request in the same save root keeps its own id and fails as conflict.
+        let dup = mgr.enqueue(req.clone()).await;
+        assert_eq!(dup.status, TaskStatus::Failed);
+        assert_eq!(dup.error.as_deref(), Some(DUPLICATE_TASK_MSG));
+        mgr.queue.read().await.assert_invariants();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn persisted_interrupted_task_resumes_to_completion_and_clears_queue_file() {
+        let dir = mk_temp_dir("persist_resume_kill");
+        let payload = Arc::new(synth_bytes(24_576, 41));
+        let (srv, srv_handle) =
+            spawn_simple_data_server(payload.clone(), Some("\"persist2\""), 0).await;
+        let url = format!("{srv}/v.mp4");
+
+        let platform = Arc::new(MockPlatform::default());
+        let (_mgr0, cfg_arc) =
+            make_manager_with_platform(&dir, 2, TestHooks::default(), platform.clone()).await;
+        let cfg = cfg_arc.read().await.clone();
+        let qpath = cfg.queue_file_path();
+        let req = sample_req(
+            sample_clip(
+                "BV1Persist2",
+                22,
+                "PersistResume",
+                "http://127.0.0.1:1/x",
+            ),
+            80,
+            DownloadMode::All,
+        );
+        let entry =
+            sample_persisted_entry(&cfg, "persist-task-2", &req, false, 1234, 5678, 0.5);
+        save_persisted_queue(&qpath, std::slice::from_ref(&entry)).unwrap();
+
+        let resolved_url = url.clone();
+        let hooks = TestHooks {
+            resolve_override: Some(Arc::new(move |_c, _q, _f, _m| {
+                let u = resolved_url.clone();
+                Box::pin(async move {
+                    Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Direct {
+                        urls: vec![u],
+                        extension: ".mp4".into(),
+                        real_qn: 80,
+                    }))
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, _) =
+            make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+        assert_eq!(mgr.enable_persistence(qpath.clone()).await.unwrap(), 1);
+        let restored = mgr.list_tasks().await;
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].status, TaskStatus::Paused);
+        assert_eq!(restored[0].stage_label, "上次未完成，点击继续");
+        assert_eq!(restored[0].downloaded_bytes, 1234);
+        assert_eq!(restored[0].total_bytes, 5678);
+
+        assert!(mgr.resume_or_retry_task("persist-task-2").await);
+        let done = wait_for_status(&mgr, "persist-task-2", |s| {
+            s == TaskStatus::Completed
+        })
+        .await;
+        assert_eq!(done.status, TaskStatus::Completed);
+        let entries = wait_persisted_entries_empty(&qpath).await;
+        assert!(entries.is_empty());
+        assert!(load_persisted_queue(&qpath).unwrap().is_empty());
+        mgr.queue.read().await.assert_invariants();
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn restored_paused_cancel_cleans_stale_workspace_and_updates_queue_file() {
+        let dir = mk_temp_dir("persist_cancel_cleanup");
+        let (_mgr0, cfg_arc) = make_manager(&dir, 2, TestHooks::default()).await;
+        let cfg = cfg_arc.read().await.clone();
+        let qpath = cfg.queue_file_path();
+        let req = sample_req(
+            sample_clip(
+                "BV1Persist3",
+                33,
+                "PersistCancel",
+                "http://127.0.0.1:1/x",
+            ),
+            80,
+            DownloadMode::All,
+        );
+        let entry =
+            sample_persisted_entry(&cfg, "persist-task-3", &req, true, 1024, 4096, 0.25);
+        let digest = entry.frozen.request_digest.clone();
+        save_persisted_queue(&qpath, std::slice::from_ref(&entry)).unwrap();
+
+        let request_dir = Path::new(&cfg.save_path)
+            .join(".bili-work")
+            .join("v1")
+            .join(&digest);
+        let old_ws = request_dir.join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&old_ws).unwrap();
+        std::fs::write(old_ws.join("manifest.json"), b"{\"stale\":true}").unwrap();
+        let part = old_ws.join("seg-0000.part");
+        std::fs::write(&part, b"STALE-PART").unwrap();
+
+        let (mgr, _) = make_manager(&dir, 2, TestHooks::default()).await;
+        assert_eq!(mgr.enable_persistence(qpath.clone()).await.unwrap(), 1);
+        {
+            let q = mgr.queue.read().await;
+            q.assert_invariants();
+            let e = q.entries.get("persist-task-3").unwrap();
+            assert_eq!(e.snapshot.status, TaskStatus::Paused);
+            assert!(e.workspace.is_none());
+            assert_eq!(e.phase, TaskPhase::Settled);
+        }
+
+        assert!(mgr.cancel_task("persist-task-3").await);
+        let snap = mgr
+            .list_tasks()
+            .await
+            .into_iter()
+            .find(|t| t.id == "persist-task-3")
+            .unwrap();
+        assert_eq!(snap.status, TaskStatus::Cancelled);
+        assert!(!old_ws.exists(), "stale workspace directory must be deleted");
+        assert!(!part.exists(), "stale part file must be deleted");
+        assert!(
+            !request_dir.join(".pending_cleanup").exists(),
+            "successful cleanup must not leave .pending_cleanup"
+        );
+        let entries = load_persisted_queue(&qpath).unwrap();
+        assert!(
+            entries.is_empty(),
+            "cancelled restored task must be removed from queue.json: {entries:?}"
+        );
+        let re = WorkspaceLease::acquire(PathBuf::from(&cfg.save_path), digest, None).await;
+        assert!(re.is_ok(), "owner.lock must be released after cancel");
+        drop(re);
+        mgr.queue.read().await.assert_invariants();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn corrupt_persisted_queue_is_backed_up_and_starts_clean() {
+        let dir = mk_temp_dir("persist_corrupt");
+        let (_mgr0, cfg_arc) = make_manager(&dir, 2, TestHooks::default()).await;
+        let cfg = cfg_arc.read().await.clone();
+        let qpath = cfg.queue_file_path();
+        let corrupt = b"{ invalid json truncated".to_vec();
+        std::fs::write(&qpath, &corrupt).unwrap();
+
+        let (mgr, _) = make_manager(&dir, 2, TestHooks::default()).await;
+        let restored = mgr.enable_persistence(qpath.clone()).await.unwrap();
+        assert_eq!(restored, 0);
+        assert!(mgr.list_tasks().await.is_empty());
+        mgr.queue.read().await.assert_invariants();
+
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("queue.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected exactly one corrupt queue backup");
+        assert_eq!(std::fs::read(backups[0].path()).unwrap(), corrupt);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

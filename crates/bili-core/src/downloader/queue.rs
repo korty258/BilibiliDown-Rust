@@ -3,9 +3,12 @@ use crate::error::{BiliError, Result};
 use crate::model::{
     DownloadFormat, DownloadMode, DownloadRequest, DownloadTaskSnapshot, TaskStatus,
 };
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch, Notify};
@@ -14,6 +17,79 @@ use super::output::WorkspaceLease;
 
 pub(crate) type TaskId = String;
 pub(crate) type Generation = u64;
+
+pub(crate) const PERSISTED_QUEUE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedQueueFile {
+    pub version: u32,
+    pub entries: Vec<PersistedQueueEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedQueueEntry {
+    pub task_id: String,
+    pub request: DownloadRequest,
+    pub frozen: FrozenRequestParams,
+    pub title: String,
+    pub real_qn: u32,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub progress: f64,
+    pub notice: Option<String>,
+    pub was_paused: bool,
+}
+
+/// Load persisted unfinished/paused queue entries from `path`.
+/// A missing file yields an empty list; malformed JSON or unsupported versions are
+/// backed up to `queue.json.corrupt.<unix_ms>` and treated as an empty queue so startup
+/// is never blocked.
+pub(crate) fn load_persisted_queue(path: &Path) -> Result<Vec<PersistedQueueEntry>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(path)?;
+    if content.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    match serde_json::from_str::<PersistedQueueFile>(&content) {
+        Ok(file) if file.version == PERSISTED_QUEUE_VERSION => Ok(file.entries),
+        Ok(file) => {
+            backup_corrupt_queue(path, &format!("unsupported version {}", file.version));
+            Ok(Vec::new())
+        }
+        Err(err) => {
+            backup_corrupt_queue(path, &err.to_string());
+            Ok(Vec::new())
+        }
+    }
+}
+
+pub(crate) fn save_persisted_queue(path: &Path, entries: &[PersistedQueueEntry]) -> Result<()> {
+    let file = PersistedQueueFile {
+        version: PERSISTED_QUEUE_VERSION,
+        entries: entries.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&file)?;
+    crate::fs_util::write_atomic(path, json.as_bytes())
+}
+
+fn backup_corrupt_queue(path: &Path, reason: &str) {
+    let ts = Utc::now().timestamp_millis();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("queue.json");
+    let backup_path = path.with_file_name(format!("{file_name}.corrupt.{ts}"));
+    let _ = fs::copy(path, &backup_path);
+    tracing::error!(
+        "Corrupted download queue file at '{}': {reason}. Backed up to '{}'",
+        path.display(),
+        backup_path.display()
+    );
+}
 
 /// Internal lifecycle phase strictly separating active work, draining stops, commit, and settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +102,8 @@ pub(crate) enum TaskPhase {
 }
 
 /// Effective parameters frozen at enqueue time so waiting in queue never desyncs snapshot & execution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct FrozenRequestParams {
     pub save_root: PathBuf,
     pub request_digest: String,

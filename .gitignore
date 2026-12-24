@@ -20,6 +20,7 @@ cookies.config
 fingerprint.config
 user.config
 history.json
+queue.json
 repo.config
 bili-rust.json
 

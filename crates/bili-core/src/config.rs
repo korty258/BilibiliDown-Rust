@@ -134,6 +134,10 @@ impl AppConfig {
         Path::new(&self.config_dir).join("history.json")
     }
 
+    pub fn queue_file_path(&self) -> PathBuf {
+        Path::new(&self.config_dir).join("queue.json")
+    }
+
     pub fn fingerprint_file_path(&self) -> PathBuf {
         Path::new(&self.config_dir).join("fingerprint.config")
     }
