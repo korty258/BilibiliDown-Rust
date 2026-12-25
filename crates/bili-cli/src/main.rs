@@ -1,10 +1,59 @@
 use bili_core::convert::{av_str_to_bv, bv_to_av};
 use bili_core::danmuku::write_danmaku_ass_file;
-use bili_core::model::{DownloadFormat, DownloadMode, DownloadRequest, QrPollStatus, VideoQuality};
+use bili_core::model::{
+    DownloadFormat, DownloadMode, DownloadRequest, QrPollStatus, TaskStatus, VideoQuality,
+};
 use bili_core::BiliEngine;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
+
+const EXIT_CODE_FAILURE: i32 = 1;
+const EXIT_CODE_INTERRUPTED: i32 = 130;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliFormat {
+    Dash,
+    Flv,
+    Mp4,
+}
+
+impl From<CliFormat> for DownloadFormat {
+    fn from(value: CliFormat) -> Self {
+        match value {
+            CliFormat::Dash => DownloadFormat::Dash,
+            CliFormat::Flv => DownloadFormat::Flv,
+            CliFormat::Mp4 => DownloadFormat::Mp4,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliMode {
+    All,
+    #[value(alias = "video_only")]
+    Video,
+    #[value(alias = "audio_only")]
+    Audio,
+}
+
+impl From<CliMode> for DownloadMode {
+    fn from(value: CliMode) -> Self {
+        match value {
+            CliMode::All => DownloadMode::All,
+            CliMode::Video => DownloadMode::VideoOnly,
+            CliMode::Audio => DownloadMode::AudioOnly,
+        }
+    }
+}
+
+enum CliExit {
+    Ok,
+    Failed(String),
+    Interrupted,
+}
 
 #[derive(Parser)]
 #[command(
@@ -28,7 +77,7 @@ enum Commands {
         /// Target URL or ID
         input: String,
         /// Page number for paginated sources (favlist / UP space)
-        #[arg(short, long, default_value_t = 1)]
+        #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         page: u32,
         /// Output raw JSON
         #[arg(long)]
@@ -43,17 +92,17 @@ enum Commands {
         #[arg(short, long)]
         qn: Option<u32>,
         /// Page number for paginated sources
-        #[arg(short, long, default_value_t = 1)]
+        #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         page: u32,
         /// Only download specific clip indices (1-based, comma-separated, e.g. 1,3,5)
         #[arg(long)]
         clips: Option<String>,
         /// Download format: dash | flv | mp4
-        #[arg(long)]
-        format: Option<String>,
-        /// Stream mode: all | video | audio
-        #[arg(long)]
-        mode: Option<String>,
+        #[arg(long, value_enum)]
+        format: Option<CliFormat>,
+        /// Stream mode: all | video (video_only) | audio (audio_only)
+        #[arg(long, value_enum)]
+        mode: Option<CliMode>,
         /// Also download danmaku (.ass)
         #[arg(long)]
         danmaku: bool,
@@ -67,9 +116,15 @@ enum Commands {
 
     /// Login via QR code or paste raw cookies
     Login {
-        /// Directly save a Cookie header string instead of QR login
-        #[arg(long)]
+        /// Directly save a Cookie header string instead of QR login (less secure)
+        #[arg(long, conflicts_with_all = ["cookie_stdin", "cookie_file"])]
         cookie: Option<String>,
+        /// Read raw Cookie header string from stdin
+        #[arg(long, conflicts_with_all = ["cookie", "cookie_file"])]
+        cookie_stdin: bool,
+        /// Read raw Cookie header string from a file
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["cookie", "cookie_stdin"])]
+        cookie_file: Option<PathBuf>,
     },
 
     /// Show current login status, FFmpeg status, and config summary
@@ -88,9 +143,9 @@ enum Commands {
     Xml2Ass {
         input: PathBuf,
         output: PathBuf,
-        #[arg(long, default_value_t = 1920)]
+        #[arg(long, default_value_t = 1920, value_parser = clap::value_parser!(i32).range(1..))]
         width: i32,
-        #[arg(long, default_value_t = 1080)]
+        #[arg(long, default_value_t = 1080, value_parser = clap::value_parser!(i32).range(1..))]
         height: i32,
     },
 
@@ -115,10 +170,131 @@ enum Commands {
         /// Optional default quality qn override
         #[arg(short, long)]
         qn: Option<u32>,
-        /// Stream mode: all | video | audio
-        #[arg(long)]
-        mode: Option<String>,
+        /// Stream mode: all | video (video_only) | audio (audio_only)
+        #[arg(long, value_enum)]
+        mode: Option<CliMode>,
     },
+}
+
+fn parse_clip_indices(raw: &str) -> Result<Vec<usize>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--clips 参数不能为空".to_string());
+    }
+    let mut indices = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(format!("--clips 包含空编号项: {raw}"));
+        }
+        let idx = token
+            .parse::<usize>()
+            .map_err(|_| format!("--clips 包含无效编号: {token}"))?;
+        if idx == 0 {
+            return Err("--clips 分P编号必须从 1 开始".to_string());
+        }
+        if !indices.contains(&idx) {
+            indices.push(idx);
+        }
+    }
+    if indices.is_empty() {
+        return Err("--clips 参数未包含有效编号".to_string());
+    }
+    Ok(indices)
+}
+
+fn resolve_cookie_input(
+    cookie: Option<String>,
+    cookie_stdin: bool,
+    cookie_file: Option<PathBuf>,
+) -> Result<Option<String>, String> {
+    if let Some(raw) = cookie {
+        eprintln!(
+            "警告: 通过 --cookie 命令行参数传入凭证可能被进程列表或 Shell 历史记录泄露，建议改用 --cookie-stdin 或 --cookie-file。"
+        );
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("Cookie 内容不能为空".to_string());
+        }
+        return Ok(Some(trimmed));
+    }
+    if cookie_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("从标准输入读取 Cookie 失败: {e}"))?;
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("从标准输入读取的 Cookie 为空".to_string());
+        }
+        return Ok(Some(trimmed));
+    }
+    if let Some(path) = cookie_file {
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("读取 Cookie 文件失败 ({}): {e}", path.display()))?;
+        let trimmed = content.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!("Cookie 文件为空: {}", path.display()));
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(None)
+}
+
+fn is_active_status(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Queued | TaskStatus::Resolving | TaskStatus::Downloading | TaskStatus::Muxing
+    )
+}
+
+fn has_batch_rule_error(logs: &[String]) -> bool {
+    logs.iter()
+        .any(|line| line.contains("解析失败:") || line.contains("! 跳过/冲突:"))
+}
+
+fn collect_batch_task_ids(
+    before_states: &HashMap<String, TaskStatus>,
+    emitted_ids: &HashSet<String>,
+    current_tasks: &[bili_core::model::DownloadTaskSnapshot],
+) -> HashSet<String> {
+    let mut ids = emitted_ids.clone();
+    for task in current_tasks {
+        match before_states.get(&task.id) {
+            None => {
+                ids.insert(task.id.clone());
+            }
+            Some(prev) if *prev == TaskStatus::Paused && task.status != TaskStatus::Paused => {
+                ids.insert(task.id.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    ids
+}
+
+async fn graceful_pause_all(engine: &BiliEngine) {
+    eprintln!("\n收到中断信号，正在暂停所有下载任务并等待落盘（再次按 Ctrl+C 强制退出）...");
+    let pause_fut = async {
+        let _ = engine.pause_all_tasks().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let tasks = engine.list_tasks().await;
+            if !tasks.iter().any(|t| is_active_status(t.status)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        _ = pause_fut => {
+            eprintln!("已请求暂停所有任务并完成落盘。");
+        }
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("\n再次收到中断信号，强制退出。");
+            std::process::exit(EXIT_CODE_INTERRUPTED);
+        }
+    }
 }
 
 #[tokio::main]
@@ -131,13 +307,23 @@ async fn main() {
         .init();
 
     let cli = Cli::parse();
-    if let Err(err) = run(cli).await {
-        eprintln!("错误: {err}");
-        std::process::exit(1);
+    match run(cli).await {
+        Ok(CliExit::Ok) => {}
+        Ok(CliExit::Failed(msg)) => {
+            eprintln!("错误: {msg}");
+            std::process::exit(EXIT_CODE_FAILURE);
+        }
+        Ok(CliExit::Interrupted) => {
+            std::process::exit(EXIT_CODE_INTERRUPTED);
+        }
+        Err(err) => {
+            eprintln!("错误: {err}");
+            std::process::exit(EXIT_CODE_FAILURE);
+        }
     }
 }
 
-async fn run(cli: Cli) -> bili_core::error::Result<()> {
+async fn run(cli: Cli) -> bili_core::error::Result<CliExit> {
     match cli.command {
         Commands::ConvertId { id } => {
             if id.starts_with("BV") || id.starts_with("bv") {
@@ -148,7 +334,7 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                 let bv = av_str_to_bv(&id)?;
                 println!("{id} -> {bv}");
             }
-            return Ok(());
+            return Ok(CliExit::Ok);
         }
         Commands::Xml2Ass {
             input,
@@ -159,7 +345,7 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
             let xml = std::fs::read_to_string(&input)?;
             let count = write_danmaku_ass_file(&xml, &output, width, height)?;
             println!("转换完成: 共 {count} 条弹幕 -> {}", output.display());
-            return Ok(());
+            return Ok(CliExit::Ok);
         }
         _ => {}
     }
@@ -207,6 +393,7 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                     );
                 }
             }
+            Ok(CliExit::Ok)
         }
 
         Commands::Download {
@@ -220,18 +407,14 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
             subtitle,
             cover,
         } => {
+            let selected_indices = match clips.as_deref().map(parse_clip_indices).transpose() {
+                Ok(v) => v,
+                Err(msg) => return Ok(CliExit::Failed(msg)),
+            };
             let cfg = engine.get_config().await;
             let target_qn = qn.unwrap_or(cfg.default_qn);
-            let parsed_format = format.as_deref().map(|s| match s.to_lowercase().as_str() {
-                "flv" => DownloadFormat::Flv,
-                "mp4" => DownloadFormat::Mp4,
-                _ => DownloadFormat::Dash,
-            });
-            let parsed_mode = mode.as_deref().map(|s| match s.to_lowercase().as_str() {
-                "video" => DownloadMode::VideoOnly,
-                "audio" => DownloadMode::AudioOnly,
-                _ => DownloadMode::All,
-            });
+            let parsed_format: Option<DownloadFormat> = format.map(Into::into);
+            let parsed_mode: Option<DownloadMode> = mode.map(Into::into);
 
             let info = engine.parse(&input, page).await?;
             println!(
@@ -242,12 +425,7 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                 target_qn
             );
 
-            let selected_indices: Option<Vec<usize>> = clips.map(|s| {
-                s.split(',')
-                    .filter_map(|part| part.trim().parse::<usize>().ok())
-                    .collect()
-            });
-
+            let mut matched_clips = Vec::new();
             for (idx, clip) in info.clips.into_iter().enumerate() {
                 let one_based = idx + 1;
                 if let Some(ref only) = selected_indices {
@@ -255,6 +433,17 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                         continue;
                     }
                 }
+                matched_clips.push((one_based, clip));
+            }
+
+            if matched_clips.is_empty() {
+                return Ok(CliExit::Failed(
+                    "未匹配到任何分P（请检查 --clips 参数）".into(),
+                ));
+            }
+
+            let mut failed_count = 0usize;
+            for (one_based, clip) in matched_clips {
                 println!(
                     "-> 开始下载 #{one_based}: {} (cid={})",
                     clip.title, clip.cid
@@ -268,56 +457,106 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                     download_subtitle: subtitle,
                     download_cover: cover,
                 };
-                match engine.download_and_wait(req).await {
-                    Ok(snap) => {
+                let dl_engine = engine.clone();
+                let mut dl_task =
+                    tokio::spawn(async move { dl_engine.download_and_wait(req).await });
+                let dl_result = tokio::select! {
+                    joined = &mut dl_task => joined,
+                    _ = tokio::signal::ctrl_c() => {
+                        graceful_pause_all(&engine).await;
+                        return Ok(CliExit::Interrupted);
+                    }
+                };
+                match dl_result {
+                    Ok(Ok(snap)) => {
                         if let Some(ref notice) = snap.notice {
                             println!("   [提示] {notice}");
                         }
-                        println!(
-                            "   [{}] {} -> {}",
-                            snap.stage_label,
-                            snap.title,
-                            snap.output_path.unwrap_or_else(|| "(skipped)".into())
-                        );
+                        if snap.status == TaskStatus::Failed {
+                            failed_count += 1;
+                            eprintln!(
+                                "   [失败] {} -> {}",
+                                snap.title,
+                                snap.error.unwrap_or(snap.stage_label)
+                            );
+                        } else {
+                            println!(
+                                "   [{}] {} -> {}",
+                                snap.stage_label,
+                                snap.title,
+                                snap.output_path.unwrap_or_else(|| "(skipped)".into())
+                            );
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        failed_count += 1;
+                        eprintln!("   [失败] {e}");
                     }
                     Err(e) => {
-                        eprintln!("   [失败] {e}");
+                        failed_count += 1;
+                        eprintln!("   [失败] 下载任务异常终止: {e}");
                     }
                 }
             }
+
+            if failed_count > 0 {
+                Ok(CliExit::Failed(format!("有 {failed_count} 个下载任务失败")))
+            } else {
+                Ok(CliExit::Ok)
+            }
         }
 
-        Commands::Login { cookie } => {
-            if let Some(raw_cookie) = cookie {
+        Commands::Login {
+            cookie,
+            cookie_stdin,
+            cookie_file,
+        } => {
+            let resolved_cookie = match resolve_cookie_input(cookie, cookie_stdin, cookie_file) {
+                Ok(v) => v,
+                Err(msg) => return Ok(CliExit::Failed(msg)),
+            };
+            if let Some(raw_cookie) = resolved_cookie {
                 let user = engine.set_cookies(&raw_cookie).await?;
                 match user {
-                    Some(u) => println!("Cookie 登录成功: {} (UID: {})", u.name, u.uid),
-                    None => println!("Cookie 已保存，但未能验证登录态（请检查 SESSDATA）。"),
+                    Some(u) => {
+                        println!("Cookie 登录成功: {} (UID: {})", u.name, u.uid);
+                        Ok(CliExit::Ok)
+                    }
+                    None => Ok(CliExit::Failed(
+                        "Cookie 已保存，但未能验证登录态（请检查 SESSDATA）。".into(),
+                    )),
                 }
             } else {
                 let session = engine.generate_qr_login().await?;
                 println!("请使用哔哩哔哩手机客户端扫描下方二维码登录，或打开链接：");
                 println!("{}\n", session.url);
-                // Render compact ASCII QR for terminal visibility
                 if let Ok(code) = bili_core::qrcode_ascii(&session.url) {
                     println!("{code}");
                 }
                 loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = tokio::signal::ctrl_c() => {
+                            eprintln!("\n收到中断信号，已取消扫码登录。");
+                            return Ok(CliExit::Interrupted);
+                        }
+                    }
                     match engine.poll_qr_login(&session.qrcode_key).await? {
                         QrPollStatus::Waiting => {}
                         QrPollStatus::Scanned => println!("已扫码，请在手机上确认登录..."),
                         QrPollStatus::Expired => {
-                            println!("二维码已过期，请重新运行 bili login。");
-                            break;
+                            return Ok(CliExit::Failed(
+                                "二维码已过期，请重新运行 bili login。".into(),
+                            ));
                         }
                         QrPollStatus::Success { user } => {
                             println!("登录成功！欢迎 {} (UID: {})", user.name, user.uid);
-                            break;
+                            return Ok(CliExit::Ok);
                         }
                         QrPollStatus::Error { code, message } => {
-                            eprintln!("登录失败 (code={code}): {message}");
-                            break;
+                            return Ok(CliExit::Failed(format!(
+                                "登录失败 (code={code}): {message}"
+                            )));
                         }
                     }
                 }
@@ -350,29 +589,39 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                 Ok(None) => println!("登录状态: 未登录"),
                 Err(e) => println!("登录状态: 查询失败 ({e})"),
             }
+            Ok(CliExit::Ok)
         }
 
         Commands::Logout => {
             engine.logout().await?;
             println!("已退出登录并清除本地 Cookie。");
+            Ok(CliExit::Ok)
         }
 
         Commands::RefreshCookie { force } => {
             use bili_core::model::CookieRefreshResult;
             match engine.check_and_refresh_cookie(force).await? {
-                CookieRefreshResult::NotLoggedIn => println!("当前未登录，无法刷新 Cookie。"),
+                CookieRefreshResult::NotLoggedIn => {
+                    println!("当前未登录，无法刷新 Cookie。");
+                    Ok(CliExit::Ok)
+                }
                 CookieRefreshResult::NoRefreshToken => {
                     println!("当前凭证缺少 refresh_token（仅扫码登录支持自动刷新）。");
+                    Ok(CliExit::Ok)
                 }
-                CookieRefreshResult::NotNeeded => println!("当前 Cookie 仍有效，无需刷新。"),
+                CookieRefreshResult::NotNeeded => {
+                    println!("当前 Cookie 仍有效，无需刷新。");
+                    Ok(CliExit::Ok)
+                }
                 CookieRefreshResult::Refreshed { user } => {
                     println!(
                         "Cookie 刷新成功！当前账号: {} (UID: {})",
                         user.name, user.uid
                     );
+                    Ok(CliExit::Ok)
                 }
                 CookieRefreshResult::Failed { reason } => {
-                    eprintln!("Cookie 刷新失败: {reason}");
+                    Ok(CliExit::Failed(format!("Cookie 刷新失败: {reason}")))
                 }
             }
         }
@@ -386,21 +635,48 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                     item.av_id, item.page, item.qn, item.av_title, item.title, item.output_path
                 );
             }
+            Ok(CliExit::Ok)
         }
 
         Commands::Batch { file, qn, mode } => {
             let content = std::fs::read_to_string(&file)?;
-            let parsed_mode = mode
-                .as_deref()
-                .and_then(|s| match s.to_lowercase().as_str() {
-                    "video" | "video_only" => Some(DownloadMode::VideoOnly),
-                    "audio" | "audio_only" => Some(DownloadMode::AudioOnly),
-                    "all" => Some(DownloadMode::All),
-                    _ => None,
-                });
-            let report = engine
-                .run_batch_resumable(&content, qn, parsed_mode)
-                .await?;
+            let parsed_mode: Option<DownloadMode> = mode.map(Into::into);
+            let before_states: HashMap<String, TaskStatus> = engine
+                .list_tasks()
+                .await
+                .into_iter()
+                .map(|t| (t.id, t.status))
+                .collect();
+            let mut rx = engine.subscribe_downloads();
+            let mut emitted_ids = HashSet::new();
+
+            let batch_engine = engine.clone();
+            let mut batch_task = tokio::spawn(async move {
+                batch_engine
+                    .run_batch_resumable(&content, qn, parsed_mode)
+                    .await
+            });
+            let report = loop {
+                tokio::select! {
+                    joined = &mut batch_task => {
+                        break joined.map_err(|e| bili_core::error::BiliError::Other(e.to_string()))??;
+                    }
+                    event = rx.recv() => {
+                        if let Ok(snap) = event {
+                            emitted_ids.insert(snap.id);
+                        }
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        graceful_pause_all(&engine).await;
+                        return Ok(CliExit::Interrupted);
+                    }
+                }
+            };
+
+            while let Ok(snap) = rx.try_recv() {
+                emitted_ids.insert(snap.id);
+            }
+
             for line in &report.logs {
                 println!("{line}");
             }
@@ -411,20 +687,32 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                 report.clips_matched,
                 report.tasks_enqueued
             );
-            // Wait until all enqueued tasks finish
-            loop {
-                let tasks = engine.list_tasks().await;
-                let active = tasks.iter().any(|t| {
-                    matches!(
-                        t.status,
-                        bili_core::model::TaskStatus::Queued
-                            | bili_core::model::TaskStatus::Resolving
-                            | bili_core::model::TaskStatus::Downloading
-                            | bili_core::model::TaskStatus::Muxing
-                    )
-                });
+
+            let has_rule_error = has_batch_rule_error(&report.logs);
+            let mut batch_task_ids =
+                collect_batch_task_ids(&before_states, &emitted_ids, &engine.list_tasks().await);
+
+            let failed_tasks = loop {
+                while let Ok(snap) = rx.try_recv() {
+                    emitted_ids.insert(snap.id);
+                }
+                let all_tasks = engine.list_tasks().await;
+                batch_task_ids.extend(collect_batch_task_ids(
+                    &before_states,
+                    &emitted_ids,
+                    &all_tasks,
+                ));
+                let batch_tasks: Vec<_> = all_tasks
+                    .into_iter()
+                    .filter(|t| batch_task_ids.contains(&t.id))
+                    .collect();
+                let active = batch_tasks.iter().any(|t| is_active_status(t.status));
                 if !active {
-                    for t in tasks {
+                    let mut failed = 0usize;
+                    for t in batch_tasks {
+                        if t.status == TaskStatus::Failed {
+                            failed += 1;
+                        }
                         println!(
                             "  [{}] {} -> {}",
                             t.stage_label,
@@ -432,14 +720,184 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                             t.output_path.or(t.error).unwrap_or_else(|| "-".into())
                         );
                     }
-                    break;
+                    break failed;
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = tokio::signal::ctrl_c() => {
+                        graceful_pause_all(&engine).await;
+                        return Ok(CliExit::Interrupted);
+                    }
+                }
+            };
+
+            if failed_tasks > 0 || has_rule_error {
+                let mut reasons = Vec::new();
+                if has_rule_error {
+                    reasons.push("存在规则解析失败或入队冲突");
+                }
+                if failed_tasks > 0 {
+                    reasons.push("存在失败的下载任务");
+                }
+                Ok(CliExit::Failed(format!(
+                    "批量执行未完全成功（{}，失败任务数: {failed_tasks}）",
+                    reasons.join("、")
+                )))
+            } else {
+                Ok(CliExit::Ok)
             }
         }
 
         Commands::ConvertId { .. } | Commands::Xml2Ass { .. } => unreachable!(),
     }
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bili_core::model::DownloadTaskSnapshot;
+
+    fn sample_task(id: &str, status: TaskStatus) -> DownloadTaskSnapshot {
+        DownloadTaskSnapshot {
+            id: id.to_string(),
+            av_id: "BV1Yx411w777".into(),
+            cid: 1,
+            page: 1,
+            title: format!("task-{id}"),
+            requested_qn: 80,
+            real_qn: 80,
+            mode: DownloadMode::All,
+            status,
+            stage_label: String::new(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            speed_bytes_per_sec: 0,
+            progress: 0.0,
+            output_path: None,
+            content_uri: None,
+            notice: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn parse_clip_indices_accepts_valid_and_deduplicates() {
+        assert_eq!(parse_clip_indices("1, 3, 2, 3").unwrap(), vec![1, 3, 2]);
+        assert_eq!(parse_clip_indices("5").unwrap(), vec![5]);
+    }
+
+    #[test]
+    fn parse_clip_indices_rejects_invalid_inputs() {
+        for bad in ["", "   ", "0", "1,0,2", "-1", "abc", "1,,2", ",1", "1,"] {
+            assert!(
+                parse_clip_indices(bad).is_err(),
+                "expected error for input {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_mode_accepts_aliases() {
+        let cli = Cli::try_parse_from([
+            "bili",
+            "download",
+            "BV1Yx411w777",
+            "--format",
+            "mp4",
+            "--mode",
+            "video_only",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Download { format, mode, .. } => {
+                assert_eq!(DownloadFormat::from(format.unwrap()), DownloadFormat::Mp4);
+                assert_eq!(DownloadMode::from(mode.unwrap()), DownloadMode::VideoOnly);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let batch =
+            Cli::try_parse_from(["bili", "batch", "rules.config", "--mode", "audio_only"]).unwrap();
+        match batch.command {
+            Commands::Batch { mode, .. } => {
+                assert_eq!(DownloadMode::from(mode.unwrap()), DownloadMode::AudioOnly);
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn cli_rejects_invalid_format_mode_page_and_dimensions() {
+        assert!(Cli::try_parse_from(["bili", "parse", "BV1Yx411w777", "--page", "0"]).is_err());
+        assert!(Cli::try_parse_from(["bili", "download", "BV1Yx411w777", "--page", "0"]).is_err());
+        assert!(
+            Cli::try_parse_from(["bili", "download", "BV1Yx411w777", "--format", "avi"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["bili", "download", "BV1Yx411w777", "--mode", "invalid"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["bili", "xml2-ass", "in.xml", "out.ass", "--width", "0"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["bili", "xml2-ass", "in.xml", "out.ass", "--height", "-5"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn login_cookie_flags_are_mutually_exclusive() {
+        assert!(
+            Cli::try_parse_from(["bili", "login", "--cookie", "a=1", "--cookie-stdin"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["bili", "login", "--cookie-stdin", "--cookie-file", "c.txt"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_cookie_input_reads_file_and_rejects_empty() {
+        let dir = std::env::temp_dir().join(format!("bili-cli-cookie-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cookie.txt");
+        std::fs::write(&file, "  SESSDATA=demo_value; bili_jct=demo  \n").unwrap();
+
+        let got = resolve_cookie_input(None, false, Some(file.clone())).unwrap();
+        assert_eq!(got.as_deref(), Some("SESSDATA=demo_value; bili_jct=demo"));
+
+        std::fs::write(&file, "   \n").unwrap();
+        assert!(resolve_cookie_input(None, false, Some(file.clone())).is_err());
+        assert!(resolve_cookie_input(Some("  ".into()), false, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_batch_task_ids_excludes_unrelated_paused_tasks() {
+        let mut before = HashMap::new();
+        before.insert("old-paused".into(), TaskStatus::Paused);
+        before.insert("resumed-paused".into(), TaskStatus::Paused);
+
+        let emitted = HashSet::new();
+        let current = vec![
+            sample_task("old-paused", TaskStatus::Paused),
+            sample_task("resumed-paused", TaskStatus::Queued),
+            sample_task("new-task", TaskStatus::Downloading),
+        ];
+
+        let ids = collect_batch_task_ids(&before, &emitted, &current);
+        assert!(!ids.contains("old-paused"));
+        assert!(ids.contains("resumed-paused"));
+        assert!(ids.contains("new-task"));
+    }
+
+    #[test]
+    fn has_batch_rule_error_detects_parse_and_conflict_logs() {
+        assert!(!has_batch_rule_error(&["+ 已加入队列: BV1 - a".into()]));
+        assert!(has_batch_rule_error(&["  [第 1 页] 解析失败: boom".into()]));
+        assert!(has_batch_rule_error(&[
+            "  ! 跳过/冲突: BV1 - a (dup)".into()
+        ]));
+    }
 }
