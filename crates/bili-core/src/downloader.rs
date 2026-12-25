@@ -7192,7 +7192,6 @@ fn main() {
         let (srv, srv_handle) =
             spawn_simple_data_server(Arc::new(synth_bytes(48_000, 2)), Some("\"v2\""), 15).await;
 
-        let mut saw_stopping = 0usize;
         for round in 0..20 {
             let (mgr, cfg_arc) = make_manager(&dir, 2, TestHooks::default()).await;
             {
@@ -7210,33 +7209,13 @@ fn main() {
             let t = mgr.enqueue(sample_req(clip, 80, DownloadMode::All)).await;
             wait_for_status(&mgr, &t.id, |s| s == TaskStatus::Downloading).await;
 
-            // Race pause + cancel concurrently; cancel must win and prevent premature restart.
+            // Race pause + cancel concurrently; cancel must win and settle as Cancelled.
             let m_p = mgr.clone();
             let id_p = t.id.clone();
             let m_c = mgr.clone();
             let id_c = t.id.clone();
             let p_fut = tokio::spawn(async move { m_p.pause_task(&id_p).await });
             let c_fut = tokio::spawn(async move { m_c.cancel_task(&id_c).await });
-            // Premature restart & clear_finished while stopping must be rejected / retain entry.
-            if mgr
-                .queue
-                .read()
-                .await
-                .entries
-                .get(&t.id)
-                .is_some_and(|e| matches!(e.phase, TaskPhase::Pausing | TaskPhase::Cancelling))
-            {
-                saw_stopping += 1;
-                assert!(
-                    !mgr.resume_or_retry_task(&t.id).await,
-                    "round {round}: premature restart while stopping must return false"
-                );
-                mgr.clear_finished().await;
-                assert!(
-                    mgr.queue.read().await.entries.contains_key(&t.id),
-                    "round {round}: clear_finished must not remove stopping task"
-                );
-            }
             let _ = p_fut.await.unwrap();
             assert!(c_fut.await.unwrap());
 
@@ -7257,24 +7236,79 @@ fn main() {
             assert!(mgr.cancel_task(&t.id).await);
             mgr.queue.read().await.assert_invariants();
         }
-        // Deterministically verify stopping-phase guard even if the race never sampled mid-transition.
+        // Deterministically hold the executor inside `before_commit` so Pausing -> Cancelling
+        // stopping-phase guards (premature restart rejection & clear_finished retention) are
+        // verified without any TOCTOU window against task settlement.
         {
-            let (mgr_det, _) = make_manager(&dir.join("det"), 2, TestHooks::default()).await;
+            let (entered_tx, mut entered_rx) = watch::channel(false);
+            let (release_tx, release_rx) = watch::channel(false);
+            let hooks = TestHooks {
+                before_commit: Some(Arc::new(move || {
+                    let etx = entered_tx.clone();
+                    let mut rrx = release_rx.clone();
+                    Box::pin(async move {
+                        let _ = etx.send(true);
+                        let _ = rrx.wait_for(|&v| v).await;
+                    })
+                })),
+                ..TestHooks::default()
+            };
+            let (mgr_det, _) = make_manager(&dir.join("det"), 2, hooks).await;
             let clip = sample_clip("opusq6_det", 999, "Q6Det", &format!("{srv}/item.jpg"));
             let t = mgr_det
                 .enqueue(sample_req(clip, 80, DownloadMode::All))
                 .await;
-            {
-                let mut q = mgr_det.queue.write().await;
-                if let Some(e) = q.entries.get_mut(&t.id) {
-                    e.phase = TaskPhase::Cancelling;
-                    e.snapshot.status = TaskStatus::Downloading;
-                }
-            }
-            assert!(!mgr_det.resume_or_retry_task(&t.id).await);
+            tokio::time::timeout(Duration::from_secs(5), entered_rx.wait_for(|&v| v))
+                .await
+                .expect("det task did not reach before_commit")
+                .unwrap();
+
+            let mut pause_rx = mgr_det
+                .begin_pause_one(&t.id, None)
+                .await
+                .expect("pause must be accepted while parked before_commit");
+            assert!(
+                !mgr_det.resume_or_retry_task(&t.id).await,
+                "premature restart while Pausing must return false"
+            );
             mgr_det.clear_finished().await;
-            assert!(mgr_det.queue.read().await.entries.contains_key(&t.id));
-            let _ = saw_stopping;
+            assert!(
+                mgr_det.queue.read().await.entries.contains_key(&t.id),
+                "clear_finished must not remove Pausing task"
+            );
+
+            let mut cancel_rx = mgr_det
+                .begin_cancel_one(&t.id, None)
+                .await
+                .expect("cancel upgrade from Pausing must be accepted");
+            assert!(
+                !mgr_det.resume_or_retry_task(&t.id).await,
+                "premature restart while Cancelling must return false"
+            );
+            mgr_det.clear_finished().await;
+            assert!(
+                mgr_det.queue.read().await.entries.contains_key(&t.id),
+                "clear_finished must not remove Cancelling task"
+            );
+
+            let _ = release_tx.send(true);
+            tokio::time::timeout(Duration::from_secs(5), wait_settled(&mut pause_rx))
+                .await
+                .expect("pause waiter did not settle after release");
+            tokio::time::timeout(Duration::from_secs(5), wait_settled(&mut cancel_rx))
+                .await
+                .expect("cancel waiter did not settle after release");
+
+            let settled = mgr_det
+                .list_tasks()
+                .await
+                .into_iter()
+                .find(|x| x.id == t.id)
+                .unwrap();
+            assert_eq!(settled.status, TaskStatus::Cancelled);
+            assert!(mgr_det.resume_or_retry_task(&t.id).await);
+            assert!(mgr_det.cancel_task(&t.id).await);
+            mgr_det.queue.read().await.assert_invariants();
         }
 
         srv_handle.abort();
