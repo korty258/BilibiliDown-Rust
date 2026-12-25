@@ -254,6 +254,113 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun prepareExportToDownloads(invoke: Invoke) {
+        if (invoke.isContextual) return invoke.reject("Native access only")
+        val request = try {
+            val args = invoke.parseArgs(ExportToDownloadsArgs::class.java)
+            ExportToDownloadsRequest(
+                jobId = requiredNonBlank(args.jobId, "jobId"),
+                sourcePath = requiredNonBlank(args.sourcePath, "sourcePath"),
+                stem = requiredString(args.stem, "stem"),
+                extension = requiredString(args.extension, "extension"),
+                mimeType = args.mimeType ?: "",
+                autoNumber = args.autoNumber
+            )
+        } catch (e: Exception) {
+            return invoke.reject("Invalid arguments: ${e.message ?: "parse failed"}")
+        }
+        submitJob(invoke, request.jobId, ::exportFailure) { cancel ->
+            val sourceFile = validatePath(request.sourcePath)
+            val result = exporter.prepareExportToDownloads(
+                source = sourceFile,
+                rawStem = request.stem,
+                rawExt = request.extension,
+                mimeType = request.mimeType,
+                autoNumber = request.autoNumber,
+                cancel = cancel
+            )
+            exportSuccess(result)
+        }
+    }
+
+    @Command
+    fun finalizePreparedExport(invoke: Invoke) {
+        if (invoke.isContextual) return invoke.reject("Native access only")
+        val contentUri = try {
+            val args = invoke.parseArgs(FinalizeExportArgs::class.java)
+            requiredNonBlank(args.contentUri, "contentUri")
+        } catch (e: Exception) {
+            return invoke.reject("Invalid arguments: ${e.message ?: "parse failed"}")
+        }
+        val respond: (JSObject) -> Unit = { result ->
+            runCatching { invoke.resolve(result) }
+        }
+        try {
+            workPool.execute {
+                val result = try {
+                    val finalized = exporter.finalizePreparedExport(contentUri)
+                    if (finalized != null) {
+                        exportSuccess(finalized)
+                    } else {
+                        exportFailure(
+                            MediaBridgeException("NOT_FOUND", "待发布文件不存在")
+                        )
+                    }
+                } catch (e: MediaBridgeException) {
+                    exportFailure(e)
+                } catch (e: Exception) {
+                    exportFailure(
+                        MediaBridgeException(
+                            "EXPORT_FAILED",
+                            e.message ?: "发布导出文件失败",
+                            e
+                        )
+                    )
+                }
+                respond(result)
+            }
+        } catch (e: RejectedExecutionException) {
+            respond(
+                exportFailure(
+                    MediaBridgeException(
+                        "EXPORT_FAILED",
+                        e.message ?: "发布导出文件失败",
+                        e
+                    )
+                )
+            )
+        }
+    }
+
+    @Command
+    fun discardPendingExport(invoke: Invoke) {
+        if (invoke.isContextual) return invoke.reject("Native access only")
+        val contentUri = try {
+            val args = invoke.parseArgs(DiscardPendingExportArgs::class.java)
+            requiredNonBlank(args.contentUri, "contentUri")
+        } catch (e: Exception) {
+            return invoke.reject("Invalid arguments: ${e.message ?: "parse failed"}")
+        }
+        val respond: (JSObject) -> Unit = { result ->
+            runCatching { invoke.resolve(result) }
+        }
+        try {
+            workPool.execute {
+                val deleted = exporter.discardPendingExport(contentUri)
+                respond(JSObject().apply {
+                    put("ok", true)
+                    put("deleted", deleted)
+                })
+            }
+        } catch (_: RejectedExecutionException) {
+            respond(JSObject().apply {
+                put("ok", true)
+                put("deleted", false)
+            })
+        }
+    }
+
+    @Command
     fun cancelJob(invoke: Invoke) {
         if (invoke.isContextual) return invoke.reject("Native access only")
         val request = try {
@@ -846,4 +953,14 @@ class PostDownloadEventArgs {
 @InvokeArg
 class RequestNotificationPermissionArgs {
     var openSettingsIfDenied: Boolean = false
+}
+
+@InvokeArg
+class FinalizeExportArgs {
+    var contentUri: String? = null
+}
+
+@InvokeArg
+class DiscardPendingExportArgs {
+    var contentUri: String? = null
 }

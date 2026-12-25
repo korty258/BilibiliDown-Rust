@@ -79,6 +79,18 @@ struct ExportToDownloadsArgs {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct FinalizePreparedExportArgs {
+    content_uri: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscardPendingExportArgs {
+    content_uri: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CancelJobArgs {
     job_id: String,
 }
@@ -205,6 +217,16 @@ struct ExportResponse {
     code: Option<String>,
     #[serde(default)]
     message: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscardPendingExportResponse {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    deleted: bool,
 }
 
 #[allow(dead_code)]
@@ -733,6 +755,99 @@ impl DownloadPlatform for AndroidMediaPlatform {
                     Err(BiliError::Other(format!("导出失败 [NATIVE_ERROR]: {detail}")))
                 }
             }
+        })
+    }
+
+    fn prepare_publish_output(
+        &self,
+        req: PublishRequest,
+        signal: TaskSignal,
+    ) -> BoxFuture<'static, Result<Option<PublishedOutput>>> {
+        if req.is_sidecar {
+            return Box::pin(async { Ok(None) });
+        }
+        let handle = self.handle.clone();
+        Box::pin(async move {
+            let job_id = next_job_id();
+            let mime_type = mime_type_for_extension(&req.extension).to_string();
+            let fallback_name = format!("{}{}", req.stem, normalize_extension(&req.extension));
+            let payload = ExportToDownloadsArgs {
+                job_id: job_id.clone(),
+                source_path: path_to_string(req.staging_path),
+                stem: req.stem,
+                extension: req.extension,
+                mime_type,
+                auto_number: req.auto_number_when_exists,
+            };
+            match invoke_cancellable::<ExportResponse, _>(
+                &handle,
+                "prepareExportToDownloads",
+                &job_id,
+                payload,
+                &signal,
+                None,
+            )
+            .await
+            {
+                Ok(response) => map_export_response(response, &fallback_name).map(Some),
+                Err(JobInvokeError::Cancelled) => Err(BiliError::Cancelled),
+                Err(JobInvokeError::Plugin(detail)) => {
+                    Err(BiliError::Other(format!("导出失败 [NATIVE_ERROR]: {detail}")))
+                }
+            }
+        })
+    }
+
+    fn finalize_prepared_output(
+        &self,
+        output_path: String,
+        content_uri: Option<String>,
+        _signal: TaskSignal,
+    ) -> BoxFuture<'static, Result<Option<PublishedOutput>>> {
+        let handle = self.handle.clone();
+        Box::pin(async move {
+            let trimmed = match content_uri.as_deref() {
+                Some(uri) => uri.trim(),
+                None => return Ok(None),
+            };
+            if trimmed.is_empty() || !trimmed.starts_with("content://") {
+                return Ok(None);
+            }
+            let fallback_name = Path::new(&output_path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| output_path.clone());
+            let payload = FinalizePreparedExportArgs {
+                content_uri: trimmed.to_string(),
+            };
+            let response = handle
+                .run_mobile_plugin_async::<ExportResponse>("finalizePreparedExport", payload)
+                .await
+                .map_err(|err| BiliError::Other(format!("导出失败 [NATIVE_ERROR]: {err}")))?;
+            if !response.ok && response.code.as_deref().map(str::trim) == Some("NOT_FOUND") {
+                return Ok(None);
+            }
+            map_export_response(response, &fallback_name).map(Some)
+        })
+    }
+
+    fn discard_prepared_output(&self, content_uri: String) -> BoxFuture<'static, ()> {
+        let handle = self.handle.clone();
+        Box::pin(async move {
+            let trimmed = content_uri.trim();
+            if !trimmed.starts_with("content://") {
+                return;
+            }
+            let payload = DiscardPendingExportArgs {
+                content_uri: trimmed.to_string(),
+            };
+            let _ = handle
+                .run_mobile_plugin_async::<DiscardPendingExportResponse>(
+                    "discardPendingExport",
+                    payload,
+                )
+                .await;
         })
     }
 

@@ -91,6 +91,9 @@ pub(crate) struct TestHooks {
     pub ffmpeg_timeout_override: Option<Duration>,
     pub side_effect_counter: Option<Arc<AtomicU64>>,
     pub commit_entered_notify: Option<Arc<Notify>>,
+    pub inject_queue_persist_error: Option<String>,
+    pub before_finalize_publish: Option<BoxedUnitHook>,
+    pub after_finalize_publish: Option<BoxedUnitHook>,
 }
 
 /// Async concurrent download queue with unified state locking, generation-guarded lifecycle,
@@ -300,26 +303,28 @@ impl DownloadManager {
             .collect()
     }
 
-    async fn persist_queue_now(&self) {
+    async fn persist_queue_strict(&self) -> Result<()> {
         let Some(persistence) = ({ self.persistence.read().await.clone() }) else {
-            return;
+            return Ok(());
         };
+        #[cfg(test)]
+        if let Some(ref msg) = self.test_hooks.inject_queue_persist_error {
+            return Err(BiliError::Other(msg.clone()));
+        }
         let _io_guard = persistence.io_lock.lock().await;
         let entries = {
             let q = self.queue.read().await;
             Self::snapshot_persistable_entries(&q)
         };
         let path = persistence.path.clone();
-        let save_res =
-            tokio::task::spawn_blocking(move || save_persisted_queue(&path, &entries)).await;
-        match save_res {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                eprintln!("Warning: failed to persist download queue: {err}");
-            }
-            Err(err) => {
-                eprintln!("Warning: failed to persist download queue: {err}");
-            }
+        tokio::task::spawn_blocking(move || save_persisted_queue(&path, &entries))
+            .await
+            .map_err(|e| BiliError::Other(format!("持久化队列任务异常: {e}")))?
+    }
+
+    async fn persist_queue_now(&self) {
+        if let Err(err) = self.persist_queue_strict().await {
+            eprintln!("Warning: failed to persist download queue: {err}");
         }
     }
 
@@ -512,6 +517,13 @@ impl DownloadManager {
         snap
     }
 
+    /// Enqueue a request, or resume an existing paused entry matching the same logical request
+    /// in place (used by CLI batch runs to continue interrupted downloads).
+    pub async fn enqueue_or_resume_paused(&self, req: DownloadRequest) -> DownloadTaskSnapshot {
+        let (snap, _rx) = self.enqueue_internal(req, true).await;
+        snap
+    }
+
     /// Enqueue and wait for THIS generation's exact terminal snapshot via an independent `watch` channel.
     /// Immune to broadcast lag and immediate `clear_finished()`.
     pub async fn download_and_wait(&self, req: DownloadRequest) -> Result<DownloadTaskSnapshot> {
@@ -534,7 +546,7 @@ impl DownloadManager {
     {
         let target_root_id = canonical_root_id(save_root);
         let root_lock = self.save_root_lock(save_root);
-        let _root_guard = root_lock.write().await;
+        let root_guard = root_lock.write_owned().await;
         {
             let q = self.queue.read().await;
             let has_blocking_entry = q.entries.values().any(|entry| {
@@ -549,7 +561,10 @@ impl DownloadManager {
             }
         }
         let root_owned = save_root.to_path_buf();
-        tokio::task::spawn_blocking(move || clean_fn(&root_owned))
+        tokio::task::spawn_blocking(move || {
+            let _guard = root_guard;
+            clean_fn(&root_owned)
+        })
             .await
             .map_err(|e| BiliError::Other(format!("清理下载缓存任务异常: {e}")))
     }
@@ -1031,6 +1046,7 @@ impl DownloadManager {
             }
         }
 
+        let mut pending_discard_uri: Option<String> = None;
         let snap_opt = {
             let mut q = self.queue.write().await;
             if let Some(entry) = q.entries.get_mut(&task_id) {
@@ -1038,6 +1054,11 @@ impl DownloadManager {
                     entry.phase = TaskPhase::Settled;
                     entry.has_executor = false;
                     entry.workspace = None;
+                    if let Some(cp) = entry.published_main.as_ref() {
+                        if !cp.finalized {
+                            pending_discard_uri = cp.content_uri.clone();
+                        }
+                    }
                     entry.published_main = None;
                     entry.snapshot.speed_bytes_per_sec = 0;
                     if let Some(err) = cleanup_err {
@@ -1059,6 +1080,9 @@ impl DownloadManager {
                 None
             }
         };
+        if let Some(uri) = pending_discard_uri {
+            self.platform.discard_prepared_output(uri).await;
+        }
         self.persist_queue_now().await;
         if let Some(snap) = snap_opt {
             control.notify_settled(snap);
@@ -1349,8 +1373,152 @@ impl DownloadManager {
 
         // Crash-recovery checkpoint: main output was already publicly exported before
         // sidecars/bookkeeping finished. Reuse it instead of exporting a duplicate main file.
-        if let Some(cp) = self.get_published_main(&task_id, generation).await {
-            if self
+        if let Some(mut cp) = self.get_published_main(&task_id, generation).await {
+            if !cp.finalized {
+                if let Err(stop_err) = signal.check() {
+                    if matches!(stop_err, BiliError::Paused) {
+                        self.finish_or_upgrade_pause(
+                            &task_id,
+                            generation,
+                            &signal,
+                            &mut permit,
+                            &mut lease,
+                            &active_lease,
+                        )
+                        .await;
+                    } else {
+                        self.finish_cancel_and_cleanup(
+                            &task_id,
+                            generation,
+                            &signal,
+                            &mut permit,
+                            &mut lease,
+                            &active_lease,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                if !self
+                    .try_enter_committing(&task_id, generation, &signal)
+                    .await
+                {
+                    if signal.is_cancelled() {
+                        self.finish_cancel_and_cleanup(
+                            &task_id,
+                            generation,
+                            &signal,
+                            &mut permit,
+                            &mut lease,
+                            &active_lease,
+                        )
+                        .await;
+                    } else {
+                        self.finish_or_upgrade_pause(
+                            &task_id,
+                            generation,
+                            &signal,
+                            &mut permit,
+                            &mut lease,
+                            &active_lease,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                self.update_committing_stage(
+                    &task_id,
+                    generation,
+                    &signal,
+                    "完成最终导出...",
+                )
+                .await;
+                match self
+                    .platform
+                    .finalize_prepared_output(
+                        cp.output_path.clone(),
+                        cp.content_uri.clone(),
+                        signal.clone(),
+                    )
+                    .await
+                {
+                    Ok(Some(finalized)) => {
+                        cp.output_path = finalized.output_path;
+                        cp.content_uri = finalized.content_uri;
+                        cp.file_size = finalized.file_size;
+                        cp.finalized = true;
+                        self.record_published_main(&task_id, generation, &signal, cp.clone())
+                            .await;
+                        self.persist_queue_now().await;
+                        let _ = tokio::fs::create_dir_all(&cp.staging_base).await;
+                        let sidecar_notice = if req.qn != 800
+                            && req.qn != 801
+                            && !req.clip.av_id.starts_with("cv")
+                            && !req.clip.av_id.starts_with("opus")
+                        {
+                            self.download_sidecars_no_overwrite(
+                                &req.clip,
+                                &cp.output_path,
+                                &cp.staging_base,
+                                &req,
+                                &signal,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
+                        self.finalize_committed_outcome(
+                            &task_id,
+                            generation,
+                            &req,
+                            &cfg,
+                            &frozen,
+                            CommittedOutcome {
+                                output_path: cp.output_path,
+                                file_size: cp.file_size,
+                                content_uri: cp.content_uri,
+                                real_qn: cp.real_qn,
+                                sidecar_notice,
+                            },
+                            &mut lease,
+                            &mut permit,
+                            &active_lease,
+                        )
+                        .await;
+                        return;
+                    }
+                    Ok(None) => {
+                        // The pending/prepared row is gone: leave Committing, clear the
+                        // stale checkpoint, and fall through to a normal fresh download.
+                        {
+                            let mut q = self.queue.write().await;
+                            if let Some(entry) = q.entries.get_mut(&task_id) {
+                                if entry.generation == generation
+                                    && entry.control.signal.same_instance(&signal)
+                                    && entry.phase == TaskPhase::Committing
+                                {
+                                    entry.phase = TaskPhase::Running;
+                                    entry.published_main = None;
+                                }
+                            }
+                        }
+                        self.persist_queue_now().await;
+                    }
+                    Err(e) => {
+                        self.settle_failure_or_stop(
+                            &task_id,
+                            generation,
+                            &signal,
+                            &mut permit,
+                            &mut lease,
+                            &active_lease,
+                            Some(e.to_string()),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            } else if self
                 .platform
                 .output_exists(cp.output_path.clone(), cp.content_uri.clone())
                 .await
@@ -1444,10 +1612,11 @@ impl DownloadManager {
                 )
                 .await;
                 return;
+            } else {
+                // Previously exported output is gone: clear the stale checkpoint and download again.
+                self.clear_published_main(&task_id, generation).await;
+                self.persist_queue_now().await;
             }
-            // Previously exported output is gone: clear the stale checkpoint and download again.
-            self.clear_published_main(&task_id, generation).await;
-            self.persist_queue_now().await;
         }
 
         // Step 3: Check existing repo dedup & local file existence (preserving v0.4.0 behavior),
@@ -1911,6 +2080,7 @@ impl DownloadManager {
         drop(lease.take());
         drop(permit.take());
 
+        let mut pending_discard_uri: Option<String> = None;
         let cancel_notify = {
             let mut q = self.queue.write().await;
             let mut notify = None;
@@ -1922,6 +2092,11 @@ impl DownloadManager {
                     entry.phase = TaskPhase::Settled;
                     entry.has_executor = false;
                     entry.workspace = None;
+                    if let Some(cp) = entry.published_main.as_ref() {
+                        if !cp.finalized {
+                            pending_discard_uri = cp.content_uri.clone();
+                        }
+                    }
                     entry.published_main = None;
                     entry.snapshot.speed_bytes_per_sec = 0;
                     if let Some(err) = cleanup_err {
@@ -1941,6 +2116,9 @@ impl DownloadManager {
             }
             notify
         };
+        if let Some(uri) = pending_discard_uri {
+            self.platform.discard_prepared_output(uri).await;
+        }
         self.persist_queue_now().await;
         if let Some((ctrl, snap)) = cancel_notify {
             ctrl.notify_settled(snap);
@@ -2478,34 +2656,93 @@ impl DownloadManager {
         // Publish the finished staging file through the platform abstraction.
         // Desktop uses non-overwriting atomic hard-link commit; Android may export
         // to MediaStore while `StagingFile` Drop cleans up the private staging file.
-        let published: PublishedOutput = self
-            .platform
-            .publish_output(
-                PublishRequest {
-                    staging_path: staging.path.clone(),
-                    target_base_dir: base.clone(),
-                    stem: stem.clone(),
-                    extension: ext.clone(),
-                    auto_number_when_exists: cfg.auto_number_when_exists,
-                    is_sidecar: false,
-                },
-                signal.clone(),
-            )
-            .await?;
-        drop(staging);
-
-        // Persist the publicly exported main output BEFORE downloading sidecars so an abrupt
-        // exit during the sidecar/bookkeeping window can resume without re-exporting a duplicate.
-        let checkpoint = PublishedMainCheckpoint {
-            output_path: published.output_path.clone(),
-            content_uri: published.content_uri.clone(),
-            file_size: published.file_size,
-            real_qn,
-            staging_base: base.clone(),
+        let publish_req = PublishRequest {
+            staging_path: staging.path.clone(),
+            target_base_dir: base.clone(),
+            stem: stem.clone(),
+            extension: ext.clone(),
+            auto_number_when_exists: cfg.auto_number_when_exists,
+            is_sidecar: false,
         };
-        self.record_published_main(task_id, generation, signal, checkpoint)
-            .await;
-        self.persist_queue_now().await;
+        let published: PublishedOutput = if let Some(prepared) = self
+            .platform
+            .prepare_publish_output(publish_req.clone(), signal.clone())
+            .await?
+        {
+            let pending_cp = PublishedMainCheckpoint {
+                output_path: prepared.output_path.clone(),
+                content_uri: prepared.content_uri.clone(),
+                file_size: prepared.file_size,
+                real_qn,
+                staging_base: base.clone(),
+                finalized: false,
+            };
+            self.record_published_main(task_id, generation, signal, pending_cp)
+                .await;
+            if let Err(err) = self.persist_queue_strict().await {
+                self.clear_published_main(task_id, generation).await;
+                if let Some(uri) = prepared.content_uri.clone() {
+                    self.platform.discard_prepared_output(uri).await;
+                }
+                drop(staging);
+                return Err(BiliError::Other(format!(
+                    "持久化导出检查点失败，已回滚待发布文件: {err}"
+                )));
+            }
+            #[cfg(test)]
+            if let Some(ref hook) = self.test_hooks.before_finalize_publish {
+                hook().await;
+            }
+            let finalized = self
+                .platform
+                .finalize_prepared_output(
+                    prepared.output_path.clone(),
+                    prepared.content_uri.clone(),
+                    signal.clone(),
+                )
+                .await?
+                .ok_or_else(|| {
+                    BiliError::Other("待发布文件已丢失，无法完成最终发布".into())
+                })?;
+            #[cfg(test)]
+            if let Some(ref hook) = self.test_hooks.after_finalize_publish {
+                hook().await;
+            }
+            let final_cp = PublishedMainCheckpoint {
+                output_path: finalized.output_path.clone(),
+                content_uri: finalized.content_uri.clone(),
+                file_size: finalized.file_size,
+                real_qn,
+                staging_base: base.clone(),
+                finalized: true,
+            };
+            self.record_published_main(task_id, generation, signal, final_cp)
+                .await;
+            self.persist_queue_now().await;
+            drop(staging);
+            finalized
+        } else {
+            let published: PublishedOutput = self
+                .platform
+                .publish_output(publish_req, signal.clone())
+                .await?;
+            drop(staging);
+
+            // Persist the publicly exported main output BEFORE downloading sidecars so an abrupt
+            // exit during the sidecar/bookkeeping window can resume without re-exporting a duplicate.
+            let checkpoint = PublishedMainCheckpoint {
+                output_path: published.output_path.clone(),
+                content_uri: published.content_uri.clone(),
+                file_size: published.file_size,
+                real_qn,
+                staging_base: base.clone(),
+                finalized: true,
+            };
+            self.record_published_main(task_id, generation, signal, checkpoint)
+                .await;
+            self.persist_queue_now().await;
+            published
+        };
         #[cfg(test)]
         if let Some(ref hook) = self.test_hooks.before_sidecars {
             hook().await;
@@ -5790,12 +6027,19 @@ mod p0_whitebox_tests {
 
     #[derive(Clone, Default)]
     struct MockPlatformState {
+        pending_uris: Arc<Mutex<std::collections::HashSet<String>>>,
         existing_uris: Arc<Mutex<std::collections::HashSet<String>>>,
+        pending_outputs: Arc<Mutex<std::collections::HashMap<String, PublishedOutput>>>,
+        finalized_outputs: Arc<Mutex<std::collections::HashMap<String, PublishedOutput>>>,
+        prepare_count: Arc<AtomicU64>,
+        finalize_count: Arc<AtomicU64>,
+        discard_count: Arc<AtomicU64>,
         publish_count: Arc<AtomicU64>,
         main_publish_count: Arc<AtomicU64>,
         sidecar_publish_count: Arc<AtomicU64>,
         published_names: Arc<Mutex<std::collections::HashSet<String>>>,
         reject_duplicate_main_without_autonumber: bool,
+        two_phase_enabled: bool,
     }
 
     #[derive(Clone, Default)]
@@ -5899,6 +6143,163 @@ mod p0_whitebox_tests {
                     content_uri: Some(uri),
                     display_name: Some(display_name),
                 })
+            })
+        }
+
+        fn prepare_publish_output(
+            &self,
+            req: PublishRequest,
+            _signal: TaskSignal,
+        ) -> BoxFuture<'static, Result<Option<PublishedOutput>>> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                if !state.two_phase_enabled {
+                    return Ok(None);
+                }
+                let bytes = std::fs::read(&req.staging_path).unwrap_or_default();
+                let ext = if req.extension.is_empty() || req.extension.starts_with('.') {
+                    req.extension.clone()
+                } else {
+                    format!(".{}", req.extension)
+                };
+                let display_name = format!("{}{}", req.stem, ext);
+                if !req.is_sidecar
+                    && state.reject_duplicate_main_without_autonumber
+                    && !req.auto_number_when_exists
+                {
+                    let names = state
+                        .published_names
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if names.contains(&display_name) {
+                        return Err(BiliError::Other(format!(
+                            "目标文件已存在，已拒绝覆盖: {display_name}"
+                        )));
+                    }
+                }
+                let seq = state.publish_count.fetch_add(1, Ordering::SeqCst) + 1;
+                state.prepare_count.fetch_add(1, Ordering::SeqCst);
+                let output_path = format!("Download/BilibiliDown/{display_name}");
+                let uri = format!("content://media/external/downloads/{seq}");
+                let output = PublishedOutput {
+                    output_path,
+                    file_size: bytes.len() as u64,
+                    content_uri: Some(uri.clone()),
+                    display_name: Some(display_name),
+                };
+                state
+                    .pending_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(uri.clone());
+                state
+                    .pending_outputs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(uri, output.clone());
+                Ok(Some(output))
+            })
+        }
+
+        fn finalize_prepared_output(
+            &self,
+            output_path: String,
+            content_uri: Option<String>,
+            _signal: TaskSignal,
+        ) -> BoxFuture<'static, Result<Option<PublishedOutput>>> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                if !state.two_phase_enabled {
+                    return Ok(None);
+                }
+                let Some(uri) = content_uri else {
+                    return Ok(None);
+                };
+                state.finalize_count.fetch_add(1, Ordering::SeqCst);
+                let was_pending = state
+                    .pending_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&uri);
+                if was_pending {
+                    let stored = state
+                        .pending_outputs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&uri);
+                    let finalized = stored.unwrap_or_else(|| PublishedOutput {
+                        display_name: Path::new(&output_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(ToString::to_string),
+                        output_path,
+                        file_size: 0,
+                        content_uri: Some(uri.clone()),
+                    });
+                    state
+                        .existing_uris
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(uri.clone());
+                    if let Some(ref name) = finalized.display_name {
+                        state
+                            .published_names
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(name.clone());
+                    }
+                    state
+                        .finalized_outputs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(uri, finalized.clone());
+                    state.main_publish_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(finalized))
+                } else {
+                    let already = state
+                        .finalized_outputs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&uri)
+                        .cloned();
+                    if let Some(existing) = already {
+                        Ok(Some(existing))
+                    } else if state
+                        .existing_uris
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&uri)
+                    {
+                        Ok(Some(PublishedOutput {
+                            display_name: Path::new(&output_path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(ToString::to_string),
+                            output_path,
+                            file_size: 0,
+                            content_uri: Some(uri),
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            })
+        }
+
+        fn discard_prepared_output(&self, content_uri: String) -> BoxFuture<'static, ()> {
+            let state = self.state.clone();
+            Box::pin(async move {
+                state.discard_count.fetch_add(1, Ordering::SeqCst);
+                state
+                    .pending_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&content_uri);
+                state
+                    .pending_outputs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&content_uri);
             })
         }
 
@@ -9921,6 +10322,7 @@ fn main() {
             0
         );
 
+        let _ = wait_persisted_entries_empty(&qpath).await;
         std::fs::copy(&crash_qpath, &qpath).unwrap();
         let hooks2 = TestHooks {
             resolve_override: Some(make_resolve(url.clone())),
@@ -10064,6 +10466,7 @@ fn main() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        let _ = wait_persisted_entries_empty(&qpath).await;
         std::fs::copy(&crash_qpath, &qpath).unwrap();
 
         let hooks2 = TestHooks {
@@ -10909,6 +11312,698 @@ fn main() {
         mgr.queue.read().await.assert_invariants();
 
         srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cache_cleanup_caller_dropped_keeps_root_lock_until_blocking_thread_exits() {
+        let dir = mk_temp_dir("cache_cleanup_caller_dropped");
+        let hooks = TestHooks {
+            resolve_override: Some(Arc::new(|_c, _q, _f, _m| {
+                Box::pin(async move {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) = make_manager(&dir, 2, hooks).await;
+        let save_root = {
+            let c = cfg_arc.read().await;
+            PathBuf::from(&c.save_path)
+        };
+        let lock = mgr.save_root_lock(&save_root);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let mgr_clean = mgr.clone();
+        let save_root_clean = save_root.clone();
+        let worker = tokio::spawn(async move {
+            mgr_clean
+                .run_exclusive_save_root_cleanup(&save_root_clean, move |_root| {
+                    let _ = entered_tx.send(());
+                    let _ = stop_rx.blocking_recv();
+                    let _ = done_tx.send(());
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("cleanup must enter clean_fn")
+            .expect("entered signal must arrive");
+
+        worker.abort();
+        let _ = worker.await;
+        assert!(
+            lock.try_read().is_err(),
+            "root lock must remain held on the blocking thread after caller future abort"
+        );
+
+        let mgr_enq = mgr.clone();
+        let req = sample_req(
+            sample_clip(
+                "BV1CleanupAbort",
+                301,
+                "CleanupAbort",
+                "http://127.0.0.1:1/x",
+            ),
+            80,
+            DownloadMode::All,
+        );
+        let mut enq_task = tokio::spawn(async move { mgr_enq.enqueue(req).await });
+        let blocked = tokio::time::timeout(Duration::from_millis(150), &mut enq_task).await;
+        assert!(
+            blocked.is_err(),
+            "concurrent enqueue must stay blocked while clean_fn is still running"
+        );
+        assert!(
+            mgr.list_tasks().await.is_empty(),
+            "enqueue must not register a task while cleanup still owns the root lock"
+        );
+
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("clean_fn must finish")
+            .expect("done signal must arrive");
+        let task = tokio::time::timeout(Duration::from_secs(5), enq_task)
+            .await
+            .expect("enqueue must complete after blocking cleanup exits")
+            .expect("enqueue task must not panic");
+        assert_ne!(
+            task.status,
+            TaskStatus::Failed,
+            "enqueue after cleanup must not settle as conflict"
+        );
+        assert!(lock.try_read().is_ok(), "root lock must be released");
+        assert!(mgr.cancel_task(&task.id).await);
+        mgr.queue.read().await.assert_invariants();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn enqueue_or_resume_paused_resumes_interrupted_batch_with_format_none_and_isolates_others()
+    {
+        let dir = mk_temp_dir("enqueue_or_resume_batch");
+        let payload = Arc::new(synth_bytes(16_384, 77));
+        let (srv, srv_handle) =
+            spawn_simple_data_server(payload.clone(), Some("\"resume-batch\""), 0).await;
+        let url = format!("{srv}/v.mp4");
+
+        let platform = Arc::new(MockPlatform::default());
+        let (_mgr0, cfg_arc) =
+            make_manager_with_platform(&dir, 2, TestHooks::default(), platform.clone()).await;
+        let cfg = cfg_arc.read().await.clone();
+        let qpath = cfg.queue_file_path();
+        let mut req = sample_req(
+            sample_clip(
+                "BV1ResumeBatch",
+                21,
+                "ResumeBatch",
+                "http://127.0.0.1:1/x",
+            ),
+            80,
+            DownloadMode::All,
+        );
+        req.format = None;
+        let mut req_other = sample_req(
+            sample_clip(
+                "BV1ResumeOther",
+                22,
+                "ResumeOther",
+                "http://127.0.0.1:1/y",
+            ),
+            80,
+            DownloadMode::All,
+        );
+        req_other.format = None;
+        let entry_a = sample_persisted_entry(
+            &cfg,
+            "interrupted-batch",
+            &req,
+            false,
+            1024,
+            4096,
+            0.25,
+        );
+        let entry_c = sample_persisted_entry(
+            &cfg,
+            "unrelated-paused",
+            &req_other,
+            true,
+            2048,
+            8192,
+            0.25,
+        );
+        let c_owners_key = entry_c.frozen.owners_key.clone();
+        save_persisted_queue(&qpath, &[entry_a, entry_c]).unwrap();
+
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let resolved_url = url.clone();
+        let hooks = TestHooks {
+            resolve_override: Some(Arc::new(move |_c, _q, _f, _m| {
+                let u = resolved_url.clone();
+                let mut gate = gate_rx.clone();
+                Box::pin(async move {
+                    let _ = gate.wait_for(|&v| v).await;
+                    Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Direct {
+                        urls: vec![u],
+                        extension: ".mp4".into(),
+                        real_qn: 80,
+                    }))
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, _) = make_manager(&dir, 2, hooks).await;
+        assert_eq!(mgr.enable_persistence(qpath.clone()).await.unwrap(), 2);
+
+        let snap = mgr.enqueue_or_resume_paused(req.clone()).await;
+        assert_ne!(snap.status, TaskStatus::Failed);
+        assert_eq!(snap.id, "interrupted-batch");
+        assert_eq!(snap.status, TaskStatus::Queued);
+        assert_eq!(snap.stage_label, "等待继续下载");
+
+        // GUI enqueue must still reject duplicates of the resumed active entry and of paused tasks.
+        let dup_active = mgr.enqueue(req.clone()).await;
+        assert_eq!(dup_active.status, TaskStatus::Failed);
+        assert_eq!(dup_active.error.as_deref(), Some(DUPLICATE_TASK_MSG));
+        let dup_paused = mgr.enqueue(req_other.clone()).await;
+        assert_eq!(dup_paused.status, TaskStatus::Failed);
+        assert_eq!(dup_paused.error.as_deref(), Some(DUPLICATE_TASK_MSG));
+
+        let _ = gate_tx.send(true);
+        let done = wait_for_status(&mgr, "interrupted-batch", |s| {
+            s == TaskStatus::Completed
+        })
+        .await;
+        assert_eq!(done.id, "interrupted-batch");
+        assert_eq!(done.status, TaskStatus::Completed);
+
+        let tasks = mgr.list_tasks().await;
+        let task_c = tasks
+            .iter()
+            .find(|t| t.id == "unrelated-paused")
+            .expect("unrelated paused task must remain in queue");
+        assert_eq!(task_c.status, TaskStatus::Paused);
+        assert_eq!(task_c.stage_label, "已暂停（重启后保留）");
+        {
+            let q = mgr.queue.read().await;
+            q.assert_invariants();
+            let e_c = q.entries.get("unrelated-paused").unwrap();
+            assert_eq!(e_c.phase, TaskPhase::Settled);
+            assert!(!e_c.has_executor);
+            assert_eq!(e_c.generation, 1);
+            assert_eq!(
+                q.owners.get(&c_owners_key).map(String::as_str),
+                Some("unrelated-paused")
+            );
+        }
+        let persisted = load_persisted_queue(&qpath).unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].task_id, "unrelated-paused");
+        assert!(persisted[0].was_paused);
+        assert_eq!(persisted[0].progress, 0.25);
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn direct_resolve_for(url: String) -> ResolveOverrideHook {
+        Arc::new(move |_c, _q, _f, _m| {
+            let u = url.clone();
+            Box::pin(async move {
+                Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Direct {
+                    urls: vec![u],
+                    extension: ".mp4".into(),
+                    real_qn: 80,
+                }))
+            })
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_phase_export_crash_before_finalize_completes_without_duplicate() {
+        let dir = mk_temp_dir("two_phase_before_finalize");
+        let payload = Arc::new(synth_bytes(24_576, 131));
+        let (srv, srv_handle) =
+            spawn_simple_data_server(payload.clone(), Some("\"2p-before\""), 0).await;
+        let url = format!("{srv}/v.mp4");
+        let cover_url = format!("{srv}/cover.jpg");
+        let qpath = dir.join("queue.json");
+        let crash_qpath = dir.join("crash_queue.json");
+
+        let mut state = MockPlatformState::default();
+        state.two_phase_enabled = true;
+        state.reject_duplicate_main_without_autonumber = true;
+        let platform = Arc::new(MockPlatform { state });
+
+        let (hook_hit_tx, hook_hit_rx) = tokio::sync::oneshot::channel::<()>();
+        let hook_hit_tx = Arc::new(Mutex::new(Some(hook_hit_tx)));
+        let qpath_hook = qpath.clone();
+        let crash_hook = crash_qpath.clone();
+        let hooks1 = TestHooks {
+            resolve_override: Some(direct_resolve_for(url.clone())),
+            before_finalize_publish: Some(Arc::new(move || {
+                let qpath = qpath_hook.clone();
+                let crash = crash_hook.clone();
+                let tx = hook_hit_tx.clone();
+                Box::pin(async move {
+                    if let Ok(content) = std::fs::read(&qpath) {
+                        let _ = std::fs::write(&crash, content);
+                    }
+                    if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        let _ = tx.send(());
+                    }
+                    panic!("simulated crash after pending checkpoint persist before finalize");
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr1, cfg_arc) =
+            make_manager_with_platform(&dir, 2, hooks1, platform.clone()).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.auto_number_when_exists = false;
+            c.name_format = "TwoPhaseBefore".into();
+            c.max_fail_retry = 0;
+        }
+        assert_eq!(mgr1.enable_persistence(qpath.clone()).await.unwrap(), 0);
+        let clip = sample_clip(
+            "BV1TwoPhaseBefore",
+            701,
+            "TwoPhaseBefore",
+            &cover_url,
+        );
+        let mut req = sample_req(clip, 80, DownloadMode::All);
+        req.download_cover = true;
+        let task = mgr1.enqueue(req.clone()).await;
+        tokio::time::timeout(Duration::from_secs(5), hook_hit_rx)
+            .await
+            .expect("before_finalize_publish hook must fire")
+            .expect("hook sender must signal");
+        let _ = wait_for_status(&mgr1, &task.id, |s| s == TaskStatus::Failed).await;
+
+        let crash_entries = load_persisted_queue(&crash_qpath).unwrap();
+        assert_eq!(crash_entries.len(), 1);
+        assert_eq!(crash_entries[0].task_id, task.id);
+        let cp = crash_entries[0]
+            .published_main
+            .clone()
+            .expect("pending checkpoint must be persisted before finalize");
+        assert!(!cp.finalized);
+        let pending_uri = cp
+            .content_uri
+            .clone()
+            .expect("pending output must carry a content_uri");
+        assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.state.finalize_count.load(Ordering::SeqCst), 0);
+        assert_eq!(platform.state.main_publish_count.load(Ordering::SeqCst), 0);
+        assert!(platform
+            .state
+            .pending_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pending_uri));
+        assert!(platform
+            .state
+            .existing_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+
+        let _ = wait_persisted_entries_empty(&qpath).await;
+        std::fs::copy(&crash_qpath, &qpath).unwrap();
+        let hooks2 = TestHooks {
+            resolve_override: Some(direct_resolve_for(url.clone())),
+            ..TestHooks::default()
+        };
+        let mgr2 = DownloadManager::new_with_platform(
+            mgr1.client.clone(),
+            cfg_arc.clone(),
+            mgr1.repo.clone(),
+            mgr1.history.clone(),
+            2,
+            platform.clone(),
+        )
+        .with_test_hooks(hooks2);
+        assert_eq!(mgr2.enable_persistence(qpath.clone()).await.unwrap(), 1);
+        {
+            let q = mgr2.queue.read().await;
+            let restored = q.entries.get(&task.id).expect("checkpoint task restored");
+            assert_eq!(restored.snapshot.status, TaskStatus::Paused);
+            let restored_cp = restored.published_main.as_ref().expect("checkpoint");
+            assert!(!restored_cp.finalized);
+        }
+
+        let done = mgr2.download_and_wait(req.clone()).await.unwrap();
+        assert_eq!(done.id, task.id);
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(done.content_uri.as_deref(), Some(pending_uri.as_str()));
+        assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.state.finalize_count.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.state.main_publish_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            platform.state.sidecar_publish_count.load(Ordering::SeqCst),
+            1
+        );
+        assert!(platform
+            .state
+            .pending_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+        assert!(platform
+            .state
+            .existing_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pending_uri));
+        assert!(wait_persisted_entries_empty(&qpath).await.is_empty());
+        assert!(load_persisted_queue(&qpath).unwrap().is_empty());
+        mgr2.queue.read().await.assert_invariants();
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_phase_export_crash_right_after_finalize_before_rust_update_is_idempotent() {
+        let dir = mk_temp_dir("two_phase_after_finalize");
+        let payload = Arc::new(synth_bytes(24_576, 132));
+        let (srv, srv_handle) =
+            spawn_simple_data_server(payload.clone(), Some("\"2p-after\""), 0).await;
+        let url = format!("{srv}/v.mp4");
+        let cover_url = format!("{srv}/cover.jpg");
+        let qpath = dir.join("queue.json");
+        let crash_qpath = dir.join("crash_queue.json");
+
+        let mut state = MockPlatformState::default();
+        state.two_phase_enabled = true;
+        state.reject_duplicate_main_without_autonumber = true;
+        let platform = Arc::new(MockPlatform { state });
+
+        let (hook_hit_tx, hook_hit_rx) = tokio::sync::oneshot::channel::<()>();
+        let hook_hit_tx = Arc::new(Mutex::new(Some(hook_hit_tx)));
+        let qpath_hook = qpath.clone();
+        let crash_hook = crash_qpath.clone();
+        let hooks1 = TestHooks {
+            resolve_override: Some(direct_resolve_for(url.clone())),
+            after_finalize_publish: Some(Arc::new(move || {
+                let qpath = qpath_hook.clone();
+                let crash = crash_hook.clone();
+                let tx = hook_hit_tx.clone();
+                Box::pin(async move {
+                    if let Ok(content) = std::fs::read(&qpath) {
+                        let _ = std::fs::write(&crash, content);
+                    }
+                    if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        let _ = tx.send(());
+                    }
+                    panic!("simulated crash after platform finalize before Rust checkpoint update");
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr1, cfg_arc) =
+            make_manager_with_platform(&dir, 2, hooks1, platform.clone()).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.auto_number_when_exists = false;
+            c.name_format = "TwoPhaseAfter".into();
+            c.max_fail_retry = 0;
+        }
+        assert_eq!(mgr1.enable_persistence(qpath.clone()).await.unwrap(), 0);
+        let clip = sample_clip("BV1TwoPhaseAfter", 702, "TwoPhaseAfter", &cover_url);
+        let mut req = sample_req(clip, 80, DownloadMode::All);
+        req.download_cover = true;
+        let task = mgr1.enqueue(req.clone()).await;
+        tokio::time::timeout(Duration::from_secs(5), hook_hit_rx)
+            .await
+            .expect("after_finalize_publish hook must fire")
+            .expect("hook sender must signal");
+        let _ = wait_for_status(&mgr1, &task.id, |s| s == TaskStatus::Failed).await;
+
+        let crash_entries = load_persisted_queue(&crash_qpath).unwrap();
+        assert_eq!(crash_entries.len(), 1);
+        let cp = crash_entries[0]
+            .published_main
+            .clone()
+            .expect("pending checkpoint remains finalized=false in queue.json");
+        assert!(!cp.finalized);
+        let pending_uri = cp
+            .content_uri
+            .clone()
+            .expect("pending output must carry a content_uri");
+        assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.state.finalize_count.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.state.main_publish_count.load(Ordering::SeqCst), 1);
+        assert!(platform
+            .state
+            .pending_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+        assert!(platform
+            .state
+            .existing_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pending_uri));
+
+        let _ = wait_persisted_entries_empty(&qpath).await;
+        std::fs::copy(&crash_qpath, &qpath).unwrap();
+        let hooks2 = TestHooks {
+            resolve_override: Some(direct_resolve_for(url.clone())),
+            ..TestHooks::default()
+        };
+        let mgr2 = DownloadManager::new_with_platform(
+            mgr1.client.clone(),
+            cfg_arc.clone(),
+            mgr1.repo.clone(),
+            mgr1.history.clone(),
+            2,
+            platform.clone(),
+        )
+        .with_test_hooks(hooks2);
+        assert_eq!(mgr2.enable_persistence(qpath.clone()).await.unwrap(), 1);
+
+        let done = mgr2.download_and_wait(req.clone()).await.unwrap();
+        assert_eq!(done.id, task.id);
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(done.content_uri.as_deref(), Some(pending_uri.as_str()));
+        assert_eq!(
+            platform.state.prepare_count.load(Ordering::SeqCst),
+            1,
+            "idempotent finalize must not prepare/export a duplicate"
+        );
+        assert_eq!(
+            platform.state.main_publish_count.load(Ordering::SeqCst),
+            1,
+            "idempotent finalize must not count or create a duplicate main export"
+        );
+        assert_eq!(
+            platform.state.sidecar_publish_count.load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            platform
+                .state
+                .existing_uris
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            2,
+            "only the single prepared main URI plus its sidecar URI may exist"
+        );
+        assert!(platform
+            .state
+            .pending_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+        assert!(wait_persisted_entries_empty(&qpath).await.is_empty());
+        assert!(load_persisted_queue(&qpath).unwrap().is_empty());
+        mgr2.queue.read().await.assert_invariants();
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_phase_export_persist_failure_discards_pending_row_and_fails_cleanly() {
+        let dir = mk_temp_dir("two_phase_persist_failure");
+        let payload = Arc::new(synth_bytes(16_384, 133));
+        let (srv, srv_handle) =
+            spawn_simple_data_server(payload.clone(), Some("\"2p-fail\""), 0).await;
+        let url = format!("{srv}/v.mp4");
+        let qpath = dir.join("queue.json");
+
+        let mut state = MockPlatformState::default();
+        state.two_phase_enabled = true;
+        let platform = Arc::new(MockPlatform { state });
+
+        let hooks = TestHooks {
+            resolve_override: Some(direct_resolve_for(url.clone())),
+            inject_queue_persist_error: Some("simulated queue persist failure".into()),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) =
+            make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.auto_number_when_exists = false;
+            c.name_format = "TwoPhasePersistFail".into();
+            c.max_fail_retry = 0;
+        }
+        assert_eq!(mgr.enable_persistence(qpath.clone()).await.unwrap(), 0);
+        let clip = sample_clip("BV1TwoPhasePersistFail", 703, "TwoPhasePersistFail", &url);
+        let req = sample_req(clip, 80, DownloadMode::All);
+        let task = mgr.enqueue(req).await;
+        let failed = wait_for_status(&mgr, &task.id, |s| s == TaskStatus::Failed).await;
+        assert_eq!(failed.status, TaskStatus::Failed);
+        let err_text = failed.error.unwrap_or_default();
+        assert!(
+            err_text.contains("持久化导出检查点失败，已回滚待发布文件"),
+            "unexpected error: {err_text}"
+        );
+        assert!(
+            err_text.contains("simulated queue persist failure"),
+            "unexpected error: {err_text}"
+        );
+        assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.state.finalize_count.load(Ordering::SeqCst), 0);
+        assert_eq!(platform.state.discard_count.load(Ordering::SeqCst), 1);
+        assert!(platform
+            .state
+            .pending_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+        assert!(platform
+            .state
+            .existing_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+        {
+            let q = mgr.queue.read().await;
+            q.assert_invariants();
+            let entry = q.entries.get(&task.id).expect("entry");
+            assert_eq!(entry.phase, TaskPhase::Settled);
+            assert_eq!(entry.snapshot.status, TaskStatus::Failed);
+            assert!(entry.published_main.is_none());
+        }
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_phase_export_cancel_restored_pending_discards_pending_row() {
+        let dir = mk_temp_dir("two_phase_cancel_pending");
+        let platform = Arc::new(MockPlatform {
+            state: MockPlatformState {
+                two_phase_enabled: true,
+                ..MockPlatformState::default()
+            },
+        });
+        let staging_path = dir.join("pending.staging.mp4");
+        std::fs::write(&staging_path, b"PENDING-MEDIA").unwrap();
+        let prepared = platform
+            .prepare_publish_output(
+                PublishRequest {
+                    staging_path,
+                    target_base_dir: dir.join("downloads"),
+                    stem: "CancelPending".into(),
+                    extension: ".mp4".into(),
+                    auto_number_when_exists: false,
+                    is_sidecar: false,
+                },
+                TaskSignal::new(),
+            )
+            .await
+            .unwrap()
+            .expect("two-phase prepare must yield pending output");
+        let pending_uri = prepared
+            .content_uri
+            .clone()
+            .expect("pending output must carry content_uri");
+
+        let (_mgr0, cfg_arc) =
+            make_manager_with_platform(&dir, 2, TestHooks::default(), platform.clone()).await;
+        let cfg = cfg_arc.read().await.clone();
+        let qpath = cfg.queue_file_path();
+        let req = sample_req(
+            sample_clip(
+                "BV1CancelPending",
+                704,
+                "CancelPending",
+                "http://127.0.0.1:1/x",
+            ),
+            80,
+            DownloadMode::All,
+        );
+        let mut entry = sample_persisted_entry(
+            &cfg,
+            "cancel-pending-task",
+            &req,
+            true,
+            512,
+            2048,
+            0.25,
+        );
+        entry.published_main = Some(PublishedMainCheckpoint {
+            output_path: prepared.output_path.clone(),
+            content_uri: Some(pending_uri.clone()),
+            file_size: prepared.file_size,
+            real_qn: 80,
+            staging_base: dir.join("downloads"),
+            finalized: false,
+        });
+        save_persisted_queue(&qpath, &[entry]).unwrap();
+
+        let (mgr, _) =
+            make_manager_with_platform(&dir, 2, TestHooks::default(), platform.clone()).await;
+        assert_eq!(mgr.enable_persistence(qpath.clone()).await.unwrap(), 1);
+        assert!(platform
+            .state
+            .pending_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pending_uri));
+
+        assert!(mgr.cancel_task("cancel-pending-task").await);
+        let tasks = mgr.list_tasks().await;
+        let snap = tasks
+            .iter()
+            .find(|t| t.id == "cancel-pending-task")
+            .expect("cancelled task");
+        assert_eq!(snap.status, TaskStatus::Cancelled);
+        assert_eq!(platform.state.discard_count.load(Ordering::SeqCst), 1);
+        assert!(!platform
+            .state
+            .pending_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pending_uri));
+        assert!(platform
+            .state
+            .existing_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+        assert!(load_persisted_queue(&qpath).unwrap().is_empty());
+        {
+            let q = mgr.queue.read().await;
+            q.assert_invariants();
+            let entry = q.entries.get("cancel-pending-task").unwrap();
+            assert!(entry.published_main.is_none());
+            assert_eq!(entry.phase, TaskPhase::Settled);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

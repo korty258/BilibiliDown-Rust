@@ -126,6 +126,13 @@ impl BiliEngine {
         self.downloads.enqueue(req).await
     }
 
+    pub async fn enqueue_download_or_resume_paused(
+        &self,
+        req: DownloadRequest,
+    ) -> DownloadTaskSnapshot {
+        self.downloads.enqueue_or_resume_paused(req).await
+    }
+
     pub async fn download_and_wait(&self, req: DownloadRequest) -> Result<DownloadTaskSnapshot> {
         self.downloads.download_and_wait(req).await
     }
@@ -263,7 +270,16 @@ impl BiliEngine {
         default_qn: Option<u32>,
         default_mode: Option<DownloadMode>,
     ) -> Result<BatchRunReport> {
-        batch::run_batch_config(self, content, default_qn, default_mode).await
+        batch::run_batch_config(self, content, default_qn, default_mode, false).await
+    }
+
+    pub async fn run_batch_resumable(
+        &self,
+        content: &str,
+        default_qn: Option<u32>,
+        default_mode: Option<DownloadMode>,
+    ) -> Result<BatchRunReport> {
+        batch::run_batch_config(self, content, default_qn, default_mode, true).await
     }
 
     pub async fn test_webhook(&self, webhook_url: &str) -> Result<()> {

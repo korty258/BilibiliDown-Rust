@@ -1,5 +1,5 @@
 use crate::error::{BiliError, Result};
-use crate::model::{ClipInfo, DownloadMode, DownloadRequest};
+use crate::model::{ClipInfo, DownloadMode, DownloadRequest, DownloadTaskSnapshot, TaskStatus};
 use crate::repo::DownloadRepo;
 use crate::BiliEngine;
 use chrono::{NaiveDate, TimeZone, Utc};
@@ -252,12 +252,57 @@ fn parse_condition_group(raw: &str) -> Result<Vec<BatchCondition>> {
     Ok(group)
 }
 
+async fn enqueue_batch_clip(
+    engine: &BiliEngine,
+    clip: &ClipInfo,
+    qn: u32,
+    default_mode: Option<DownloadMode>,
+    resume_matching_paused: bool,
+    report: &mut BatchRunReport,
+) -> DownloadTaskSnapshot {
+    let req = DownloadRequest {
+        clip: clip.clone(),
+        qn,
+        format: None,
+        mode: default_mode,
+        download_danmaku: false,
+        download_subtitle: false,
+        download_cover: false,
+    };
+    let snap = if resume_matching_paused {
+        engine.enqueue_download_or_resume_paused(req).await
+    } else {
+        engine.enqueue_download(req).await
+    };
+    if snap.status == TaskStatus::Failed {
+        report.logs.push(format!(
+            "  ! 跳过/冲突: {} - {} ({})",
+            clip.av_id,
+            clip.title,
+            snap.error.clone().unwrap_or_else(|| snap.stage_label.clone())
+        ));
+    } else {
+        report.tasks_enqueued += 1;
+        if snap.stage_label == "等待继续下载" {
+            report
+                .logs
+                .push(format!("  + 已继续队列任务: {} - {}", clip.av_id, clip.title));
+        } else {
+            report
+                .logs
+                .push(format!("  + 已加入队列: {} - {}", clip.av_id, clip.title));
+        }
+    }
+    snap
+}
+
 /// Execute all rules from a `batchDownload.config` text and enqueue matching clips.
 pub async fn run_batch_config(
     engine: &BiliEngine,
     config_text: &str,
     default_qn: Option<u32>,
     default_mode: Option<DownloadMode>,
+    resume_matching_paused: bool,
 ) -> Result<BatchRunReport> {
     let rules = parse_batch_config(config_text)?;
     let cfg = engine.get_config().await;
@@ -318,18 +363,15 @@ pub async fn run_batch_config(
                     hit_stop = true;
                     if rule.include_bounds_bv && is_dl {
                         report.clips_matched += 1;
-                        engine
-                            .enqueue_download(DownloadRequest {
-                                clip: clip.clone(),
-                                qn,
-                                format: None,
-                                mode: default_mode,
-                                download_danmaku: false,
-                                download_subtitle: false,
-                                download_cover: false,
-                            })
-                            .await;
-                        report.tasks_enqueued += 1;
+                        enqueue_batch_clip(
+                            engine,
+                            &clip,
+                            qn,
+                            default_mode,
+                            resume_matching_paused,
+                            &mut report,
+                        )
+                        .await;
                     }
                     report.logs.push(format!(
                         "  [第 {page} 页] 在 {} ({}) 命中停止条件，结束当前规则。",
@@ -340,21 +382,15 @@ pub async fn run_batch_config(
 
                 if is_dl {
                     report.clips_matched += 1;
-                    engine
-                        .enqueue_download(DownloadRequest {
-                            clip: clip.clone(),
-                            qn,
-                            format: None,
-                            mode: default_mode,
-                            download_danmaku: false,
-                            download_subtitle: false,
-                            download_cover: false,
-                        })
-                        .await;
-                    report.tasks_enqueued += 1;
-                    report
-                        .logs
-                        .push(format!("  + 已加入队列: {} - {}", clip.av_id, clip.title));
+                    enqueue_batch_clip(
+                        engine,
+                        &clip,
+                        qn,
+                        default_mode,
+                        resume_matching_paused,
+                        &mut report,
+                    )
+                    .await;
                 }
             }
 
@@ -385,7 +421,10 @@ pub const DEFAULT_BATCH_TEMPLATE: &str = r#"# BilibiliDown 批量规则配置示
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::downloader::{DownloadManager, TestHooks};
+    use crate::platform::DesktopPlatform;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
     use tempfile::tempdir;
 
     fn sample_clip() -> ClipInfo {
@@ -441,5 +480,98 @@ mod tests {
 
         repo.insert_and_save("BV1Yx411w777-80-p1").unwrap();
         assert!(rule.should_stop(&clip, 1, &repo, 80));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enqueue_batch_clip_counts_resumed_and_skips_conflicts() {
+        let dir = tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let save_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let engine = BiliEngine::init_with_defaults(&config_dir, Some(&save_dir))
+            .await
+            .unwrap();
+        let hooks = TestHooks {
+            resolve_override: Some(Arc::new(|_c, _q, _f, _m| {
+                Box::pin(async move {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let downloads = DownloadManager::new_with_platform(
+            engine.client.clone(),
+            engine.config.clone(),
+            engine.repo.clone(),
+            engine.history.clone(),
+            2,
+            Arc::new(DesktopPlatform),
+        )
+        .with_test_hooks(hooks);
+        downloads
+            .enable_persistence(engine.config.read().await.queue_file_path())
+            .await
+            .unwrap();
+        let engine = BiliEngine { downloads, ..engine };
+
+        let mut report = BatchRunReport {
+            total_rules: 0,
+            pages_scanned: 0,
+            clips_matched: 0,
+            tasks_enqueued: 0,
+            logs: Vec::new(),
+        };
+        let clip = sample_clip();
+
+        let snap1 = enqueue_batch_clip(&engine, &clip, 80, None, false, &mut report).await;
+        assert_eq!(snap1.status, TaskStatus::Queued);
+        assert_eq!(report.tasks_enqueued, 1);
+        assert!(report
+            .logs
+            .last()
+            .unwrap()
+            .contains("+ 已加入队列: BV1Yx411w777 - 第一讲"));
+
+        let conflict = enqueue_batch_clip(&engine, &clip, 80, None, false, &mut report).await;
+        assert_eq!(conflict.status, TaskStatus::Failed);
+        assert_eq!(
+            report.tasks_enqueued, 1,
+            "conflict must NOT increment tasks_enqueued"
+        );
+        let conflict_log = report.logs.last().unwrap();
+        assert!(
+            conflict_log.contains("! 跳过/冲突: BV1Yx411w777 - 第一讲"),
+            "unexpected log: {conflict_log}"
+        );
+        assert!(
+            conflict_log.contains("相同任务正在下载或已暂停"),
+            "unexpected log: {conflict_log}"
+        );
+
+        assert!(engine.pause_task(&snap1.id).await);
+        let paused = engine
+            .list_tasks()
+            .await
+            .into_iter()
+            .find(|t| t.id == snap1.id)
+            .expect("paused task");
+        assert_eq!(paused.status, TaskStatus::Paused);
+
+        let resumed = enqueue_batch_clip(&engine, &clip, 80, None, true, &mut report).await;
+        assert_eq!(resumed.id, snap1.id);
+        assert_ne!(resumed.status, TaskStatus::Failed);
+        assert_eq!(resumed.stage_label, "等待继续下载");
+        assert_eq!(report.tasks_enqueued, 2);
+        assert!(report
+            .logs
+            .last()
+            .unwrap()
+            .contains("+ 已继续队列任务: BV1Yx411w777 - 第一讲"));
+
+        engine.cancel_all_tasks().await;
+        engine.clear_finished_tasks().await;
+        engine.cancel_all_tasks().await;
     }
 }

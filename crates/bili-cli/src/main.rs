@@ -398,7 +398,9 @@ async fn run(cli: Cli) -> bili_core::error::Result<()> {
                     "all" => Some(DownloadMode::All),
                     _ => None,
                 });
-            let report = engine.run_batch(&content, qn, parsed_mode).await?;
+            let report = engine
+                .run_batch_resumable(&content, qn, parsed_mode)
+                .await?;
             for line in &report.logs {
                 println!("{line}");
             }

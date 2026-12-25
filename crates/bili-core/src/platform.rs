@@ -132,6 +132,27 @@ pub trait DownloadPlatform: Send + Sync {
         signal: TaskSignal,
     ) -> BoxFuture<'static, Result<PublishedOutput>>;
 
+    fn prepare_publish_output(
+        &self,
+        _req: PublishRequest,
+        _signal: TaskSignal,
+    ) -> BoxFuture<'static, Result<Option<PublishedOutput>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn finalize_prepared_output(
+        &self,
+        _output_path: String,
+        _content_uri: Option<String>,
+        _signal: TaskSignal,
+    ) -> BoxFuture<'static, Result<Option<PublishedOutput>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn discard_prepared_output(&self, _content_uri: String) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+
     fn output_exists(
         &self,
         output_path: String,

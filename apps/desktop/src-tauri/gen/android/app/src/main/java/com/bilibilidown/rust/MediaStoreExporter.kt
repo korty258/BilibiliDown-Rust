@@ -33,7 +33,7 @@ class MediaStoreExporter(private val context: Context) {
         private const val MAX_ATTEMPT = 104
     }
 
-    fun exportToDownloads(
+    fun prepareExportToDownloads(
         source: File,
         rawStem: String,
         rawExt: String,
@@ -78,7 +78,6 @@ class MediaStoreExporter(private val context: Context) {
 
         val resolver = context.contentResolver
         var createdUri: Uri? = null
-        var published = false
         var stream: OutputStream? = null
         try {
             if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
@@ -114,15 +113,6 @@ class MediaStoreExporter(private val context: Context) {
             stream = null
 
             if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
-            val publishValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.IS_PENDING, 0)
-            }
-            val updated = resolver.update(inserted, publishValues, null, null)
-            if (updated <= 0) {
-                throw MediaBridgeException("EXPORT_FAILED", "发布导出文件失败")
-            }
-            published = true
-
             val (actualName, actualSize) = readBackExport(inserted, displayName, source.length())
             return ExportResult(
                 contentUri = inserted.toString(),
@@ -134,7 +124,7 @@ class MediaStoreExporter(private val context: Context) {
             runCatching { stream?.close() }
             stream = null
             val pendingUri = createdUri
-            if (!published && pendingUri != null) {
+            if (pendingUri != null) {
                 runCatching { resolver.delete(pendingUri, null, null) }
             }
             throw when (e) {
@@ -147,6 +137,129 @@ class MediaStoreExporter(private val context: Context) {
             }
         } finally {
             runCatching { stream?.close() }
+        }
+    }
+
+    fun finalizePreparedExport(contentUri: String): ExportResult? {
+        val trimmedUri = contentUri.trim()
+        if (!trimmedUri.startsWith("content://")) return null
+        val uri = runCatching { Uri.parse(trimmedUri) }.getOrNull() ?: return null
+        val resolver = context.contentResolver
+        var rowFound = false
+        var isPending = 0
+        var fallbackName = ""
+        var fallbackSize = 0L
+        try {
+            val projection = arrayOf(
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.IS_PENDING,
+                MediaStore.MediaColumns.SIZE
+            )
+            resolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    rowFound = true
+                    val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
+                        fallbackName = cursor.getString(nameIndex) ?: ""
+                    }
+                    val pendingIndex = cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                    if (pendingIndex >= 0 && !cursor.isNull(pendingIndex)) {
+                        isPending = cursor.getInt(pendingIndex)
+                    }
+                    val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                        fallbackSize = cursor.getLong(sizeIndex)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        if (!rowFound) return null
+        if (isPending != 0) {
+            val publishValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            val updated = resolver.update(uri, publishValues, null, null)
+            if (updated <= 0) {
+                throw MediaBridgeException("EXPORT_FAILED", "发布导出文件失败")
+            }
+        }
+        val (exists, verifiedSize) = mediaExists(trimmedUri)
+        if (!exists) return null
+        val (actualName, actualSize) = readBackExport(
+            uri,
+            fallbackName,
+            if (verifiedSize > 0L) verifiedSize else fallbackSize
+        )
+        return ExportResult(
+            contentUri = trimmedUri,
+            displayName = actualName,
+            visiblePath = "$TARGET_SUBDIR/$actualName",
+            sizeBytes = actualSize
+        )
+    }
+
+    fun discardPendingExport(contentUri: String): Boolean {
+        val trimmedUri = contentUri.trim()
+        if (!trimmedUri.startsWith("content://")) return false
+        val uri = runCatching { Uri.parse(trimmedUri) }.getOrNull() ?: return false
+        val resolver = context.contentResolver
+        var rowFound = false
+        var isPending = 0
+        try {
+            val projection = arrayOf(MediaStore.MediaColumns.IS_PENDING)
+            resolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    rowFound = true
+                    val pendingIndex = cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                    if (pendingIndex >= 0 && !cursor.isNull(pendingIndex)) {
+                        isPending = cursor.getInt(pendingIndex)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            return false
+        }
+        if (!rowFound || isPending == 0) return false
+        return runCatching { resolver.delete(uri, null, null) > 0 }.getOrDefault(false)
+    }
+
+    fun exportToDownloads(
+        source: File,
+        rawStem: String,
+        rawExt: String,
+        mimeType: String,
+        autoNumber: Boolean,
+        cancel: AtomicBoolean
+    ): ExportResult {
+        val prepared = prepareExportToDownloads(
+            source = source,
+            rawStem = rawStem,
+            rawExt = rawExt,
+            mimeType = mimeType,
+            autoNumber = autoNumber,
+            cancel = cancel
+        )
+        var finalized = false
+        try {
+            if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+            val result = finalizePreparedExport(prepared.contentUri)
+                ?: throw MediaBridgeException("EXPORT_FAILED", "发布导出文件失败")
+            finalized = true
+            return result
+        } catch (e: Exception) {
+            if (!finalized) {
+                runCatching { discardPendingExport(prepared.contentUri) }
+            }
+            throw when (e) {
+                is MediaBridgeException -> e
+                else -> MediaBridgeException(
+                    "EXPORT_FAILED",
+                    "导出失败: ${e.message ?: e.javaClass.simpleName}",
+                    e
+                )
+            }
         }
     }
 

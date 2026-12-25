@@ -9,6 +9,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -311,6 +312,94 @@ class MediaBridgeTest {
             assertEquals("UNSUPPORTED_FORMAT", error.code)
             assertFalse(output.exists())
         } finally {
+            cleanup()
+        }
+    }
+
+    @Test
+    fun twoPhaseExportRemainsHiddenUntilFinalizedAndIsIdempotent() {
+        val stem = "bridge-twophase-${UUID.randomUUID()}"
+        val payload = ByteArray(64 * 1024 + 3) { index -> ((index * 17) % 251).toByte() }
+        val source = newSource(payload)
+        val exporter = MediaStoreExporter(context)
+        try {
+            val prepared = exporter.prepareExportToDownloads(
+                source = source,
+                rawStem = stem,
+                rawExt = "mp4",
+                mimeType = "video/mp4",
+                autoNumber = false,
+                cancel = AtomicBoolean(false)
+            )
+            createdUris.add(Uri.parse(prepared.contentUri))
+            assertEquals("$stem.mp4", prepared.displayName)
+            assertEquals("Download/BilibiliDown/${prepared.displayName}", prepared.visiblePath)
+            assertEquals(false to 0L, exporter.mediaExists(prepared.contentUri))
+
+            val finalized = exporter.finalizePreparedExport(prepared.contentUri)
+            assertNotNull(finalized)
+            val result = finalized!!
+            assertEquals(prepared.contentUri, result.contentUri)
+            assertEquals(payload.size.toLong(), result.sizeBytes)
+            val (exists, sizeBytes) = exporter.mediaExists(result.contentUri)
+            assertTrue(exists)
+            assertEquals(payload.size.toLong(), sizeBytes)
+            val readBack = resolver.openInputStream(Uri.parse(result.contentUri))?.use {
+                it.readBytes()
+            }
+            assertNotNull(readBack)
+            assertArrayEquals(payload, readBack)
+            assertEquals(1, countForStem(stem))
+
+            val finalizedAgain = exporter.finalizePreparedExport(prepared.contentUri)
+            assertNotNull(finalizedAgain)
+            assertEquals(result.contentUri, finalizedAgain!!.contentUri)
+            assertEquals(result.displayName, finalizedAgain.displayName)
+            assertEquals(1, countForStem(stem))
+        } finally {
+            cleanupStem(stem)
+            cleanup()
+        }
+    }
+
+    @Test
+    fun discardPendingExportDeletesOnlyPendingRowsAndProtectsPublishedFiles() {
+        val stem = "bridge-discard-${UUID.randomUUID()}"
+        val payload = "discard payload".toByteArray()
+        val source = newSource(payload)
+        val exporter = MediaStoreExporter(context)
+        try {
+            val prepared = exporter.prepareExportToDownloads(
+                source = source,
+                rawStem = stem,
+                rawExt = ".mp4",
+                mimeType = "video/mp4",
+                autoNumber = true,
+                cancel = AtomicBoolean(false)
+            )
+            createdUris.add(Uri.parse(prepared.contentUri))
+            assertTrue(exporter.discardPendingExport(prepared.contentUri))
+            assertNull(exporter.finalizePreparedExport(prepared.contentUri))
+            assertEquals(0, countForStem(stem))
+
+            val published = exporter.exportToDownloads(
+                source = source,
+                rawStem = stem,
+                rawExt = ".mp4",
+                mimeType = "video/mp4",
+                autoNumber = true,
+                cancel = AtomicBoolean(false)
+            )
+            createdUris.add(Uri.parse(published.contentUri))
+            assertFalse(exporter.discardPendingExport(published.contentUri))
+            assertTrue(exporter.mediaExists(published.contentUri).first)
+            val readBack = resolver.openInputStream(Uri.parse(published.contentUri))?.use {
+                it.readBytes()
+            }
+            assertNotNull(readBack)
+            assertArrayEquals(payload, readBack)
+        } finally {
+            cleanupStem(stem)
             cleanup()
         }
     }

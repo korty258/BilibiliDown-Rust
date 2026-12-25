@@ -55,6 +55,12 @@ pub(crate) struct PublishedMainCheckpoint {
     pub file_size: u64,
     pub real_qn: u32,
     pub staging_base: PathBuf,
+    #[serde(default = "default_checkpoint_finalized")]
+    pub finalized: bool,
+}
+
+fn default_checkpoint_finalized() -> bool {
+    true
 }
 
 /// Load persisted unfinished/paused queue entries from `path`.
