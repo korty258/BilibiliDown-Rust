@@ -23,17 +23,20 @@ object ShareIntentBridge {
         return trimmed.substring(0, end)
     }
 
-    fun captureIntent(intent: Intent?, context: Context? = null): Boolean {
+    fun captureIntent(
+        intent: Intent?,
+        @Suppress("UNUSED_PARAMETER") context: Context? = null
+    ): Boolean {
         if (intent == null) return false
         if (intent.action != Intent.ACTION_SEND) return false
         val mimeType = intent.type
         if (mimeType != null && !mimeType.startsWith("text/")) return false
         if (intent.getBooleanExtra(EXTRA_CONSUMED, false)) return false
+        // Read only in-memory text fields; never call item.coerceToText(context)
+        // which can synchronously open arbitrary content:// streams (ANR/OOM/FileProvider leak).
         val raw = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)
             ?: intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)
-            ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.let { item ->
-                if (context != null) item.coerceToText(context) else item.text
-            }
+            ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
         val normalized = normalizeSharedText(raw) ?: return false
         pending.set(normalized)
         intent.putExtra(EXTRA_CONSUMED, true)

@@ -12,15 +12,16 @@ use bili_core::platform::{
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{
     plugin::{Builder, PluginHandle, TauriPlugin},
-    Manager, Wry,
+    AppHandle, Emitter, Manager, Wry,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 const CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const NATIVE_STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -117,6 +118,23 @@ struct SyncDownloadNotificationArgs {
     progress_percent: u32,
     indeterminate: bool,
     speed_bytes_per_sec: u64,
+    user_initiated: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WaitPendingShareArgs {
+    since_seq: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WaitPendingShareResponse {
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    cancelled: bool,
 }
 
 #[allow(dead_code)]
@@ -272,25 +290,117 @@ enum JobInvokeError {
 }
 
 #[derive(Default)]
-struct NotificationState {
+struct NotificationWorkerState {
     last_active_count: u32,
     last_stage_key: String,
     last_sync_at: Option<Instant>,
-    notified_terminals: HashMap<String, TaskStatus>,
+    fgs_timed_out: bool,
 }
 
 pub struct AndroidMediaPlatform {
     handle: PluginHandle<Wry>,
-    notifications: Mutex<NotificationState>,
+    notified_terminals: Mutex<HashMap<String, TaskStatus>>,
+    sync_tx: watch::Sender<Vec<DownloadTaskSnapshot>>,
+    force_sync_pending: Arc<AtomicBool>,
 }
 
 impl AndroidMediaPlatform {
     pub fn new(app: &tauri::App) -> tauri::Result<Self> {
         let state = app.state::<MediaPluginHandle>();
+        let handle = state.inner().0.clone();
+        let (sync_tx, mut sync_rx) = watch::channel(Vec::<DownloadTaskSnapshot>::new());
+        let force_sync_pending = Arc::new(AtomicBool::new(false));
+        let worker_handle = handle.clone();
+        let worker_force = force_sync_pending.clone();
+
+        tauri::async_runtime::spawn(async move {
+            let mut worker_state = NotificationWorkerState::default();
+            loop {
+                if sync_rx.changed().await.is_err() {
+                    break;
+                }
+                loop {
+                    let tasks = sync_rx.borrow_and_update().clone();
+                    let force = worker_force.swap(false, Ordering::AcqRel);
+                    let Some((payload, delay)) =
+                        compute_sync_payload(&mut worker_state, &tasks, force)
+                    else {
+                        break;
+                    };
+                    if let Some(wait_dur) = delay {
+                        tokio::select! {
+                            biased;
+                            changed = sync_rx.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            _ = tokio::time::sleep(wait_dur) => {
+                                if sync_rx.has_changed().unwrap_or(false) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    worker_state.last_active_count = payload.active_count;
+                    worker_state.last_sync_at = Some(Instant::now());
+                    if payload.active_count == 0 {
+                        worker_state.last_stage_key.clear();
+                    } else {
+                        worker_state.last_stage_key =
+                            format!("{}|{}", payload.title, payload.stage_label);
+                    }
+                    if let Some(code) = push_sync_notification(&worker_handle, payload).await {
+                        if code == "FGS_TIMED_OUT" {
+                            worker_state.fgs_timed_out = true;
+                        } else if force {
+                            worker_state.fgs_timed_out = false;
+                        }
+                    } else if force {
+                        worker_state.fgs_timed_out = false;
+                    }
+                    if !sync_rx.has_changed().unwrap_or(false) {
+                        break;
+                    }
+                }
+            }
+        });
+
         Ok(Self {
-            handle: state.inner().0.clone(),
-            notifications: Mutex::new(NotificationState::default()),
+            handle,
+            notified_terminals: Mutex::new(HashMap::new()),
+            sync_tx,
+            force_sync_pending,
         })
+    }
+
+    pub fn start_pending_share_listener(&self, app_handle: AppHandle<Wry>) {
+        let handle = self.handle.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut since_seq = 0u64;
+            loop {
+                match handle
+                    .run_mobile_plugin_async::<WaitPendingShareResponse>(
+                        "waitPendingShare",
+                        WaitPendingShareArgs { since_seq },
+                    )
+                    .await
+                {
+                    Ok(resp) if resp.cancelled => break,
+                    Ok(resp) => {
+                        if resp.seq > since_seq {
+                            since_seq = resp.seq;
+                            let _ = app_handle.emit("pending-share-updated", ());
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[android-media] waitPendingShare failed: {err}");
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        });
     }
 
     pub async fn open_media(
@@ -299,9 +409,17 @@ impl AndroidMediaPlatform {
         mime_type: Option<String>,
     ) -> std::result::Result<(), String> {
         let content_uri = content_uri.trim().to_string();
-        if !content_uri.starts_with("content://") {
+        if !crate::is_allowed_mediastore_uri(&content_uri) {
             return Err("无效的媒体 URI".to_string());
         }
+        let mime_type = mime_type.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !is_allowed_open_mime_type(trimmed) {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
         let payload = OpenMediaArgs {
             content_uri,
             mime_type,
@@ -335,193 +453,75 @@ impl AndroidMediaPlatform {
     }
 
     /// React to a single task snapshot: fire terminal notifications once and
-    /// keep the Kotlin foreground service / progress bar in sync.
+    /// enqueue an async debounced sync for the Kotlin foreground service.
     pub async fn handle_task_snapshot(
         &self,
         snapshot: &DownloadTaskSnapshot,
         all_tasks: &[DownloadTaskSnapshot],
     ) {
-        let mut state = self.notifications.lock().await;
-        if is_active_status(snapshot.status) {
-            state.notified_terminals.remove(&snapshot.id);
-        } else if snapshot.status == TaskStatus::Completed
-            && state.notified_terminals.get(&snapshot.id) != Some(&TaskStatus::Completed)
-        {
-            state
-                .notified_terminals
-                .insert(snapshot.id.clone(), TaskStatus::Completed);
-            let payload = PostDownloadEventArgs {
-                event_id: snapshot.id.clone(),
-                title: "下载完成".to_string(),
-                text: format!(
-                    "{} · 已保存到 {}",
-                    snapshot.title,
-                    snapshot
-                        .output_path
-                        .as_deref()
-                        .unwrap_or("Download/BilibiliDown")
-                ),
-                is_error: false,
-                content_uri: snapshot.content_uri.clone(),
-            };
-            if let Err(err) = self.post_download_event(payload).await {
-                eprintln!("[android-media] postDownloadEvent(completed) failed: {err}");
+        let event_payload = {
+            let mut notified = self.notified_terminals.lock().await;
+            let current_ids: HashSet<&str> = all_tasks.iter().map(|t| t.id.as_str()).collect();
+            notified.retain(|id, _| current_ids.contains(id.as_str()));
+
+            if is_active_status(snapshot.status) {
+                notified.remove(&snapshot.id);
+                None
+            } else if snapshot.status == TaskStatus::Completed
+                && notified.get(&snapshot.id) != Some(&TaskStatus::Completed)
+            {
+                notified.insert(snapshot.id.clone(), TaskStatus::Completed);
+                Some(PostDownloadEventArgs {
+                    event_id: snapshot.id.clone(),
+                    title: "下载完成".to_string(),
+                    text: format!(
+                        "{} · 已保存到 {}",
+                        snapshot.title,
+                        snapshot
+                            .output_path
+                            .as_deref()
+                            .unwrap_or("Download/BilibiliDown")
+                    ),
+                    is_error: false,
+                    content_uri: snapshot.content_uri.clone(),
+                })
+            } else if snapshot.status == TaskStatus::Failed
+                && notified.get(&snapshot.id) != Some(&TaskStatus::Failed)
+            {
+                notified.insert(snapshot.id.clone(), TaskStatus::Failed);
+                Some(PostDownloadEventArgs {
+                    event_id: snapshot.id.clone(),
+                    title: "下载失败".to_string(),
+                    text: format!(
+                        "{} · {}",
+                        snapshot.title,
+                        snapshot.error.as_deref().unwrap_or("请打开应用查看详情")
+                    ),
+                    is_error: true,
+                    content_uri: None,
+                })
+            } else {
+                None
             }
-        } else if snapshot.status == TaskStatus::Failed
-            && state.notified_terminals.get(&snapshot.id) != Some(&TaskStatus::Failed)
-        {
-            state
-                .notified_terminals
-                .insert(snapshot.id.clone(), TaskStatus::Failed);
-            let payload = PostDownloadEventArgs {
-                event_id: snapshot.id.clone(),
-                title: "下载失败".to_string(),
-                text: format!(
-                    "{} · {}",
-                    snapshot.title,
-                    snapshot.error.as_deref().unwrap_or("请打开应用查看详情")
-                ),
-                is_error: true,
-                content_uri: None,
-            };
+        };
+
+        if let Some(payload) = event_payload {
+            let is_error = payload.is_error;
             if let Err(err) = self.post_download_event(payload).await {
-                eprintln!("[android-media] postDownloadEvent(failed) failed: {err}");
+                let kind = if is_error { "failed" } else { "completed" };
+                eprintln!("[android-media] postDownloadEvent({kind}) failed: {err}");
             }
         }
-        self.sync_from_tasks_locked(&mut state, all_tasks, false)
-            .await;
+        self.sync_from_tasks(all_tasks, false).await;
     }
 
     /// Synchronize the foreground service and progress notification with the
-    /// current task list. `force` bypasses the throttling and state checks.
+    /// current task list via the decoupled debounced worker.
     pub async fn sync_from_tasks(&self, all_tasks: &[DownloadTaskSnapshot], force: bool) {
-        let mut state = self.notifications.lock().await;
-        self.sync_from_tasks_locked(&mut state, all_tasks, force)
-            .await;
-    }
-
-    async fn sync_from_tasks_locked(
-        &self,
-        state: &mut NotificationState,
-        all_tasks: &[DownloadTaskSnapshot],
-        force: bool,
-    ) {
-        let active: Vec<&DownloadTaskSnapshot> = all_tasks
-            .iter()
-            .filter(|task| is_active_status(task.status))
-            .collect();
-        let active_count = active.len() as u32;
-
-        if active_count == 0 {
-            if force || state.last_active_count > 0 {
-                state.last_active_count = 0;
-                state.last_stage_key.clear();
-                state.last_sync_at = Some(Instant::now());
-                let payload = SyncDownloadNotificationArgs {
-                    active_count: 0,
-                    title: String::new(),
-                    stage_label: String::new(),
-                    progress_percent: 0,
-                    indeterminate: false,
-                    speed_bytes_per_sec: 0,
-                };
-                self.push_sync_notification(payload).await;
-            }
-            return;
+        if force {
+            self.force_sync_pending.store(true, Ordering::Release);
         }
-
-        let primary = active
-            .iter()
-            .copied()
-            .find(|task| task.status == TaskStatus::Muxing)
-            .or_else(|| {
-                active
-                    .iter()
-                    .copied()
-                    .find(|task| task.status == TaskStatus::Downloading)
-            })
-            .or_else(|| {
-                active
-                    .iter()
-                    .copied()
-                    .find(|task| task.status == TaskStatus::Resolving)
-            })
-            .or_else(|| {
-                active
-                    .iter()
-                    .copied()
-                    .find(|task| task.status == TaskStatus::Queued)
-            })
-            .unwrap_or(active[0]);
-
-        let speed_bytes_per_sec: u64 = active.iter().map(|task| task.speed_bytes_per_sec).sum();
-        let progress_percent = if active_count == 1 {
-            (primary.progress * 100.0).round().clamp(0.0, 100.0) as u32
-        } else {
-            let average = active
-                .iter()
-                .map(|task| task.progress.clamp(0.0, 1.0))
-                .sum::<f64>()
-                / active_count as f64;
-            (average * 100.0).round().clamp(0.0, 100.0) as u32
-        };
-        let indeterminate = active_count == 1
-            && primary.total_bytes == 0
-            && progress_percent == 0
-            && matches!(
-                primary.status,
-                TaskStatus::Queued | TaskStatus::Resolving | TaskStatus::Downloading
-            );
-        let stage_key = format!("{}|{}|{}", primary.id, primary.title, primary.stage_label);
-        let elapsed_since_sync = state
-            .last_sync_at
-            .map(|at| at.elapsed())
-            .unwrap_or(NOTIFICATION_SYNC_INTERVAL);
-        let should_push = force
-            || state.last_active_count == 0
-            || state.last_active_count != active_count
-            || stage_key != state.last_stage_key
-            || elapsed_since_sync >= NOTIFICATION_SYNC_INTERVAL;
-        if !should_push {
-            return;
-        }
-
-        state.last_active_count = active_count;
-        state.last_stage_key = stage_key;
-        state.last_sync_at = Some(Instant::now());
-        let payload = SyncDownloadNotificationArgs {
-            active_count,
-            title: primary.title.clone(),
-            stage_label: primary.stage_label.clone(),
-            progress_percent,
-            indeterminate,
-            speed_bytes_per_sec,
-        };
-        self.push_sync_notification(payload).await;
-    }
-
-    async fn push_sync_notification(&self, payload: SyncDownloadNotificationArgs) {
-        match self
-            .handle
-            .run_mobile_plugin_async::<SyncDownloadNotificationResponse>(
-                "syncDownloadNotification",
-                payload,
-            )
-            .await
-        {
-            Ok(response) => {
-                if !response.ok {
-                    eprintln!(
-                        "[android-media] syncDownloadNotification rejected: code={} message={}",
-                        response_code(response.code),
-                        response_message(response.message, "unknown")
-                    );
-                }
-            }
-            Err(err) => {
-                eprintln!("[android-media] syncDownloadNotification failed: {err}");
-            }
-        }
+        let _ = self.sync_tx.send(all_tasks.to_vec());
     }
 
     async fn post_download_event(
@@ -568,6 +568,174 @@ impl AndroidMediaPlatform {
             prompted: response.prompted,
             opened_settings: response.opened_settings,
         })
+    }
+}
+
+fn is_allowed_open_mime_type(raw: &str) -> bool {
+    let base = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() || base.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if matches!(
+        base.as_str(),
+        "text/plain" | "text/vtt" | "text/x-ssa" | "text/x-ass" | "application/x-subrip"
+    ) {
+        return true;
+    }
+    let Some((top, sub)) = base.split_once('/') else {
+        return false;
+    };
+    let valid_sub = !sub.is_empty()
+        && sub
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'));
+    valid_sub && matches!(top, "video" | "audio" | "image")
+}
+
+fn compute_sync_payload(
+    state: &mut NotificationWorkerState,
+    all_tasks: &[DownloadTaskSnapshot],
+    force: bool,
+) -> Option<(SyncDownloadNotificationArgs, Option<Duration>)> {
+    let active: Vec<&DownloadTaskSnapshot> = all_tasks
+        .iter()
+        .filter(|task| is_active_status(task.status))
+        .collect();
+    let active_count = active.len() as u32;
+
+    if active_count == 0 {
+        if force || state.last_active_count > 0 {
+            return Some((
+                SyncDownloadNotificationArgs {
+                    active_count: 0,
+                    title: String::new(),
+                    stage_label: String::new(),
+                    progress_percent: 0,
+                    indeterminate: false,
+                    speed_bytes_per_sec: 0,
+                    user_initiated: force,
+                },
+                None,
+            ));
+        }
+        return None;
+    }
+
+    if !force && state.fgs_timed_out {
+        return None;
+    }
+
+    let primary = active
+        .iter()
+        .copied()
+        .find(|task| task.status == TaskStatus::Muxing)
+        .or_else(|| {
+            active
+                .iter()
+                .copied()
+                .find(|task| task.status == TaskStatus::Downloading)
+        })
+        .or_else(|| {
+            active
+                .iter()
+                .copied()
+                .find(|task| task.status == TaskStatus::Resolving)
+        })
+        .or_else(|| {
+            active
+                .iter()
+                .copied()
+                .find(|task| task.status == TaskStatus::Queued)
+        })
+        .unwrap_or(active[0]);
+
+    let speed_bytes_per_sec: u64 = active.iter().map(|task| task.speed_bytes_per_sec).sum();
+    let progress_percent = if active_count == 1 {
+        (primary.progress * 100.0).round().clamp(0.0, 100.0) as u32
+    } else {
+        let average = active
+            .iter()
+            .map(|task| task.progress.clamp(0.0, 1.0))
+            .sum::<f64>()
+            / active_count as f64;
+        (average * 100.0).round().clamp(0.0, 100.0) as u32
+    };
+    let indeterminate = active_count == 1
+        && primary.total_bytes == 0
+        && progress_percent == 0
+        && matches!(
+            primary.status,
+            TaskStatus::Queued | TaskStatus::Resolving | TaskStatus::Downloading
+        );
+    let stage_key = format!("{}|{}", primary.title, primary.stage_label);
+    let immediate = force
+        || state.last_active_count == 0
+        || state.last_active_count != active_count
+        || stage_key != state.last_stage_key;
+    let delay = if immediate {
+        None
+    } else {
+        let elapsed = state
+            .last_sync_at
+            .map(|at| at.elapsed())
+            .unwrap_or(NOTIFICATION_SYNC_INTERVAL);
+        if elapsed >= NOTIFICATION_SYNC_INTERVAL {
+            None
+        } else {
+            Some(NOTIFICATION_SYNC_INTERVAL - elapsed)
+        }
+    };
+
+    Some((
+        SyncDownloadNotificationArgs {
+            active_count,
+            title: primary.title.clone(),
+            stage_label: primary.stage_label.clone(),
+            progress_percent,
+            indeterminate,
+            speed_bytes_per_sec,
+            user_initiated: force,
+        },
+        delay,
+    ))
+}
+
+async fn push_sync_notification(
+    handle: &PluginHandle<Wry>,
+    payload: SyncDownloadNotificationArgs,
+) -> Option<String> {
+    match handle
+        .run_mobile_plugin_async::<SyncDownloadNotificationResponse>(
+            "syncDownloadNotification",
+            payload,
+        )
+        .await
+    {
+        Ok(response) => {
+            if !response.ok {
+                let code = response_code(response.code);
+                eprintln!(
+                    "[android-media] syncDownloadNotification rejected: code={} message={}",
+                    code,
+                    response_message(response.message, "unknown")
+                );
+                Some(code)
+            } else {
+                response
+                    .code
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+            }
+        }
+        Err(err) => {
+            eprintln!("[android-media] syncDownloadNotification failed: {err}");
+            None
+        }
     }
 }
 

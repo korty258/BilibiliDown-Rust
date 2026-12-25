@@ -16,12 +16,18 @@ use tokio::sync::Mutex;
 
 const STORE: &str = "SESSION_STORAGE";
 const NETWORK: &str = "SESSION_NETWORK";
+const SESSION_RESET: &str = "SESSION_RESET";
 type Result<T> = std::result::Result<T, String>;
+
+/// Newtype wrapper so our `PluginHandle<Wry>` never collides with handles
+/// registered by other plugins (e.g. `android_media`).
+pub struct SessionPluginHandle(pub PluginHandle<Wry>);
 
 pub fn plugin() -> TauriPlugin<Wry> {
     Builder::new("session-vault")
         .setup(|app, api| {
-            app.manage(api.register_android_plugin("com.bilibilidown.rust", "SessionPlugin")?);
+            let handle = api.register_android_plugin("com.bilibilidown.rust", "SessionPlugin")?;
+            app.manage(SessionPluginHandle(handle));
             Ok(())
         })
         .build()
@@ -32,10 +38,22 @@ struct Payload {
     value: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadPayload {
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    recovered: bool,
+    #[serde(default)]
+    notice: Option<String>,
+}
+
 #[derive(Default)]
 struct Account {
     loaded: bool,
     pending_qr: Option<String>,
+    generation: u64,
 }
 
 pub struct AndroidAuth {
@@ -47,7 +65,7 @@ pub struct AndroidAuth {
 impl AndroidAuth {
     pub fn new(app: &tauri::App) -> tauri::Result<Self> {
         Ok(Self {
-            vault: app.state::<PluginHandle<Wry>>().inner().clone(),
+            vault: app.state::<SessionPluginHandle>().inner().0.clone(),
             legacy: app.path().app_data_dir()?.join("cookies.config"),
             account: Mutex::new(Account::default()),
         })
@@ -68,12 +86,24 @@ impl AndroidAuth {
         }
     }
 
-    async fn restore(&self, client: &BiliClient) -> Result<()> {
-        let Payload { mut value } = self
+    async fn restore(&self, client: &BiliClient) -> Result<Option<String>> {
+        let ReadPayload {
+            mut value,
+            recovered,
+            notice,
+        } = self
             .vault
             .run_mobile_plugin_async("readSession", ())
             .await
             .map_err(|_| STORE)?;
+        if recovered {
+            let _ = self.remove_legacy().await;
+            return Ok(Some(
+                notice
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "登录凭证已损坏或密钥失效，已自动重置，请重新登录".into()),
+            ));
+        }
         // Prior Android builds used the desktop file. Migrate before deleting.
         if value.is_empty() {
             match tokio::fs::read_to_string(&self.legacy).await {
@@ -82,7 +112,7 @@ impl AndroidAuth {
                     value = old;
                 }
                 Ok(_) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(_) => return Err(STORE.into()),
             }
         }
@@ -96,7 +126,7 @@ impl AndroidAuth {
                 .await
                 .map_err(|_| STORE)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn clear(&self, engine: &BiliEngine) -> Result<()> {
@@ -109,9 +139,12 @@ impl AndroidAuth {
     }
 
     pub async fn logout(&self, engine: &BiliEngine) -> Result<()> {
-        let mut state = self.account.lock().await;
-        state.pending_qr = None;
-        state.loaded = true;
+        {
+            let mut state = self.account.lock().await;
+            state.pending_qr = None;
+            state.loaded = true;
+            state.generation = state.generation.wrapping_add(1);
+        }
         // Local logout also works offline and never revokes a browser's imported session.
         self.clear(engine).await
     }
@@ -120,6 +153,19 @@ impl AndroidAuth {
         let mut cfg = engine.get_config().await;
         cfg.allow_insecure_tls = false;
         BiliClient::new(engine.config.clone(), &cfg).map_err(|_| NETWORK.into())
+    }
+
+    async fn candidate_from_current(engine: &BiliEngine) -> Result<BiliClient> {
+        let candidate = Self::candidate(engine).await?;
+        let header = engine.client.raw_cookie_header_user_only().await;
+        let token = engine.client.refresh_token().await;
+        if !header.is_empty() || token.is_some() {
+            candidate
+                .set_cookie_string(&header, token)
+                .await
+                .map_err(|_| STORE)?;
+        }
+        Ok(candidate)
     }
 
     async fn commit(&self, engine: &BiliEngine, candidate: &BiliClient) -> Result<()> {
@@ -151,26 +197,36 @@ impl AndroidAuth {
         {
             return Ok(None);
         }
-        let mut state = self.account.lock().await;
-        state.pending_qr = None;
+        let expected_gen = {
+            let mut state = self.account.lock().await;
+            state.pending_qr = None;
+            state.generation = state.generation.wrapping_add(1);
+            state.generation
+        };
         let candidate = Self::candidate(engine).await?;
         candidate
             .set_cookie_string(raw, None)
             .await
             .map_err(|_| STORE)?;
+        // Perform network request without holding self.account lock.
         let user = candidate.get_user_info().await.map_err(|_| NETWORK)?;
         if user.is_some() {
-            self.commit(engine, &candidate).await?;
-            state.loaded = true;
+            let mut state = self.account.lock().await;
+            if state.generation == expected_gen {
+                self.commit(engine, &candidate).await?;
+                state.loaded = true;
+            }
         }
         Ok(user)
     }
 
     pub async fn generate(&self, engine: &BiliEngine) -> Result<QrLoginSession> {
-        let mut state = self.account.lock().await;
-        let qr = auth::generate_qr_login(&Self::candidate(engine).await?)
+        let candidate = Self::candidate(engine).await?;
+        // Perform network request without holding self.account lock.
+        let qr = auth::generate_qr_login(&candidate)
             .await
             .map_err(|_| NETWORK)?;
+        let mut state = self.account.lock().await;
         state.pending_qr = Some(qr.qrcode_key.clone());
         Ok(qr)
     }
@@ -183,20 +239,26 @@ impl AndroidAuth {
     }
 
     pub async fn poll(&self, engine: &BiliEngine, key: &str) -> Result<QrPollStatus> {
-        if self.account.lock().await.pending_qr.as_deref() != Some(key) {
-            return Ok(QrPollStatus::Expired);
-        }
+        let expected_gen = {
+            let state = self.account.lock().await;
+            if state.pending_qr.as_deref() != Some(key) {
+                return Ok(QrPollStatus::Expired);
+            }
+            state.generation
+        };
         let candidate = Self::candidate(engine).await?;
+        // Perform network request without holding self.account lock.
         let response = auth::poll_qr_login(&candidate, key)
             .await
             .map_err(|_| NETWORK)?;
         let mut state = self.account.lock().await;
-        if state.pending_qr.as_deref() != Some(key) {
+        if state.pending_qr.as_deref() != Some(key) || state.generation != expected_gen {
             return Ok(QrPollStatus::Expired);
         }
         if matches!(response, QrPollStatus::Success { .. }) {
             self.commit(engine, &candidate).await?;
             state.loaded = true;
+            state.generation = state.generation.wrapping_add(1);
         }
         if !matches!(response, QrPollStatus::Waiting | QrPollStatus::Scanned) {
             state.pending_qr = None;
@@ -205,40 +267,60 @@ impl AndroidAuth {
     }
 
     async fn renew(&self, engine: &BiliEngine, force: bool) -> Result<CookieRefreshResult> {
-        let client = &engine.client;
-        if !client.has_login_cookie().await {
+        let (has_login, token, header, expected_gen) = {
+            let state = self.account.lock().await;
+            let client = &engine.client;
+            (
+                client.has_login_cookie().await,
+                client.refresh_token().await,
+                client.raw_cookie_header_user_only().await,
+                state.generation,
+            )
+        };
+        if !has_login {
             return Ok(CookieRefreshResult::NotLoggedIn);
         }
-        let Some(token) = client.refresh_token().await else {
+        let Some(token) = token else {
             return Ok(CookieRefreshResult::NoRefreshToken);
         };
         let candidate = Self::candidate(engine).await?;
-        let header = client.raw_cookie_header_user_only().await;
         candidate
             .set_cookie_string(&header, Some(token.clone()))
             .await
             .map_err(|_| STORE)?;
+        // Perform network request without holding self.account lock.
         let outcome = auth::check_and_refresh_cookie(&candidate, force).await;
         // A refresh may rotate the token before the profile request completes.
         if candidate.refresh_token().await.as_ref() != Some(&token)
             || candidate.raw_cookie_header_user_only().await != header
         {
-            self.commit(engine, &candidate).await?;
+            let state = self.account.lock().await;
+            if state.generation == expected_gen {
+                self.commit(engine, &candidate).await?;
+            }
         }
         outcome.map_err(|_| NETWORK.into())
     }
 
     pub async fn refresh(&self, engine: &BiliEngine, force: bool) -> Result<CookieRefreshResult> {
-        let _guard = self.account.lock().await;
         self.renew(engine, force).await
     }
 
     pub async fn profile(&self, engine: &BiliEngine) -> Result<Option<UserInfo>> {
-        let mut state = self.account.lock().await;
-        let startup = !state.loaded;
-        if startup {
-            self.restore(&engine.client).await?;
-            state.loaded = true;
+        let (startup, recovered_notice, expected_gen) = {
+            let mut state = self.account.lock().await;
+            let startup = !state.loaded;
+            let recovered_notice = if startup {
+                let notice = self.restore(&engine.client).await?;
+                state.loaded = true;
+                notice
+            } else {
+                None
+            };
+            (startup, recovered_notice, state.generation)
+        };
+        if let Some(notice) = recovered_notice {
+            return Err(format!("{SESSION_RESET}: {notice}"));
         }
         if !engine.client.has_login_cookie().await {
             return Ok(None);
@@ -250,10 +332,23 @@ impl AndroidAuth {
                 _ => (),
             }
         }
-        match engine.get_user_info().await.map_err(|_| NETWORK)? {
+        // Always enforce allow_insecure_tls = false when verifying profile on Android.
+        let profile_client = Self::candidate_from_current(engine).await?;
+        match profile_client.get_user_info().await.map_err(|_| NETWORK)? {
             Some(user) => Ok(Some(user)),
             None => {
-                self.clear(engine).await?;
+                let should_clear = {
+                    let mut state = self.account.lock().await;
+                    if state.generation == expected_gen {
+                        state.generation = state.generation.wrapping_add(1);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_clear {
+                    self.clear(engine).await?;
+                }
                 Err("SESSION_EXPIRED".into())
             }
         }

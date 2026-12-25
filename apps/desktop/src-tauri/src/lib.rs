@@ -8,9 +8,12 @@ use bili_core::model::{
 use bili_core::naming::format_clip_name;
 use bili_core::BiliEngine;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 #[cfg(desktop)]
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(desktop)]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem};
 #[cfg(desktop)]
@@ -64,6 +67,12 @@ struct AppState {
     auth: android_auth::AndroidAuth,
     #[cfg(target_os = "android")]
     media: std::sync::Arc<android_media::AndroidMediaPlatform>,
+    #[cfg(desktop)]
+    tray_available: AtomicBool,
+    #[cfg(desktop)]
+    close_to_tray: AtomicBool,
+    #[cfg(desktop)]
+    minimize_to_tray: AtomicBool,
     engine: BiliEngine,
 }
 
@@ -150,16 +159,113 @@ async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
     Ok(state.engine.get_config().await)
 }
 
+#[cfg(any(desktop, test))]
+fn normalize_lexically(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_)) | None
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(any(desktop, test))]
+fn is_filesystem_root_path(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = normalize_lexically(std::path::Path::new(trimmed));
+    let mut saw_root_or_prefix = false;
+    let mut saw_normal = false;
+    for component in normalized.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => saw_root_or_prefix = true,
+            Component::Normal(_) => {
+                saw_normal = true;
+                break;
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    if saw_root_or_prefix && !saw_normal {
+        return true;
+    }
+    if let Ok(canonical) = std::fs::canonicalize(trimmed) {
+        let stripped = canonical
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .map(PathBuf::from)
+            .unwrap_or(canonical);
+        let mut canon_root = false;
+        let mut canon_normal = false;
+        for component in stripped.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir => canon_root = true,
+                Component::Normal(_) => {
+                    canon_normal = true;
+                    break;
+                }
+                Component::CurDir | Component::ParentDir => {}
+            }
+        }
+        return canon_root && !canon_normal;
+    }
+    false
+}
+
+fn sanitize_config_for_save(
+    mut config: AppConfig,
+    current: &AppConfig,
+) -> Result<AppConfig, String> {
+    config.config_dir = current.config_dir.clone();
+    #[cfg(target_os = "android")]
+    {
+        config.save_path = current.save_path.clone();
+        config.ffmpeg_path = "ffmpeg".to_string();
+        config.allow_insecure_tls = false;
+    }
+    #[cfg(desktop)]
+    {
+        let save_path = config.save_path.trim();
+        if save_path.is_empty() {
+            return Err("下载目录不能为空".to_string());
+        }
+        if is_filesystem_root_path(Path::new(save_path)) {
+            return Err("不允许将下载目录设置为文件系统根目录".to_string());
+        }
+    }
+    Ok(config)
+}
+
 #[tauri::command]
 async fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, String> {
-    #[cfg(target_os = "android")]
-    let config = {
-        let mut config = config;
-        let current = state.engine.get_config().await;
-        config.save_path = current.save_path;
-        config
-    };
-    state.engine.update_config(config).await.map_err(err_str)
+    let current = state.engine.get_config().await;
+    let config = sanitize_config_for_save(config, &current)?;
+    let updated = state.engine.update_config(config).await.map_err(err_str)?;
+    #[cfg(desktop)]
+    {
+        state
+            .close_to_tray
+            .store(updated.close_to_tray, Ordering::Release);
+        state
+            .minimize_to_tray
+            .store(updated.minimize_to_tray, Ordering::Release);
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -437,6 +543,7 @@ fn clean_orphan_staging_files(
     dir: &std::path::Path,
     skip_work_dir: bool,
     result: &mut CacheCleanResult,
+    cleaned_parents: &mut HashSet<PathBuf>,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -453,7 +560,7 @@ fn clean_orphan_staging_files(
             if skip_work_dir && entry.file_name() == ".bili-work" {
                 continue;
             }
-            clean_orphan_staging_files(&path, false, result);
+            clean_orphan_staging_files(&path, false, result, cleaned_parents);
         } else if file_type.is_file() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -462,30 +569,28 @@ fn clean_orphan_staging_files(
                 if std::fs::remove_file(&path).is_ok() {
                     result.freed_bytes = result.freed_bytes.saturating_add(size);
                     result.removed_files = result.removed_files.saturating_add(1);
+                    if let Some(parent) = path.parent() {
+                        cleaned_parents.insert(parent.to_path_buf());
+                    }
                 }
             }
         }
     }
 }
 
-fn remove_empty_subdirs(dir: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() || !file_type.is_dir() {
-            continue;
+fn remove_empty_ancestors(start: &std::path::Path, stop_at: &std::path::Path) {
+    let mut current = start;
+    while current != stop_at && current.starts_with(stop_at) {
+        if !is_real_directory(current) {
+            break;
         }
-        let path = entry.path();
-        remove_empty_subdirs(&path);
-        subdirs.push(path);
-    }
-    for subdir in subdirs {
-        let _ = std::fs::remove_dir(&subdir);
+        if std::fs::remove_dir(current).is_err() {
+            break;
+        }
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => break,
+        }
     }
 }
 
@@ -501,8 +606,11 @@ fn clean_download_cache(save_root: &std::path::Path) -> CacheCleanResult {
     if is_real_directory(&work_dir) {
         clean_cache_dir(&work_dir, &mut result);
     }
-    clean_orphan_staging_files(save_root, true, &mut result);
-    remove_empty_subdirs(save_root);
+    let mut cleaned_parents = HashSet::new();
+    clean_orphan_staging_files(save_root, true, &mut result, &mut cleaned_parents);
+    for parent in cleaned_parents {
+        remove_empty_ancestors(&parent, save_root);
+    }
     result
 }
 
@@ -569,7 +677,7 @@ async fn run_batch_config(
 ) -> Result<BatchRunReport, String> {
     state
         .engine
-        .run_batch(&content, default_qn, default_mode)
+        .run_batch_resumable(&content, default_qn, default_mode)
         .await
         .map_err(err_str)
 }
@@ -617,57 +725,252 @@ async fn pick_ffmpeg_file() -> Result<Option<String>, String> {
     }
 }
 
+#[cfg_attr(not(any(desktop, test)), allow(dead_code))]
+fn is_unc_or_device_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = trimmed.replace('/', r"\");
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with(r"\\.\") || lower.starts_with(r"\\?\unc\") {
+        return true;
+    }
+    if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_drive_prefix = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        return !is_drive_prefix;
+    }
+    normalized.starts_with(r"\\")
+}
+
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn is_allowed_mediastore_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('\\')
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("content") {
+        return false;
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((auth, p)) => (auth, p),
+        None => return false,
+    };
+    authority == "media" && !path.is_empty()
+}
+
+#[cfg(desktop)]
+fn is_path_in_open_whitelist(
+    canonical_target: &Path,
+    save_root: &Path,
+    allowed_exact_paths: &HashSet<String>,
+) -> bool {
+    let target_str = canonical_target.to_string_lossy();
+    if is_unc_or_device_path(&target_str) {
+        return false;
+    }
+    if let Ok(canonical_root) = std::fs::canonicalize(save_root) {
+        if canonical_target.starts_with(&canonical_root) {
+            return true;
+        }
+    }
+    for candidate in allowed_exact_paths {
+        if is_unc_or_device_path(candidate) {
+            continue;
+        }
+        if let Ok(canonical_candidate) = std::fs::canonicalize(candidate) {
+            if canonical_candidate == canonical_target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn windows_open_in_folder(cleaned_path: &str, is_dir: bool) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHParseDisplayName(
+            psz_name: *const u16,
+            pbc: *mut core::ffi::c_void,
+            ppidl: *mut *mut core::ffi::c_void,
+            sfgao_in: u32,
+            psfgao_out: *mut u32,
+        ) -> i32;
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const core::ffi::c_void,
+            cidl: u32,
+            apidl: *const *const core::ffi::c_void,
+            dw_flags: u32,
+        ) -> i32;
+        fn ILFree(pidl: *mut core::ffi::c_void);
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+    const SW_SHOWNORMAL: i32 = 1;
+
+    let wide_path: Vec<u16> = OsStr::new(cleaned_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    if is_dir {
+        let verb: Vec<u16> = OsStr::new("explore")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                verb.as_ptr(),
+                wide_path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if ret <= 32 {
+            return Err(format!("打开目录失败 (ShellExecuteW code={ret})"));
+        }
+        return Ok(());
+    }
+
+    unsafe {
+        let init_hr = CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let should_uninit = init_hr == S_OK || init_hr == S_FALSE;
+        let mut pidl: *mut core::ffi::c_void = ptr::null_mut();
+        let parse_hr = SHParseDisplayName(
+            wide_path.as_ptr(),
+            ptr::null_mut(),
+            &mut pidl,
+            0,
+            ptr::null_mut(),
+        );
+        let result = if parse_hr < 0 || pidl.is_null() {
+            Err(format!("解析路径失败 (HRESULT=0x{:08X})", parse_hr as u32))
+        } else {
+            let select_hr = SHOpenFolderAndSelectItems(pidl, 0, ptr::null(), 0);
+            ILFree(pidl);
+            if select_hr < 0 {
+                Err(format!("定位文件失败 (HRESULT=0x{:08X})", select_hr as u32))
+            } else {
+                Ok(())
+            }
+        };
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
 #[tauri::command]
-async fn open_in_folder(path: String) -> Result<(), String> {
+async fn open_in_folder(state: State<'_, AppState>, path: String) -> Result<(), String> {
     #[cfg(desktop)]
     {
-        let target = Path::new(&path);
-        if !target.exists() {
-            return Err(format!("文件或目录不存在: {path}"));
+        if is_unc_or_device_path(&path) {
+            return Err("拒绝打开网络路径或设备路径".into());
         }
-
-        #[cfg(target_os = "windows")]
-        {
-            let canonical = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-            let cleaned = canonical
-                .to_string_lossy()
-                .trim_start_matches(r"\\?\")
-                .to_string();
-            if target.is_file() {
-                std::process::Command::new("explorer.exe")
-                    .args(["/select,", &cleaned])
-                    .spawn()
-                    .map_err(err_str)?;
-            } else {
-                std::process::Command::new("explorer.exe")
-                    .arg(&cleaned)
-                    .spawn()
-                    .map_err(err_str)?;
+        let cfg = state.engine.get_config().await;
+        let save_root = PathBuf::from(&cfg.save_path);
+        let mut allowed_exact_paths = HashSet::new();
+        for task in state.engine.list_tasks().await {
+            if let Some(out) = task.output_path {
+                allowed_exact_paths.insert(out);
+            }
+        }
+        for entry in state.engine.list_history(None).await {
+            if !entry.output_path.is_empty() {
+                allowed_exact_paths.insert(entry.output_path);
             }
         }
 
-        #[cfg(target_os = "macos")]
-        {
-            std::process::Command::new("open")
-                .args(["-R", &path])
-                .spawn()
-                .map_err(err_str)?;
-        }
+        tokio::task::spawn_blocking(move || {
+            let target = Path::new(&path);
+            if !target.exists() {
+                return Err(format!("文件或目录不存在: {path}"));
+            }
+            let canonical = std::fs::canonicalize(target).map_err(err_str)?;
+            if !is_path_in_open_whitelist(&canonical, &save_root, &allowed_exact_paths) {
+                return Err("拒绝打开下载目录及记录之外的路径".into());
+            }
 
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let dir = target.parent().unwrap_or(target);
-            std::process::Command::new("xdg-open")
-                .arg(dir)
-                .spawn()
-                .map_err(err_str)?;
-        }
+            #[cfg(target_os = "windows")]
+            {
+                let cleaned = canonical
+                    .to_string_lossy()
+                    .strip_prefix(r"\\?\")
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| canonical.to_string_lossy().into_owned());
+                windows_open_in_folder(&cleaned, canonical.is_dir())?;
+            }
 
-        Ok(())
+            #[cfg(target_os = "macos")]
+            {
+                let mut child = std::process::Command::new("open")
+                    .args(["-R", &canonical.to_string_lossy()])
+                    .spawn()
+                    .map_err(err_str)?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let dir = if canonical.is_dir() {
+                    canonical.as_path()
+                } else {
+                    canonical.parent().unwrap_or(canonical.as_path())
+                };
+                let mut child = std::process::Command::new("xdg-open")
+                    .arg(dir)
+                    .spawn()
+                    .map_err(err_str)?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+
+            Ok(())
+        })
+        .await
+        .map_err(err_str)?
     }
     #[cfg(mobile)]
     {
-        let _ = path;
+        let _ = (state, path);
         Err("移动端暂不支持在文件夹中打开文件".into())
     }
 }
@@ -680,7 +983,30 @@ async fn open_media_file(
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        state.media.open_media(content_uri, mime_type).await
+        let trimmed = content_uri.trim();
+        if !is_allowed_mediastore_uri(trimmed) {
+            return Err("无效的媒体 URI".into());
+        }
+        let known_in_tasks = state
+            .engine
+            .list_tasks()
+            .await
+            .into_iter()
+            .any(|task| task.content_uri.as_deref().map(str::trim) == Some(trimmed));
+        let known_in_history = if known_in_tasks {
+            true
+        } else {
+            state
+                .engine
+                .list_history(None)
+                .await
+                .into_iter()
+                .any(|entry| entry.content_uri.as_deref().map(str::trim) == Some(trimmed))
+        };
+        if !known_in_history {
+            return Err("拒绝打开未登记的媒体 URI".into());
+        }
+        state.media.open_media(trimmed.to_string(), mime_type).await
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -924,7 +1250,6 @@ pub fn run() {
             // Emit real-time download progress updates to the frontend
             let mut rx = engine.subscribe_downloads();
             let app_handle = app.handle().clone();
-            #[cfg(target_os = "android")]
             let progress_engine = engine.clone();
             #[cfg(target_os = "android")]
             let progress_media = media.clone();
@@ -941,11 +1266,23 @@ pub fn run() {
                                     .await;
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let all_tasks = progress_engine.list_tasks().await;
+                            for task in &all_tasks {
+                                let _ = app_handle.emit("download-progress", task);
+                            }
+                            #[cfg(target_os = "android")]
+                            {
+                                progress_media.sync_from_tasks(&all_tasks, false).await;
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });
+
+            #[cfg(target_os = "android")]
+            media.start_pending_share_listener(app.handle().clone());
 
             // Android restores and checks the encrypted session on the first profile call.
             #[cfg(not(target_os = "android"))]
@@ -967,50 +1304,60 @@ pub fn run() {
 
             // Build system tray icon & menu (desktop only)
             #[cfg(desktop)]
-            {
-            let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let tray_available = {
+                let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
+                let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
-            let mut tray_builder = TrayIconBuilder::new()
-                .menu(&tray_menu)
-                .tooltip("BilibiliDown Rust")
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.unminimize();
-                            let _ = w.set_focus();
+                let mut tray_builder = TrayIconBuilder::new()
+                    .menu(&tray_menu)
+                    .tooltip("BilibiliDown Rust")
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.unminimize();
+                                let _ = w.set_focus();
+                            }
                         }
-                    }
-                    "quit" => {
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let app = tray.app_handle();
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.unminimize();
-                            let _ = w.set_focus();
+                        "quit" => {
+                            app.exit(0);
                         }
-                    }
-                });
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app = tray.app_handle();
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.unminimize();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    });
 
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
-            }
-            if let Err(err) = tray_builder.build(app) {
-                eprintln!("Warning: failed to initialize system tray icon: {err}");
-            }
-            }
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
+                match tray_builder.build(app) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        eprintln!("Warning: failed to initialize system tray icon: {err}");
+                        false
+                    }
+                }
+            };
+
+            #[cfg(desktop)]
+            let (initial_close_to_tray, initial_minimize_to_tray) = {
+                let cfg = tauri::async_runtime::block_on(engine.get_config());
+                (cfg.close_to_tray, cfg.minimize_to_tray)
+            };
 
             app.manage(AppState {
                 engine,
@@ -1018,6 +1365,12 @@ pub fn run() {
                 auth: android_auth::AndroidAuth::new(app)?,
                 #[cfg(target_os = "android")]
                 media,
+                #[cfg(desktop)]
+                tray_available: AtomicBool::new(tray_available),
+                #[cfg(desktop)]
+                close_to_tray: AtomicBool::new(initial_close_to_tray),
+                #[cfg(desktop)]
+                minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
             });
             Ok(())
         });
@@ -1032,10 +1385,9 @@ pub fn run() {
     let builder = builder.on_window_event(|window, event| match event {
         WindowEvent::CloseRequested { api, .. } => {
             if let Some(state) = window.try_state::<AppState>() {
-                let close_to_tray = tauri::async_runtime::block_on(async {
-                    state.engine.get_config().await.close_to_tray
-                });
-                if close_to_tray {
+                if state.tray_available.load(Ordering::Acquire)
+                    && state.close_to_tray.load(Ordering::Acquire)
+                {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -1043,10 +1395,9 @@ pub fn run() {
         }
         WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
             if let Some(state) = window.try_state::<AppState>() {
-                let minimize_to_tray = tauri::async_runtime::block_on(async {
-                    state.engine.get_config().await.minimize_to_tray
-                });
-                if minimize_to_tray {
+                if state.tray_available.load(Ordering::Acquire)
+                    && state.minimize_to_tray.load(Ordering::Acquire)
+                {
                     let _ = window.hide();
                 }
             }
@@ -1146,24 +1497,159 @@ mod storage_cache_tests {
         let staging_path = subdir.join(".bili-123-1.tmp.mp4");
         fs::write(&staging_path, b"abcdef").unwrap();
 
+        let user_empty_dir = root.path.join("user-empty-folder");
+        fs::create_dir_all(&user_empty_dir).unwrap();
+
+        let nested_staging_dir = root.path.join("series").join("ep1");
+        fs::create_dir_all(&nested_staging_dir).unwrap();
+        let nested_staging = nested_staging_dir.join(".bili-456-2.tmp");
+        fs::write(&nested_staging, b"xy").unwrap();
+
         let keep_path = root.path.join("keep.mp4");
         fs::write(&keep_path, b"keep-video-content").unwrap();
         let config_path = root.path.join("bili-rust.json");
         fs::write(&config_path, b"{}").unwrap();
 
         let (bytes, files) = scan_download_cache(&root.path);
-        assert_eq!(bytes, 16);
-        assert_eq!(files, 2);
+        assert_eq!(bytes, 18);
+        assert_eq!(files, 3);
 
         let result = clean_download_cache(&root.path);
-        assert_eq!(result.freed_bytes, 16);
-        assert_eq!(result.removed_files, 2);
+        assert_eq!(result.freed_bytes, 18);
+        assert_eq!(result.removed_files, 3);
         assert!(!part_path.exists());
         assert!(!staging_path.exists());
+        assert!(!subdir.exists());
+        assert!(!nested_staging.exists());
+        assert!(!nested_staging_dir.exists());
+        assert!(!root.path.join("series").exists());
         assert!(!root.path.join(".bili-work").exists());
+        assert!(
+            user_empty_dir.exists(),
+            "user-created empty dir must be preserved"
+        );
+        assert!(root.path.exists(), "save_root must never be deleted");
         assert_eq!(fs::read(&keep_path).unwrap(), b"keep-video-content");
         assert_eq!(fs::read(&config_path).unwrap(), b"{}");
 
         assert_eq!(scan_download_cache(&root.path), (0, 0));
+    }
+
+    #[test]
+    fn sanitize_config_locks_config_dir_and_rejects_root_save_path() {
+        use super::{is_filesystem_root_path, sanitize_config_for_save};
+        use bili_core::config::AppConfig;
+        use std::path::Path;
+
+        assert!(is_filesystem_root_path(Path::new("/")));
+        #[cfg(target_os = "windows")]
+        {
+            assert!(is_filesystem_root_path(Path::new(r"C:\")));
+            assert!(is_filesystem_root_path(Path::new(r"C:/")));
+            assert!(is_filesystem_root_path(Path::new(r"C:\foo\..")));
+            assert!(!is_filesystem_root_path(Path::new(r"C:\Downloads\Bili")));
+        }
+
+        let current = AppConfig {
+            config_dir: "/safe/config".into(),
+            save_path: "/safe/downloads".into(),
+            ..AppConfig::default()
+        };
+        let incoming = AppConfig {
+            config_dir: "/evil/config".into(),
+            save_path: if cfg!(target_os = "windows") {
+                r"C:\Users\demo\Downloads".into()
+            } else {
+                "/tmp/downloads".into()
+            },
+            ..AppConfig::default()
+        };
+        let sanitized = sanitize_config_for_save(incoming, &current).unwrap();
+        assert_eq!(sanitized.config_dir, "/safe/config");
+
+        let root_incoming = AppConfig {
+            save_path: if cfg!(target_os = "windows") {
+                r"C:\".into()
+            } else {
+                "/".into()
+            },
+            ..AppConfig::default()
+        };
+        #[cfg(desktop)]
+        assert!(sanitize_config_for_save(root_incoming, &current).is_err());
+    }
+
+    #[test]
+    fn unc_and_device_paths_are_rejected() {
+        use super::is_unc_or_device_path;
+
+        assert!(is_unc_or_device_path(r"\\server\share\video.mp4"));
+        assert!(is_unc_or_device_path(r"//server/share/video.mp4"));
+        assert!(is_unc_or_device_path(r"\\?\UNC\server\share\video.mp4"));
+        assert!(is_unc_or_device_path(r"\\?\unc\server\share\video.mp4"));
+        assert!(is_unc_or_device_path(r"\\.\pipe\something"));
+        assert!(is_unc_or_device_path(r"\\.\C:\video.mp4"));
+        assert!(is_unc_or_device_path(r"\\?\GLOBALROOT\Device\Harddisk0"));
+        assert!(!is_unc_or_device_path(r"\\?\C:\Downloads\video.mp4"));
+        assert!(!is_unc_or_device_path(r"C:\Downloads\a, b.mp4"));
+        assert!(!is_unc_or_device_path("/home/user/Downloads/video.mp4"));
+    }
+
+    #[test]
+    fn mediastore_uri_validation_enforces_scheme_and_authority() {
+        use super::is_allowed_mediastore_uri;
+
+        assert!(is_allowed_mediastore_uri(
+            "content://media/external/downloads/12345"
+        ));
+        assert!(is_allowed_mediastore_uri(
+            "content://media/external_primary/video/media/42"
+        ));
+        assert!(!is_allowed_mediastore_uri("file:///data/data/app/secret"));
+        assert!(!is_allowed_mediastore_uri(
+            "content://com.bilibilidown.rust.fileprovider/shared/a.mp4"
+        ));
+        assert!(!is_allowed_mediastore_uri(
+            "content://media@evil.example/external/downloads/1"
+        ));
+        assert!(!is_allowed_mediastore_uri("content://media/"));
+        assert!(!is_allowed_mediastore_uri("content://media/1\n2"));
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn open_whitelist_allows_save_root_and_exact_record_only() {
+        use super::is_path_in_open_whitelist;
+        use std::collections::HashSet;
+
+        let root = TempRoot::new("open-whitelist");
+        let save_root = root.path.join("downloads");
+        fs::create_dir_all(&save_root).unwrap();
+        let inside_file = save_root.join("ok, video.mp4");
+        fs::write(&inside_file, b"ok").unwrap();
+
+        let outside_allowed = root.path.join("external-record.mp4");
+        fs::write(&outside_allowed, b"ok").unwrap();
+        let outside_denied = root.path.join("secret.txt");
+        fs::write(&outside_denied, b"no").unwrap();
+
+        let mut exact = HashSet::new();
+        exact.insert(outside_allowed.to_string_lossy().into_owned());
+
+        let canon_inside = fs::canonicalize(&inside_file).unwrap();
+        let canon_allowed = fs::canonicalize(&outside_allowed).unwrap();
+        let canon_denied = fs::canonicalize(&outside_denied).unwrap();
+
+        assert!(is_path_in_open_whitelist(&canon_inside, &save_root, &exact));
+        assert!(is_path_in_open_whitelist(
+            &canon_allowed,
+            &save_root,
+            &exact
+        ));
+        assert!(!is_path_in_open_whitelist(
+            &canon_denied,
+            &save_root,
+            &exact
+        ));
     }
 }

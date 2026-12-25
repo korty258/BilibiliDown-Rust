@@ -18,6 +18,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
@@ -25,6 +26,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 private const val PRE_CANCEL_TTL_MS = 5 * 60 * 1000L
 private const val NOTIFICATION_PERMISSION_ALIAS = "notifications"
@@ -126,10 +128,15 @@ private fun openMediaResult(ok: Boolean, code: String, message: String): JSObjec
 )
 class MediaPlugin(private val activity: Activity) : Plugin(activity) {
     private val workPool: ExecutorService = Executors.newFixedThreadPool(4)
+    private val lightPool: ExecutorService = Executors.newFixedThreadPool(2)
     private val jobs = ConcurrentHashMap<String, AtomicBoolean>()
     private val preCancelledJobs = HashMap<String, Long>()
     private val jobLock = Any()
     private val exporter = MediaStoreExporter(activity)
+
+    init {
+        activeInstance = WeakReference(this)
+    }
 
     override fun onDestroy(activity: AppCompatActivity) {
         synchronized(jobLock) {
@@ -137,6 +144,11 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
             jobs.clear()
             preCancelledJobs.clear()
         }
+        cancelPendingShareWaiters()
+        if (activeInstance?.get() === this) {
+            activeInstance = null
+        }
+        lightPool.shutdownNow()
         workPool.shutdownNow()
     }
 
@@ -147,6 +159,80 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(JSObject().apply {
             put("text", text ?: "")
         })
+    }
+
+    @Command
+    fun waitPendingShare(invoke: Invoke) {
+        if (invoke.isContextual) return invoke.reject("Native access only")
+        val sinceSeq = try {
+            invoke.parseArgs(WaitPendingShareArgs::class.java).sinceSeq
+        } catch (e: Exception) {
+            return invoke.reject("Invalid arguments: ${e.message ?: "parse failed"}")
+        }
+        synchronized(pendingShareLock) {
+            val current = pendingShareSeq.get()
+            if (current > sinceSeq) {
+                runCatching {
+                    invoke.resolve(JSObject().apply {
+                        put("seq", current)
+                        put("cancelled", false)
+                    })
+                }
+            } else {
+                pendingShareWaiters.add(invoke)
+            }
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var activeInstance: WeakReference<MediaPlugin>? = null
+        private val pendingShareSeq = AtomicLong(0L)
+        private val pendingShareLock = Any()
+        private val pendingShareWaiters = ArrayList<Invoke>()
+
+        fun notifyPendingShareUpdated() {
+            val nextSeq: Long
+            val waiters: List<Invoke>
+            synchronized(pendingShareLock) {
+                nextSeq = pendingShareSeq.incrementAndGet()
+                waiters = if (pendingShareWaiters.isEmpty()) {
+                    emptyList()
+                } else {
+                    ArrayList(pendingShareWaiters).also { pendingShareWaiters.clear() }
+                }
+            }
+            for (waiter in waiters) {
+                runCatching {
+                    waiter.resolve(JSObject().apply {
+                        put("seq", nextSeq)
+                        put("cancelled", false)
+                    })
+                }
+            }
+            runCatching {
+                activeInstance?.get()?.trigger("pending-share-updated", JSObject())
+            }
+        }
+
+        private fun cancelPendingShareWaiters() {
+            val waiters: List<Invoke>
+            synchronized(pendingShareLock) {
+                waiters = if (pendingShareWaiters.isEmpty()) {
+                    emptyList()
+                } else {
+                    ArrayList(pendingShareWaiters).also { pendingShareWaiters.clear() }
+                }
+            }
+            for (waiter in waiters) {
+                runCatching {
+                    waiter.resolve(JSObject().apply {
+                        put("seq", pendingShareSeq.get())
+                        put("cancelled", true)
+                    })
+                }
+            }
+        }
     }
 
     @Command
@@ -296,7 +382,7 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
             runCatching { invoke.resolve(result) }
         }
         try {
-            workPool.execute {
+            lightPool.execute {
                 val result = try {
                     val finalized = exporter.finalizePreparedExport(contentUri)
                     if (finalized != null) {
@@ -345,7 +431,7 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
             runCatching { invoke.resolve(result) }
         }
         try {
-            workPool.execute {
+            lightPool.execute {
                 val deleted = exporter.discardPendingExport(contentUri)
                 respond(JSObject().apply {
                     put("ok", true)
@@ -383,7 +469,7 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
             return invoke.reject("Invalid arguments: ${e.message ?: "parse failed"}")
         }
         try {
-            workPool.execute {
+            lightPool.execute {
                 val (exists, sizeBytes) = try {
                     exporter.mediaExists(request.contentUri)
                 } catch (_: Exception) {
@@ -456,7 +542,7 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun syncDownloadNotification(invoke: Invoke) {
         if (invoke.isContextual) return invoke.reject("Native access only")
-        val state = try {
+        val (state, userInitiated) = try {
             val args = invoke.parseArgs(SyncDownloadNotificationArgs::class.java)
             ProgressNotificationState(
                 activeCount = args.activeCount,
@@ -465,12 +551,12 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
                 progressPercent = args.progressPercent,
                 indeterminate = args.indeterminate,
                 speedBytesPerSec = args.speedBytesPerSec
-            )
+            ) to args.userInitiated
         } catch (e: Exception) {
             return invoke.reject("Invalid arguments: ${e.message ?: "parse failed"}")
         }
         val result = runCatching {
-            DownloadForegroundService.startOrUpdate(activity, state)
+            DownloadForegroundService.startOrUpdate(activity, state, userInitiated)
         }.getOrElse { e ->
             FgsSyncResult(
                 ok = false,
@@ -799,10 +885,8 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun allowedRoots(): List<File> = listOfNotNull(
-        activity.filesDir,
-        activity.cacheDir,
-        activity.dataDir,
-        activity.noBackupFilesDir
+        File(activity.filesDir, "downloads"),
+        activity.cacheDir
     )
 
     private fun prunePreCancelledLocked(nowMs: Long = System.currentTimeMillis()) {
@@ -939,6 +1023,12 @@ class SyncDownloadNotificationArgs {
     var progressPercent: Int = 0
     var indeterminate: Boolean = false
     var speedBytesPerSec: Long = 0L
+    var userInitiated: Boolean = false
+}
+
+@InvokeArg
+class WaitPendingShareArgs {
+    var sinceSeq: Long = 0L
 }
 
 @InvokeArg

@@ -32,6 +32,36 @@ class MediaStoreExporter(private val context: Context) {
         private const val TARGET_SUBDIR_WITH_SLASH = "Download/BilibiliDown/"
         private const val COPY_BUFFER_SIZE = 128 * 1024
         private const val MAX_ATTEMPT = 104
+        private val insertLock = Any()
+
+        internal fun isAllowedMediaStoreUriParts(scheme: String?, authority: String?): Boolean =
+            scheme != null &&
+                scheme.equals("content", ignoreCase = true) &&
+                authority == MediaStore.AUTHORITY
+
+        internal fun isAllowedOpenMimeType(mime: String?): Boolean {
+            if (mime.isNullOrBlank()) return false
+            val base = mime.substringBefore(';').trim().lowercase()
+            if (base.isEmpty() || base.any { it.isISOControl() || it.isWhitespace() }) {
+                return false
+            }
+            if (base in ALLOWED_SUBTITLE_MIMES) return true
+            val slash = base.indexOf('/')
+            if (slash <= 0 || slash == base.lastIndex) return false
+            val top = base.substring(0, slash)
+            val sub = base.substring(slash + 1)
+            if (top !in ALLOWED_MEDIA_MIME_PREFIXES) return false
+            return sub.all { it.isLetterOrDigit() || it == '.' || it == '+' || it == '-' }
+        }
+
+        private val ALLOWED_MEDIA_MIME_PREFIXES = setOf("video", "audio", "image")
+        private val ALLOWED_SUBTITLE_MIMES = setOf(
+            "text/plain",
+            "text/vtt",
+            "text/x-ssa",
+            "text/x-ass",
+            "application/x-subrip"
+        )
     }
 
     fun prepareExportToDownloads(
@@ -54,42 +84,64 @@ class MediaStoreExporter(private val context: Context) {
         val ext = MediaFileNaming.normalizeExtension(rawExt)
         val resolvedMimeType = mimeType.trim().ifEmpty { MediaFileNaming.inferMimeType(ext) }
 
-        val nowMs = System.currentTimeMillis()
-        val fallbackSuffix = UUID.randomUUID().toString()
-        val displayName = if (!autoNumber) {
-            if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
-            val candidate = MediaFileNaming.candidateDisplayName(stem, ext, 0, nowMs, fallbackSuffix)
-            if (existsDisplayName(candidate)) {
-                throw MediaBridgeException("TARGET_EXISTS", "目标文件已存在")
-            }
-            candidate
-        } else {
-            var selected: String? = null
-            for (attempt in 0..MAX_ATTEMPT) {
-                if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
-                val suffix = if (attempt >= 101) UUID.randomUUID().toString() else fallbackSuffix
-                val candidate = MediaFileNaming.candidateDisplayName(stem, ext, attempt, nowMs, suffix)
-                if (!existsDisplayName(candidate)) {
-                    selected = candidate
-                    break
-                }
-            }
-            selected ?: throw MediaBridgeException("TARGET_EXISTS", "无法生成可用的目标文件名")
-        }
-
         val resolver = context.contentResolver
         var createdUri: Uri? = null
         var stream: OutputStream? = null
         try {
-            if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-                put(MediaStore.MediaColumns.MIME_TYPE, resolvedMimeType)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, TARGET_SUBDIR)
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            val (displayName, inserted) = synchronized(insertLock) {
+                val nowMs = System.currentTimeMillis()
+                val fallbackSuffix = UUID.randomUUID().toString()
+                val selectedName = if (!autoNumber) {
+                    if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+                    val candidate =
+                        MediaFileNaming.candidateDisplayName(stem, ext, 0, nowMs, fallbackSuffix)
+                    if (existsDisplayName(candidate)) {
+                        throw MediaBridgeException("TARGET_EXISTS", "目标文件已存在")
+                    }
+                    candidate
+                } else {
+                    var selected: String? = null
+                    for (attempt in 0..MAX_ATTEMPT) {
+                        if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+                        val suffix =
+                            if (attempt >= 101) UUID.randomUUID().toString() else fallbackSuffix
+                        val candidate = MediaFileNaming.candidateDisplayName(
+                            stem,
+                            ext,
+                            attempt,
+                            nowMs,
+                            suffix
+                        )
+                        if (!existsDisplayName(candidate)) {
+                            selected = candidate
+                            break
+                        }
+                    }
+                    selected ?: throw MediaBridgeException(
+                        "TARGET_EXISTS",
+                        "无法生成可用的目标文件名"
+                    )
+                }
+
+                if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, selectedName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, resolvedMimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, TARGET_SUBDIR)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw MediaBridgeException("EXPORT_FAILED", "无法在下载目录创建文件")
+
+                if (!autoNumber) {
+                    val actualInsertedName = queryDisplayName(uri)
+                    if (actualInsertedName != null && actualInsertedName != selectedName) {
+                        runCatching { resolver.delete(uri, null, null) }
+                        throw MediaBridgeException("TARGET_EXISTS", "目标文件已存在")
+                    }
+                }
+                selectedName to uri
             }
-            val inserted = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw MediaBridgeException("EXPORT_FAILED", "无法在下载目录创建文件")
             createdUri = inserted
 
             if (cancel.get()) throw MediaBridgeException("CANCELLED", "已取消")
@@ -365,17 +417,35 @@ class MediaStoreExporter(private val context: Context) {
 
     fun openMedia(activity: Activity, contentUri: String, mimeType: String?) {
         val trimmedUri = contentUri.trim()
-        if (!trimmedUri.startsWith("content://")) {
-            throw MediaBridgeException("OPEN_FAILED", "无效的媒体地址")
-        }
         val uri = runCatching { Uri.parse(trimmedUri) }.getOrElse {
             throw MediaBridgeException("OPEN_FAILED", "无效的媒体地址", it)
         }
-        val resolvedMime = mimeType?.trim()?.takeIf { it.isNotEmpty() }
-            ?: runCatching { context.contentResolver.getType(uri) }
-                .getOrNull()
-                ?.takeIf { it.isNotBlank() }
-            ?: MediaFileNaming.inferMimeType(trimmedUri.substringAfterLast('.', ""))
+        if (!isAllowedMediaStoreUriParts(uri.scheme, uri.authority)) {
+            throw MediaBridgeException("OPEN_FAILED", "拒绝打开非 MediaStore 来源的媒体地址")
+        }
+        // Prefer ContentResolver MIME type to prevent spoofing via caller-supplied mimeType.
+        val resolverMime = runCatching { context.contentResolver.getType(uri) }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val fallbackExt = queryDisplayName(uri)
+            ?.substringAfterLast('.', "")
+            ?.takeIf { it.isNotEmpty() }
+            ?: trimmedUri.substringAfterLast('.', "")
+        val resolvedMime = when {
+            resolverMime != null && isAllowedOpenMimeType(resolverMime) -> resolverMime
+            resolverMime.equals("application/octet-stream", ignoreCase = true) &&
+                fallbackExt.lowercase() in setOf("srt", "ass", "vtt") -> "text/plain"
+            mimeType != null && isAllowedOpenMimeType(mimeType) -> mimeType.trim()
+            else -> {
+                val inferred = MediaFileNaming.inferMimeType(fallbackExt)
+                if (isAllowedOpenMimeType(inferred)) {
+                    inferred
+                } else {
+                    throw MediaBridgeException("OPEN_FAILED", "不支持打开该文件类型")
+                }
+            }
+        }
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, resolvedMime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -394,13 +464,32 @@ class MediaStoreExporter(private val context: Context) {
         }
     }
 
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        context.contentResolver.query(
+            uri,
+            arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                if (idx >= 0 && !cursor.isNull(idx)) cursor.getString(idx) else null
+            } else {
+                null
+            }
+        }
+    }.getOrNull()
+
     private fun existsDisplayName(displayName: String): Boolean {
         val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND (" +
             "${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR " +
             "${MediaStore.MediaColumns.RELATIVE_PATH} = ?)"
         val selectionArgs = arrayOf(displayName, TARGET_SUBDIR_WITH_SLASH, TARGET_SUBDIR)
+        // Include IS_PENDING=1 rows so concurrent two-phase exports never collide.
+        val queryUri = MediaStore.setIncludePending(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
         return context.contentResolver.query(
-            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            queryUri,
             arrayOf(MediaStore.MediaColumns._ID),
             selection,
             selectionArgs,

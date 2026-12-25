@@ -2,6 +2,7 @@ package com.bilibilidown.rust
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import java.io.ByteArrayOutputStream
@@ -10,55 +11,73 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.security.GeneralSecurityException
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.KeyStoreException
+import java.security.UnrecoverableEntryException
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+
+data class SessionLoadResult(
+    val value: String?,
+    val recovered: Boolean = false,
+    val notice: String? = null
+)
+
+internal data class ParsedVaultPayload(
+    val version: Byte,
+    val iv: ByteArray,
+    val ciphertext: ByteArray
+)
 
 class SessionVault(context: Context, name: String = "session") {
     private val file = AtomicFile(File(context.noBackupFilesDir, "$name.vault"))
     private val keyAlias = "${context.packageName}.$name-vault.v1"
 
     @Synchronized
-    fun load(): String? {
+    fun load(): String? = loadWithStatus().value
+
+    @Synchronized
+    fun loadWithStatus(): SessionLoadResult {
         val bytes = try {
             file.openRead().use { it.readBytes() }
-        } catch (e: FileNotFoundException) {
-            return null
+        } catch (_: FileNotFoundException) {
+            return SessionLoadResult(null)
         }
-        val (iv, ciphertext) = parse(bytes)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, existingKey(), GCMParameterSpec(TAG_BITS, iv))
-        return String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        return try {
+            val parsed = parse(bytes)
+            val plaintext = decryptWithKey(parsed, existingKey(), keyAlias)
+            SessionLoadResult(String(plaintext, Charsets.UTF_8))
+        } catch (e: GeneralSecurityException) {
+            // Corrupt ciphertext, mismatched AAD, missing/invalidated key: clean up so the app
+            // falls back cleanly to a logged-out state instead of locking permanently.
+            cleanupCorruptVault()
+            SessionLoadResult(
+                value = null,
+                recovered = true,
+                notice = "登录凭证已损坏或密钥失效，已自动重置，请重新登录"
+            )
+        }
     }
 
     @Synchronized
     fun save(value: String) {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        val iv = cipher.iv
-        if (iv == null || iv.size != IV_BYTES) {
-            throw GeneralSecurityException("Unexpected IV")
-        }
-        val ciphertext = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-        val payload = ByteArrayOutputStream().also { buffer ->
-            DataOutputStream(buffer).use { out ->
-                out.write(MAGIC)
-                out.writeByte(VERSION.toInt())
-                out.writeByte(iv.size)
-                out.write(iv)
-                out.write(ciphertext)
-            }
-        }.toByteArray()
+        val plaintext = value.toByteArray(Charsets.UTF_8)
+        val payload = encryptWithSelfHealing(plaintext)
         val out = file.startWrite()
         try {
             out.write(payload)
             file.finishWrite(out)
-            if (!file.readFully().contentEquals(payload)) throw IOException("Session write failed")
         } catch (e: IOException) {
             file.failWrite(out)
             throw e
+        }
+        // Verify after finishWrite() succeeds so failWrite() is never invoked on a finished stream.
+        if (!file.readFully().contentEquals(payload)) {
+            throw IOException("Session write failed")
         }
     }
 
@@ -71,15 +90,57 @@ class SessionVault(context: Context, name: String = "session") {
         file.delete()
     }
 
-    private fun existingKey(): SecretKey =
-        (keyStore().getEntry(keyAlias, null) as? KeyStore.SecretKeyEntry)?.secretKey
+    private fun cleanupCorruptVault() {
+        runCatching { file.delete() }
+        runCatching {
+            val ks = keyStore()
+            if (ks.containsAlias(keyAlias)) {
+                ks.deleteEntry(keyAlias)
+            }
+        }
+    }
+
+    private fun encryptWithSelfHealing(plaintext: ByteArray): ByteArray {
+        return try {
+            encryptWithKey(plaintext, getOrCreateKey(), keyAlias)
+        } catch (e: GeneralSecurityException) {
+            if (!isRecoverableKeyException(e)) throw e
+            deleteKeyAliasQuietly()
+            encryptWithKey(plaintext, generateFreshKey(), keyAlias)
+        }
+    }
+
+    private fun deleteKeyAliasQuietly() {
+        runCatching {
+            val ks = keyStore()
+            if (ks.containsAlias(keyAlias)) {
+                ks.deleteEntry(keyAlias)
+            }
+        }
+    }
+
+    private fun existingKey(): SecretKey {
+        val entry = keyStore().getEntry(keyAlias, null)
+        return (entry as? KeyStore.SecretKeyEntry)?.secretKey
             ?: throw GeneralSecurityException("Session key is missing")
+    }
 
     private fun getOrCreateKey(): SecretKey {
-        val keyStore = keyStore()
-        if (keyStore.containsAlias(keyAlias)) {
-            return existingKey()
+        val ks = keyStore()
+        if (ks.containsAlias(keyAlias)) {
+            return try {
+                (ks.getEntry(keyAlias, null) as? KeyStore.SecretKeyEntry)?.secretKey
+                    ?: throw UnrecoverableKeyException("Session key entry is invalid")
+            } catch (e: GeneralSecurityException) {
+                if (!isRecoverableKeyException(e)) throw e
+                runCatching { ks.deleteEntry(keyAlias) }
+                generateFreshKey()
+            }
         }
+        return generateFreshKey()
+    }
+
+    private fun generateFreshKey(): SecretKey {
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
         generator.init(
             KeyGenParameterSpec.Builder(
@@ -98,29 +159,95 @@ class SessionVault(context: Context, name: String = "session") {
     private fun keyStore(): KeyStore =
         KeyStore.getInstance(PROVIDER).apply { load(null) }
 
-    private fun parse(bytes: ByteArray): Pair<ByteArray, ByteArray> {
-        val header = MAGIC.size + 2
-        if (bytes.size < header + IV_BYTES + TAG_BYTES) throw GeneralSecurityException("Corrupt session")
-        for (i in MAGIC.indices) {
-            if (bytes[i] != MAGIC[i]) throw GeneralSecurityException("Corrupt session")
-        }
-        if (bytes[MAGIC.size] != VERSION) throw GeneralSecurityException("Unsupported session version")
-        val ivSize = bytes[MAGIC.size + 1].toInt() and 0xff
-        if (ivSize != IV_BYTES || bytes.size < header + ivSize + TAG_BYTES) {
-            throw GeneralSecurityException("Corrupt session")
-        }
-        return bytes.copyOfRange(header, header + ivSize) to
-            bytes.copyOfRange(header + ivSize, bytes.size)
-    }
-
-    private companion object {
+    internal companion object {
         const val PROVIDER = "AndroidKeyStore"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val KEY_BITS = 256
         const val TAG_BITS = 128
         const val TAG_BYTES = TAG_BITS / 8
         const val IV_BYTES = 12
-        const val VERSION: Byte = 1
+        const val VERSION_V1: Byte = 1
+        const val VERSION_V2: Byte = 2
         val MAGIC = "SVLT".toByteArray(Charsets.US_ASCII)
+
+        fun isRecoverableKeyException(error: Throwable): Boolean =
+            error is UnrecoverableKeyException ||
+                error is UnrecoverableEntryException ||
+                error is KeyPermanentlyInvalidatedException ||
+                error is InvalidKeyException ||
+                error is KeyStoreException
+
+        fun buildAad(version: Byte, keyAlias: String): ByteArray =
+            ByteArrayOutputStream().also { buffer ->
+                buffer.write(MAGIC)
+                buffer.write(version.toInt())
+                buffer.write(keyAlias.toByteArray(Charsets.UTF_8))
+            }.toByteArray()
+
+        fun encodePayload(version: Byte, iv: ByteArray, ciphertext: ByteArray): ByteArray =
+            ByteArrayOutputStream().also { buffer ->
+                DataOutputStream(buffer).use { out ->
+                    out.write(MAGIC)
+                    out.writeByte(version.toInt())
+                    out.writeByte(iv.size)
+                    out.write(iv)
+                    out.write(ciphertext)
+                }
+            }.toByteArray()
+
+        fun parse(bytes: ByteArray): ParsedVaultPayload {
+            val header = MAGIC.size + 2
+            if (bytes.size < header + IV_BYTES + TAG_BYTES) {
+                throw GeneralSecurityException("Corrupt session")
+            }
+            for (i in MAGIC.indices) {
+                if (bytes[i] != MAGIC[i]) throw GeneralSecurityException("Corrupt session")
+            }
+            val version = bytes[MAGIC.size]
+            if (version != VERSION_V1 && version != VERSION_V2) {
+                throw GeneralSecurityException("Unsupported session version")
+            }
+            val ivSize = bytes[MAGIC.size + 1].toInt() and 0xff
+            if (ivSize != IV_BYTES || bytes.size < header + ivSize + TAG_BYTES) {
+                throw GeneralSecurityException("Corrupt session")
+            }
+            return ParsedVaultPayload(
+                version = version,
+                iv = bytes.copyOfRange(header, header + ivSize),
+                ciphertext = bytes.copyOfRange(header + ivSize, bytes.size)
+            )
+        }
+
+        fun encryptWithKey(
+            plaintext: ByteArray,
+            key: SecretKey,
+            keyAlias: String,
+            version: Byte = VERSION_V2
+        ): ByteArray {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            if (iv == null || iv.size != IV_BYTES) {
+                throw GeneralSecurityException("Unexpected IV")
+            }
+            if (version == VERSION_V2) {
+                cipher.updateAAD(buildAad(version, keyAlias))
+            }
+            val ciphertext = cipher.doFinal(plaintext)
+            return encodePayload(version, iv, ciphertext)
+        }
+
+        fun decryptWithKey(
+            parsed: ParsedVaultPayload,
+            key: SecretKey,
+            keyAlias: String
+        ): ByteArray {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, parsed.iv))
+            if (parsed.version == VERSION_V2) {
+                cipher.updateAAD(buildAad(parsed.version, keyAlias))
+            }
+            return cipher.doFinal(parsed.ciphertext)
+        }
     }
 }

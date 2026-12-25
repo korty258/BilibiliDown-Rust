@@ -142,6 +142,22 @@ private fun probeLayout(input: File): List<TrackLayout> {
 private fun optionalInt(format: MediaFormat, key: String): Int? =
     runCatching { format.getInteger(key) }.getOrNull()
 
+private fun readCsdBytes(format: MediaFormat, key: String): ByteArray? {
+    val buffer = runCatching { format.getByteBuffer(key) }.getOrNull() ?: return null
+    val copy = buffer.duplicate()
+    val bytes = ByteArray(copy.remaining())
+    copy.get(bytes)
+    return bytes
+}
+
+internal fun areCsdBytesCompatible(expected: ByteArray?, actual: ByteArray?): Boolean {
+    if (expected == null && actual == null) return true
+    if (expected == null || actual == null) return false
+    return expected.contentEquals(actual)
+}
+
+internal fun computeSegmentNormalizeOffsetUs(minFirstPtsUs: Long): Long = -minFirstPtsUs
+
 private fun validateFormatCompatibility(
     expected: MediaFormat,
     actual: MediaFormat,
@@ -168,6 +184,13 @@ private fun validateFormatCompatibility(
         val actualChannels = optionalInt(actual, MediaFormat.KEY_CHANNEL_COUNT)
         if (expectedChannels != null && actualChannels != null && expectedChannels != actualChannels) {
             throw MediaBridgeException("UNSUPPORTED_FORMAT", "分段音频声道数不一致")
+        }
+    }
+    for (csdKey in listOf("csd-0", "csd-1")) {
+        val expectedCsd = readCsdBytes(expected, csdKey)
+        val actualCsd = readCsdBytes(actual, csdKey)
+        if (!areCsdBytesCompatible(expectedCsd, actualCsd)) {
+            throw MediaBridgeException("UNSUPPORTED_FORMAT", "分段编解码配置 ($csdKey) 不一致")
         }
     }
 }
@@ -632,7 +655,7 @@ object NativeMediaMuxer {
                         )
                     }
                     val minFirstPtsUs = segmentSources.minOf { it.ptsUs }
-                    val normalizeOffsetUs = if (minFirstPtsUs < 0L) -minFirstPtsUs else 0L
+                    val normalizeOffsetUs = computeSegmentNormalizeOffsetUs(minFirstPtsUs)
                     val stats = InterleaveStats()
                     val deltaKind = if (layout.any { it.kind == TrackKind.VIDEO }) {
                         TrackKind.VIDEO

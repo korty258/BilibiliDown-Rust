@@ -5,11 +5,17 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 data class FgsSyncResult(
     val ok: Boolean,
@@ -25,7 +31,7 @@ class DownloadForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startPending.set(false)
         val shouldStopImmediately =
-            intent == null || intent.action == ACTION_STOP || stopRequested.get()
+            intent == null || intent.action == ACTION_STOP || stopRequested.get() || timedOut.get()
         val state = if (intent != null) {
             readState(intent)
         } else {
@@ -60,10 +66,19 @@ class DownloadForegroundService : Service() {
         }
 
         running.set(true)
+        // Re-check stop/timeout flags after publishing running=true to close the race window.
+        if (stopRequested.get() || timedOut.get()) {
+            running.set(false)
+            stopForegroundCompat()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         return START_NOT_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        timedOut.set(true)
+        startPending.set(false)
         running.set(false)
         stopForegroundCompat()
         DownloadNotificationHelper.postEventNotification(
@@ -105,25 +120,132 @@ class DownloadForegroundService : Service() {
         const val EXTRA_INDETERMINATE = "indeterminate"
         const val EXTRA_SPEED_BYTES_PER_SEC = "speedBytesPerSec"
 
+        private const val MAIN_DISPATCH_TIMEOUT_MS = 2_000L
+
         val running = AtomicBoolean(false)
         private val startPending = AtomicBoolean(false)
         private val stopRequested = AtomicBoolean(false)
+        private val timedOut = AtomicBoolean(false)
+        private val commandSeq = AtomicLong(0L)
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        /**
+         * Reset the Android 15+ FGS timeout circuit breaker when the user brings the app back
+         * to the foreground.
+         */
+        fun resetTimeout() {
+            timedOut.set(false)
+        }
+
+        fun isTimedOut(): Boolean = timedOut.get()
 
         fun startOrUpdate(
             context: Context,
-            state: ProgressNotificationState
+            state: ProgressNotificationState,
+            userInitiated: Boolean = false
+        ): FgsSyncResult {
+            val appContext = context.applicationContext ?: context
+            if (state.activeCount <= 0) {
+                stopRequested.set(true)
+            }
+            val seq = commandSeq.incrementAndGet()
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                return startOrUpdateOnMain(appContext, state, userInitiated, seq)
+            }
+            val resultRef = AtomicReference<FgsSyncResult>()
+            val latch = CountDownLatch(1)
+            val posted = mainHandler.post {
+                try {
+                    resultRef.set(startOrUpdateOnMain(appContext, state, userInitiated, seq))
+                } finally {
+                    latch.countDown()
+                }
+            }
+            if (!posted) {
+                return FgsSyncResult(
+                    ok = false,
+                    foregroundActive = running.get(),
+                    notificationEnabled = runCatching {
+                        DownloadNotificationHelper.hasNotificationPermission(appContext)
+                    }.getOrDefault(false),
+                    code = "MAIN_THREAD_UNAVAILABLE",
+                    message = "无法调度到主线程更新下载服务状态"
+                )
+            }
+            val completed = runCatching {
+                latch.await(MAIN_DISPATCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            }.getOrDefault(false)
+            return resultRef.get() ?: FgsSyncResult(
+                ok = false,
+                foregroundActive = running.get(),
+                notificationEnabled = runCatching {
+                    DownloadNotificationHelper.hasNotificationPermission(appContext)
+                }.getOrDefault(false),
+                code = if (completed) "INTERNAL_ERROR" else "MAIN_THREAD_BUSY",
+                message = "主线程繁忙，稍后重试"
+            )
+        }
+
+        fun stop(context: Context) {
+            val appContext = context.applicationContext ?: context
+            stopRequested.set(true)
+            commandSeq.incrementAndGet()
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                stopOnMain(appContext)
+            } else {
+                mainHandler.post { stopOnMain(appContext) }
+            }
+        }
+
+        private fun startOrUpdateOnMain(
+            context: Context,
+            state: ProgressNotificationState,
+            userInitiated: Boolean,
+            seq: Long
         ): FgsSyncResult {
             DownloadNotificationHelper.ensureChannels(context)
             val notificationEnabled =
                 DownloadNotificationHelper.hasNotificationPermission(context)
 
             if (state.activeCount <= 0) {
-                stop(context)
+                stopOnMain(context)
                 return FgsSyncResult(
                     ok = true,
                     foregroundActive = false,
                     notificationEnabled = notificationEnabled
                 )
+            }
+
+            if (seq != commandSeq.get()) {
+                return FgsSyncResult(
+                    ok = true,
+                    foregroundActive = running.get(),
+                    notificationEnabled = notificationEnabled,
+                    code = "SUPERSEDED",
+                    message = "已被更新的状态覆盖"
+                )
+            }
+
+            if (timedOut.get()) {
+                if (userInitiated) {
+                    timedOut.set(false)
+                } else {
+                    if (notificationEnabled) {
+                        runCatching {
+                            NotificationManagerCompat.from(context).notify(
+                                DownloadNotificationHelper.PROGRESS_NOTIFICATION_ID,
+                                DownloadNotificationHelper.buildProgressNotification(context, state)
+                            )
+                        }
+                    }
+                    return FgsSyncResult(
+                        ok = true,
+                        foregroundActive = false,
+                        notificationEnabled = notificationEnabled,
+                        code = "FGS_TIMED_OUT",
+                        message = "已达到系统单次后台同步时长限制，等待返回前台或手动开始新下载"
+                    )
+                }
             }
 
             stopRequested.set(false)
@@ -165,7 +287,7 @@ class DownloadForegroundService : Service() {
             }
         }
 
-        fun stop(context: Context) {
+        private fun stopOnMain(context: Context) {
             stopRequested.set(true)
             val wasRunning = running.getAndSet(false)
             val wasPendingStart = startPending.getAndSet(false)
