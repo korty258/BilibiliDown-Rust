@@ -834,6 +834,59 @@ impl DownloadManager {
                 (conflict_snap, rx, None)
                 }
             } else {
+                let failed_checkpoint_id = q
+                    .order
+                    .iter()
+                    .rev()
+                    .find(|tid| {
+                        q.entries.get(*tid).is_some_and(|entry| {
+                            entry.phase == TaskPhase::Settled
+                                && entry.snapshot.status == TaskStatus::Failed
+                                && !entry.has_executor
+                                && entry.frozen.owners_key == frozen.owners_key
+                                && entry.published_main.is_some()
+                        })
+                    })
+                    .cloned();
+                if let Some(existing_id) = failed_checkpoint_id {
+                    let owner_key = frozen.owners_key.clone();
+                    let entry = q
+                        .entries
+                        .get_mut(&existing_id)
+                        .expect("existing checkpoint entry");
+                    entry.generation = entry.generation.wrapping_add(1);
+                    let generation = entry.generation;
+                    entry.phase = TaskPhase::Running;
+                    entry.has_executor = true;
+                    entry.owner_key = Some(owner_key.clone());
+                    entry.request = req.clone();
+                    entry.snapshot.title = display_title;
+                    let signal = TaskSignal::new();
+                    let control = ActiveControl::new(signal.clone());
+                    entry.control = control.clone();
+                    let rx = control.settled_rx.clone();
+                    entry.snapshot.status = TaskStatus::Queued;
+                    entry.snapshot.stage_label = "等待继续导出".into();
+                    entry.snapshot.error = None;
+                    entry.snapshot.speed_bytes_per_sec = 0;
+                    let snap = entry.snapshot.clone();
+                    let existing_lease = entry.workspace.clone();
+                    let reused_frozen = entry.frozen.clone();
+                    q.owners.insert(owner_key, existing_id.clone());
+                    QueueState::emit(&self.events_tx, &snap);
+                    (
+                        snap,
+                        rx,
+                        Some(SpawnPayload {
+                            task_id: existing_id,
+                            generation,
+                            req,
+                            frozen: reused_frozen,
+                            signal,
+                            existing_lease,
+                        }),
+                    )
+                } else {
                 let queued_snap = DownloadTaskSnapshot {
                     id: id.clone(),
                     av_id: req.clip.av_id.clone(),
@@ -883,6 +936,7 @@ impl DownloadManager {
                     existing_lease: None,
                 };
                 (queued_snap, rx, Some(payload))
+                }
             }
         };
 
@@ -12601,5 +12655,651 @@ fn main() {
 
         srv_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requeue_after_export_fault_before_and_after_publish_reuses_checkpoint_entry() {
+        for after_publish in [false, true] {
+            let label = if after_publish { "after" } else { "before" };
+            let dir = mk_temp_dir(&format!("requeue_export_fault_{label}"));
+            let payload = Arc::new(synth_bytes(
+                24_576,
+                if after_publish { 202 } else { 201 },
+            ));
+            let (srv, srv_handle) = spawn_simple_data_server(
+                payload.clone(),
+                Some(if after_publish {
+                    "\"requeue-fault-after\""
+                } else {
+                    "\"requeue-fault-before\""
+                }),
+                0,
+            )
+            .await;
+            let url = format!("{srv}/v.mp4");
+            let qpath = dir.join("queue.json");
+
+            let mut state = MockPlatformState::default();
+            state.two_phase_enabled = true;
+            if after_publish {
+                state.return_none_once_after_publish = Arc::new(AtomicBool::new(true));
+            } else {
+                state.fail_finalize_once_before_publish = Arc::new(AtomicBool::new(true));
+            }
+            let platform = Arc::new(MockPlatform { state });
+
+            let hooks = TestHooks {
+                resolve_override: Some(direct_resolve_for(url.clone())),
+                ..TestHooks::default()
+            };
+            let (mgr, cfg_arc) =
+                make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+            {
+                let mut c = cfg_arc.write().await;
+                c.auto_number_when_exists = true;
+                c.use_repo = true;
+                c.save_to_repo = true;
+                c.name_format = format!("RequeueFault{label}");
+                c.max_fail_retry = 0;
+            }
+            assert_eq!(mgr.enable_persistence(qpath.clone()).await.unwrap(), 0);
+            let clip = sample_clip(
+                &format!(
+                    "BV1RequeueFault{}",
+                    if after_publish { "After" } else { "Before" }
+                ),
+                if after_publish { 802 } else { 801 },
+                &format!("RequeueFault{label}"),
+                &url,
+            );
+            let req = sample_req(clip, 80, DownloadMode::All);
+            let err = mgr
+                .download_and_wait(req.clone())
+                .await
+                .expect_err("first attempt must fail during two-phase export");
+            let err_text = err.to_string();
+            if after_publish {
+                assert!(
+                    err_text.contains("待发布文件校验暂时失败"),
+                    "{label}: unexpected error: {err_text}"
+                );
+            } else {
+                assert!(
+                    err_text.contains("simulated MediaStore update failure"),
+                    "{label}: unexpected error: {err_text}"
+                );
+            }
+            let id = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .next()
+                .expect("failed checkpoint task must remain in queue")
+                .id;
+            assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                platform.state.main_publish_count.load(Ordering::SeqCst),
+                if after_publish { 1 } else { 0 },
+                "{label}: unexpected initial publish count"
+            );
+            if after_publish {
+                assert!(platform
+                    .state
+                    .pending_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty());
+                assert_eq!(
+                    platform
+                        .state
+                        .existing_uris
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .len(),
+                    1
+                );
+            } else {
+                assert_eq!(
+                    platform
+                        .state
+                        .pending_uris
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .len(),
+                    1
+                );
+                assert!(platform
+                    .state
+                    .existing_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty());
+            }
+
+            let second = mgr.enqueue(req.clone()).await;
+            assert_eq!(
+                second.id, id,
+                "{label}: re-enqueue must reuse failed checkpoint entry in place"
+            );
+            assert_eq!(second.status, TaskStatus::Queued);
+            assert_eq!(second.stage_label, "等待继续导出");
+
+            let done = wait_for_status(&mgr, &id, |s| s == TaskStatus::Completed).await;
+            assert_eq!(done.status, TaskStatus::Completed);
+            assert_eq!(
+                platform.state.prepare_count.load(Ordering::SeqCst),
+                1,
+                "{label}: must reuse original prepared output"
+            );
+            assert_eq!(
+                platform.state.main_publish_count.load(Ordering::SeqCst),
+                1,
+                "{label}: must publish exactly one visible main file"
+            );
+            assert!(
+                platform
+                    .state
+                    .pending_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty(),
+                "{label}: pending rows must be gone"
+            );
+            assert_eq!(
+                platform
+                    .state
+                    .existing_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
+                1,
+                "{label}: exactly one visible main file"
+            );
+            assert!(wait_persisted_entries_empty(&qpath).await.is_empty());
+            assert!(load_persisted_queue(&qpath).unwrap().is_empty());
+            mgr.queue.read().await.assert_invariants();
+
+            srv_handle.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requeue_vs_retry_race_on_failed_export_checkpoint_runs_only_once() {
+        let dir = mk_temp_dir("requeue_vs_retry_race");
+        let payload = Arc::new(synth_bytes(24_576, 203));
+        let (srv, srv_handle) =
+            spawn_simple_data_server(payload.clone(), Some("\"requeue-vs-retry\""), 0).await;
+        let url = format!("{srv}/v.mp4");
+        let qpath = dir.join("queue.json");
+
+        let mut state = MockPlatformState::default();
+        state.two_phase_enabled = true;
+        state.fail_finalize_once_before_publish = Arc::new(AtomicBool::new(true));
+        let platform = Arc::new(MockPlatform { state });
+
+        let hooks = TestHooks {
+            resolve_override: Some(direct_resolve_for(url.clone())),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) =
+            make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.auto_number_when_exists = true;
+            c.name_format = "RequeueVsRetry".into();
+            c.max_fail_retry = 0;
+        }
+        assert_eq!(mgr.enable_persistence(qpath.clone()).await.unwrap(), 0);
+        let clip = sample_clip("BV1RequeueVsRetry", 803, "RequeueVsRetry", &url);
+        let req = sample_req(clip, 80, DownloadMode::All);
+        let err = mgr
+            .download_and_wait(req.clone())
+            .await
+            .expect_err("first attempt must fail before publish");
+        assert!(
+            err.to_string()
+                .contains("simulated MediaStore update failure"),
+            "unexpected error: {err}"
+        );
+        let id = mgr
+            .list_tasks()
+            .await
+            .into_iter()
+            .next()
+            .expect("failed checkpoint task must remain in queue")
+            .id;
+        {
+            let q = mgr.queue.read().await;
+            let entry = q.entries.get(&id).expect("failed checkpoint entry");
+            assert_eq!(entry.snapshot.status, TaskStatus::Failed);
+            assert!(entry.published_main.is_some());
+            assert!(!q.owners.contains_key(&entry.frozen.owners_key));
+        }
+        assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.state.main_publish_count.load(Ordering::SeqCst), 0);
+
+        let (enq_snap, retried) = tokio::join!(
+            mgr.enqueue(req.clone()),
+            mgr.resume_or_retry_task(&id)
+        );
+        if enq_snap.id == id {
+            assert_eq!(enq_snap.status, TaskStatus::Queued);
+            assert_eq!(enq_snap.stage_label, "等待继续导出");
+            assert!(
+                !retried,
+                "when enqueue reused the checkpoint entry, retry must be rejected"
+            );
+        } else {
+            assert!(
+                retried,
+                "when retry acquired the checkpoint entry, it must return true"
+            );
+            assert_ne!(enq_snap.id, id);
+            assert_eq!(enq_snap.status, TaskStatus::Failed);
+            assert_eq!(enq_snap.error.as_deref(), Some(DUPLICATE_TASK_MSG));
+        }
+
+        let done = wait_for_status(&mgr, &id, |s| s == TaskStatus::Completed).await;
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.state.main_publish_count.load(Ordering::SeqCst), 1);
+        assert!(platform
+            .state
+            .pending_uris
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+        assert_eq!(
+            platform
+                .state
+                .existing_uris
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+        assert!(wait_persisted_entries_empty(&qpath).await.is_empty());
+        assert!(load_persisted_queue(&qpath).unwrap().is_empty());
+        mgr.queue.read().await.assert_invariants();
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requeue_checkpoint_reuse_respects_dedup_off_clear_finished_and_distinct_quality_mode(
+    ) {
+        // Case A: repo dedup disabled; re-enqueue still reuses failed export checkpoint,
+        // then a fresh enqueue after completion creates a new task normally.
+        {
+            let dir = mk_temp_dir("requeue_checkpoint_case_a");
+            let payload = Arc::new(synth_bytes(24_576, 204));
+            let (srv, srv_handle) =
+                spawn_simple_data_server(payload.clone(), Some("\"requeue-a\""), 0).await;
+            let url = format!("{srv}/v.mp4");
+            let platform = Arc::new(MockPlatform {
+                state: MockPlatformState {
+                    two_phase_enabled: true,
+                    return_none_once_after_publish: Arc::new(AtomicBool::new(true)),
+                    ..MockPlatformState::default()
+                },
+            });
+            let hooks = TestHooks {
+                resolve_override: Some(direct_resolve_for(url.clone())),
+                ..TestHooks::default()
+            };
+            let (mgr, cfg_arc) =
+                make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+            {
+                let mut c = cfg_arc.write().await;
+                c.auto_number_when_exists = true;
+                c.use_repo = false;
+                c.save_to_repo = false;
+                c.name_format = "RequeueCaseA".into();
+                c.max_fail_retry = 0;
+            }
+            let clip = sample_clip("BV1RequeueCaseA", 804, "RequeueCaseA", &url);
+            let req = sample_req(clip, 80, DownloadMode::All);
+            let err = mgr
+                .download_and_wait(req.clone())
+                .await
+                .expect_err("first attempt must fail after publish");
+            assert!(
+                err.to_string().contains("待发布文件校验暂时失败"),
+                "unexpected error: {err}"
+            );
+            let id = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .next()
+                .expect("failed checkpoint task must remain in queue")
+                .id;
+            assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 1);
+            assert_eq!(platform.state.main_publish_count.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                platform
+                    .state
+                    .existing_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
+                1
+            );
+
+            let second = mgr.enqueue(req.clone()).await;
+            assert_eq!(
+                second.id, id,
+                "A: re-enqueue with dedup disabled must reuse export checkpoint"
+            );
+            let done = wait_for_status(&mgr, &id, |s| s == TaskStatus::Completed).await;
+            assert_eq!(done.status, TaskStatus::Completed);
+            assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 1);
+            assert!(platform
+                .state
+                .pending_uris
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty());
+            assert_eq!(
+                platform
+                    .state
+                    .existing_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
+                1
+            );
+
+            let third = mgr.enqueue(req.clone()).await;
+            assert_ne!(
+                third.id, id,
+                "A: completed task must not be reused as a failed checkpoint"
+            );
+            assert_eq!(third.status, TaskStatus::Queued);
+            let third_done =
+                wait_for_status(&mgr, &third.id, |s| s == TaskStatus::Completed).await;
+            assert_eq!(third_done.status, TaskStatus::Completed);
+            assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 2);
+            assert_eq!(platform.state.main_publish_count.load(Ordering::SeqCst), 2);
+            mgr.queue.read().await.assert_invariants();
+
+            srv_handle.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Case B: a different qn/mode must create a distinct task and never hijack
+        // the failed QN 80 All checkpoint.
+        {
+            let dir = mk_temp_dir("requeue_checkpoint_case_b");
+            let payload = Arc::new(synth_bytes(24_576, 205));
+            let (srv, srv_handle) =
+                spawn_simple_data_server(payload.clone(), Some("\"requeue-b\""), 0).await;
+            let url = format!("{srv}/v.mp4");
+            let platform = Arc::new(MockPlatform {
+                state: MockPlatformState {
+                    two_phase_enabled: true,
+                    fail_finalize_once_before_publish: Arc::new(AtomicBool::new(true)),
+                    ..MockPlatformState::default()
+                },
+            });
+            let hooks = TestHooks {
+                resolve_override: Some(direct_resolve_for(url.clone())),
+                ..TestHooks::default()
+            };
+            let (mgr, cfg_arc) =
+                make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+            {
+                let mut c = cfg_arc.write().await;
+                c.auto_number_when_exists = true;
+                c.name_format = "RequeueCaseB".into();
+                c.max_fail_retry = 0;
+            }
+            let clip = sample_clip("BV1RequeueCaseB", 805, "RequeueCaseB", &url);
+            let base_req = sample_req(clip.clone(), 80, DownloadMode::All);
+            let err = mgr
+                .download_and_wait(base_req.clone())
+                .await
+                .expect_err("first attempt must fail before publish");
+            assert!(
+                err.to_string()
+                    .contains("simulated MediaStore update failure"),
+                "unexpected error: {err}"
+            );
+            let failed_id = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .next()
+                .expect("failed checkpoint task must remain in queue")
+                .id;
+
+            let other_qn = sample_req(clip.clone(), 64, DownloadMode::All);
+            let other_qn_snap = mgr.enqueue(other_qn).await;
+            assert_ne!(
+                other_qn_snap.id, failed_id,
+                "B: different qn must create a distinct task id"
+            );
+            let other_qn_done = wait_for_status(&mgr, &other_qn_snap.id, |s| {
+                s == TaskStatus::Completed
+            })
+            .await;
+            assert_eq!(other_qn_done.status, TaskStatus::Completed);
+
+            let video_only = sample_req(clip.clone(), 80, DownloadMode::VideoOnly);
+            let video_only_snap = mgr.enqueue(video_only).await;
+            assert_ne!(
+                video_only_snap.id, failed_id,
+                "B: different mode must create a distinct task id"
+            );
+            let video_only_done = wait_for_status(&mgr, &video_only_snap.id, |s| {
+                s == TaskStatus::Completed
+            })
+            .await;
+            assert_eq!(video_only_done.status, TaskStatus::Completed);
+
+            {
+                let q = mgr.queue.read().await;
+                q.assert_invariants();
+                let old = q
+                    .entries
+                    .get(&failed_id)
+                    .expect("QN 80 All checkpoint must remain intact");
+                assert_eq!(old.snapshot.status, TaskStatus::Failed);
+                assert!(old
+                    .published_main
+                    .as_ref()
+                    .is_some_and(|cp| !cp.finalized));
+                assert_ne!(
+                    q.entries
+                        .get(&other_qn_snap.id)
+                        .expect("other qn entry")
+                        .frozen
+                        .owners_key,
+                    old.frozen.owners_key
+                );
+                assert_ne!(
+                    q.entries
+                        .get(&video_only_snap.id)
+                        .expect("video-only entry")
+                        .frozen
+                        .owners_key,
+                    old.frozen.owners_key
+                );
+            }
+
+            srv_handle.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Case C: clear_finished discards the pending URI and removes the checkpoint,
+        // so a subsequent enqueue creates a brand-new task and completes cleanly.
+        {
+            let dir = mk_temp_dir("requeue_checkpoint_case_c");
+            let payload = Arc::new(synth_bytes(24_576, 206));
+            let (srv, srv_handle) =
+                spawn_simple_data_server(payload.clone(), Some("\"requeue-c\""), 0).await;
+            let url = format!("{srv}/v.mp4");
+            let qpath = dir.join("queue.json");
+            let platform = Arc::new(MockPlatform {
+                state: MockPlatformState {
+                    two_phase_enabled: true,
+                    fail_finalize_once_before_publish: Arc::new(AtomicBool::new(true)),
+                    ..MockPlatformState::default()
+                },
+            });
+            let hooks = TestHooks {
+                resolve_override: Some(direct_resolve_for(url.clone())),
+                ..TestHooks::default()
+            };
+            let (mgr, cfg_arc) =
+                make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+            {
+                let mut c = cfg_arc.write().await;
+                c.auto_number_when_exists = true;
+                c.name_format = "RequeueCaseC".into();
+                c.max_fail_retry = 0;
+            }
+            assert_eq!(mgr.enable_persistence(qpath.clone()).await.unwrap(), 0);
+            let clip = sample_clip("BV1RequeueCaseC", 806, "RequeueCaseC", &url);
+            let req = sample_req(clip, 80, DownloadMode::All);
+            let err = mgr
+                .download_and_wait(req.clone())
+                .await
+                .expect_err("first attempt must fail before publish");
+            assert!(
+                err.to_string()
+                    .contains("simulated MediaStore update failure"),
+                "unexpected error: {err}"
+            );
+            let old_id = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .next()
+                .expect("failed checkpoint task must remain in queue")
+                .id;
+            assert_eq!(
+                platform
+                    .state
+                    .pending_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
+                1
+            );
+
+            mgr.clear_finished().await;
+            assert_eq!(platform.state.discard_count.load(Ordering::SeqCst), 1);
+            assert!(platform
+                .state
+                .pending_uris
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty());
+            assert!(load_persisted_queue(&qpath).unwrap().is_empty());
+            {
+                let q = mgr.queue.read().await;
+                q.assert_invariants();
+                assert!(q.entries.is_empty());
+            }
+
+            let second = mgr.enqueue(req.clone()).await;
+            assert_ne!(
+                second.id, old_id,
+                "C: cleared checkpoint must not be reused"
+            );
+            assert_eq!(second.status, TaskStatus::Queued);
+            let done = wait_for_status(&mgr, &second.id, |s| s == TaskStatus::Completed).await;
+            assert_eq!(done.status, TaskStatus::Completed);
+            assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 2);
+            assert_eq!(platform.state.main_publish_count.load(Ordering::SeqCst), 1);
+            assert!(platform
+                .state
+                .pending_uris
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty());
+            assert_eq!(
+                platform
+                    .state
+                    .existing_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
+                1
+            );
+            assert!(wait_persisted_entries_empty(&qpath).await.is_empty());
+            assert!(load_persisted_queue(&qpath).unwrap().is_empty());
+            mgr.queue.read().await.assert_invariants();
+
+            srv_handle.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Case D: a normal failure without a published_main checkpoint must not be reused.
+        {
+            let dir = mk_temp_dir("requeue_checkpoint_case_d");
+            let url = "http://127.0.0.1:1/x".to_string();
+            let platform = Arc::new(MockPlatform::default());
+            let hooks = TestHooks {
+                resolve_override: Some(direct_resolve_for(url.clone())),
+                ..TestHooks::default()
+            };
+            let (mgr, cfg_arc) =
+                make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+            {
+                let mut c = cfg_arc.write().await;
+                c.auto_number_when_exists = true;
+                c.name_format = "RequeueCaseD".into();
+                c.max_fail_retry = 0;
+            }
+            let clip = sample_clip("BV1RequeueCaseD", 807, "RequeueCaseD", &url);
+            let req = sample_req(clip, 80, DownloadMode::All);
+            let _ = mgr
+                .download_and_wait(req.clone())
+                .await
+                .expect_err("first attempt must fail before prepare");
+            let old_id = mgr
+                .list_tasks()
+                .await
+                .into_iter()
+                .next()
+                .expect("failed task must remain in queue")
+                .id;
+            {
+                let q = mgr.queue.read().await;
+                let old = q.entries.get(&old_id).expect("failed entry");
+                assert_eq!(old.snapshot.status, TaskStatus::Failed);
+                assert!(old.published_main.is_none());
+            }
+            assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 0);
+
+            let second = mgr.enqueue(req.clone()).await;
+            assert_ne!(
+                second.id, old_id,
+                "D: failed entry without published_main must not be reused"
+            );
+            assert_eq!(second.status, TaskStatus::Queued);
+            let second_failed =
+                wait_for_status(&mgr, &second.id, |s| s == TaskStatus::Failed).await;
+            assert_eq!(second_failed.status, TaskStatus::Failed);
+            {
+                let q = mgr.queue.read().await;
+                q.assert_invariants();
+                assert_eq!(q.entries.len(), 2);
+                assert!(q
+                    .entries
+                    .get(&old_id)
+                    .is_some_and(|e| e.published_main.is_none()));
+                assert!(q
+                    .entries
+                    .get(&second.id)
+                    .is_some_and(|e| e.published_main.is_none()));
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
