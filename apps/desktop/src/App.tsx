@@ -218,12 +218,14 @@ export default function App() {
         >
           <div hidden={tab !== "parse"}>
             <MobileParse
-              key={user?.uid ?? "guest"}
               defaultQn={config?.defaultQn ?? 80}
               defaultMode={config?.downloadMode ?? "all"}
               user={user}
+              sessionReady={session.ready}
               incomingShare={incomingShare}
-              onIncomingShareHandled={() => setIncomingShare(null)}
+              onIncomingShareHandled={(handledId) =>
+                setIncomingShare((prev) => (prev?.id === handledId ? null : prev))
+              }
               onOpenLogin={() => setShowLogin(true)}
               onTasksEnqueued={() => {
                 setTab("queue");

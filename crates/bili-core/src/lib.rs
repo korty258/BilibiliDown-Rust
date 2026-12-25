@@ -130,6 +130,20 @@ impl BiliEngine {
         self.downloads.download_and_wait(req).await
     }
 
+    pub async fn run_exclusive_save_root_cleanup<F, T>(
+        &self,
+        save_root: &Path,
+        clean_fn: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(&Path) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.downloads
+            .run_exclusive_save_root_cleanup(save_root, clean_fn)
+            .await
+    }
+
     pub async fn list_tasks(&self) -> Vec<DownloadTaskSnapshot> {
         self.downloads.list_tasks().await
     }

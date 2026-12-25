@@ -104,6 +104,8 @@ pub struct DownloadManager {
     platform: Arc<dyn DownloadPlatform>,
     limiter: Arc<DynamicConcurrency>,
     queue: Arc<RwLock<QueueState>>,
+    save_root_locks:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::RwLock<()>>>>>,
     persistence: Arc<tokio::sync::RwLock<Option<Arc<QueuePersistence>>>>,
     events_tx: broadcast::Sender<DownloadTaskSnapshot>,
     #[cfg(test)]
@@ -161,11 +163,23 @@ impl DownloadManager {
             platform,
             limiter: DynamicConcurrency::new(max_concurrent),
             queue: Arc::new(RwLock::new(QueueState::new())),
+            save_root_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             persistence: Arc::new(tokio::sync::RwLock::new(None)),
             events_tx,
             #[cfg(test)]
             test_hooks: TestHooks::default(),
         }
+    }
+
+    fn save_root_lock(&self, save_root: &Path) -> Arc<tokio::sync::RwLock<()>> {
+        let key = canonical_root_id(save_root);
+        let mut map = self
+            .save_root_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
+            .clone()
     }
 
     /// Enable persistent queue storage at `path` and restore previously persisted
@@ -506,6 +520,40 @@ impl DownloadManager {
         finish_result(snap)
     }
 
+    /// Execute a blocking cache cleanup closure for `save_root` under an exclusive per-root lock.
+    /// Re-checks active/paused/draining tasks for `save_root` AFTER acquiring the exclusive lock
+    /// so concurrent `enqueue` / `resume_or_retry` cannot race with `.bili-work` deletion.
+    pub async fn run_exclusive_save_root_cleanup<F, T>(
+        &self,
+        save_root: &Path,
+        clean_fn: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(&Path) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let target_root_id = canonical_root_id(save_root);
+        let root_lock = self.save_root_lock(save_root);
+        let _root_guard = root_lock.write().await;
+        {
+            let q = self.queue.read().await;
+            let has_blocking_entry = q.entries.values().any(|entry| {
+                canonical_root_id(&entry.frozen.save_root) == target_root_id
+                    && (entry.phase != TaskPhase::Settled
+                        || entry.snapshot.status == TaskStatus::Paused)
+            });
+            if has_blocking_entry {
+                return Err(BiliError::Other(
+                    "当前有进行中或已暂停的下载任务，请先完成或取消后再清理缓存".into(),
+                ));
+            }
+        }
+        let root_owned = save_root.to_path_buf();
+        tokio::task::spawn_blocking(move || clean_fn(&root_owned))
+            .await
+            .map_err(|e| BiliError::Other(format!("清理下载缓存任务异常: {e}")))
+    }
+
     /// Low-level direct URL download helper sharing the EXACT same workspace locking,
     /// versioned manifest checkpointing, strict HTTP validation, and non-overwriting commit logic.
     /// Refuses to silently rename or overwrite `dst`.
@@ -654,6 +702,8 @@ impl DownloadManager {
 
         let cfg = self.config.read().await.clone();
         let frozen = FrozenRequestParams::from_request(&req, &cfg);
+        let root_lock = self.save_root_lock(&frozen.save_root);
+        let root_guard = root_lock.read().await;
         let id = Uuid::new_v4().to_string();
         let display_title = if req.clip.title == req.clip.av_title || req.clip.title.is_empty() {
             req.clip.av_title.clone()
@@ -816,6 +866,7 @@ impl DownloadManager {
                     )
                     .await;
             });
+            drop(root_guard);
             let _ = persisted_rx.await;
         }
 
@@ -1020,6 +1071,15 @@ impl DownloadManager {
         task_id: &str,
         expected_gen: Option<Generation>,
     ) -> bool {
+        let save_root = {
+            let q = self.queue.read().await;
+            let Some(entry) = q.entries.get(task_id) else {
+                return false;
+            };
+            entry.frozen.save_root.clone()
+        };
+        let root_lock = self.save_root_lock(&save_root);
+        let root_guard = root_lock.read().await;
         let spawn_args = {
             let mut q = self.queue.write().await;
             let Some(entry) = q.entries.get(task_id) else {
@@ -1105,6 +1165,7 @@ impl DownloadManager {
                 )
                 .await;
         });
+        drop(root_guard);
         let _ = persisted_rx.await;
         true
     }
@@ -10350,6 +10411,504 @@ fn main() {
             "entry with a different cid must not be skipped for VideoOnly"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn collect_workspace_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    // `owner.lock` may be exclusively OS-locked while a task is active;
+                    // record it with whatever bytes are readable (often none) so existence
+                    // checks and before/after snapshots still cover the lock file.
+                    let bytes = std::fs::read(&path).unwrap_or_default();
+                    out.insert(path, bytes);
+                }
+            }
+        }
+        out
+    }
+
+    fn has_workspace_file(
+        files: &BTreeMap<PathBuf, Vec<u8>>,
+        pred: impl Fn(&Path) -> bool,
+    ) -> bool {
+        files.keys().any(|p| pred(p.as_path()))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cache_cleanup_blocks_concurrent_enqueue_until_done_preserving_lock_and_segments() {
+        let dir = mk_temp_dir("cache_cleanup_enqueue");
+        let payload = Arc::new(synth_bytes(32_768, 121));
+        let (srv, srv_handle) =
+            spawn_simple_data_server(payload.clone(), Some("\"cache-a\""), 0).await;
+        let url = format!("{srv}/v.mp4");
+
+        let (entered_assembly_tx, mut entered_assembly_rx) = watch::channel(false);
+        let (release_assembly_tx, release_assembly_rx) = watch::channel(false);
+        let hooks = TestHooks {
+            resolve_override: Some(Arc::new(move |_c, _q, _f, _m| {
+                let u = url.clone();
+                Box::pin(async move {
+                    Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Direct {
+                        urls: vec![u],
+                        extension: ".mp4".into(),
+                        real_qn: 80,
+                    }))
+                })
+            })),
+            during_assembly: Some(Arc::new(move || {
+                let etx = entered_assembly_tx.clone();
+                let mut rrx = release_assembly_rx.clone();
+                Box::pin(async move {
+                    let _ = etx.send(true);
+                    let _ = rrx.wait_for(|&v| v).await;
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) = make_manager(&dir, 2, hooks).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.multi_thread_count = 2;
+            c.multi_thread_min_file_size_mb = 0;
+        }
+        let save_root = {
+            let c = cfg_arc.read().await;
+            PathBuf::from(&c.save_path)
+        };
+
+        let orphan = save_root.join(".bili-work").join("orphan.part");
+        std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        std::fs::write(&orphan, b"OLD-ORPHAN-DATA").unwrap();
+
+        let (cleanup_entered_tx, cleanup_entered_rx) =
+            tokio::sync::oneshot::channel::<()>();
+        let (cleanup_unblock_tx, cleanup_unblock_rx) =
+            tokio::sync::oneshot::channel::<()>();
+        let mgr_clean = mgr.clone();
+        let save_root_clean = save_root.clone();
+        let cleanup_task = tokio::spawn(async move {
+            mgr_clean
+                .run_exclusive_save_root_cleanup(&save_root_clean, move |root| {
+                    let _ = cleanup_entered_tx.send(());
+                    let _ = cleanup_unblock_rx.blocking_recv();
+                    let _ = std::fs::remove_dir_all(root.join(".bili-work"));
+                    "cleaned"
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), cleanup_entered_rx)
+            .await
+            .expect("cleanup must enter clean_fn")
+            .expect("cleanup signal must arrive");
+
+        let mgr_enq = mgr.clone();
+        let req = sample_req(
+            sample_clip(
+                "BV1CacheA",
+                101,
+                "CacheCleanupEnqueue",
+                "http://127.0.0.1:1/x",
+            ),
+            80,
+            DownloadMode::All,
+        );
+        let enq_task = tokio::spawn(async move { mgr_enq.enqueue(req).await });
+
+        // Enqueue must be blocked on the exclusive root lock before touching QueueState.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !enq_task.is_finished(),
+            "enqueue must wait for cache cleanup to release the root lock"
+        );
+        assert!(
+            mgr.list_tasks().await.is_empty(),
+            "enqueue must not enter QueueState while cleanup holds the root lock"
+        );
+        assert!(orphan.exists(), "cleanup is still blocked inside clean_fn");
+
+        let _ = cleanup_unblock_tx.send(());
+        let cleanup_res = tokio::time::timeout(Duration::from_secs(5), cleanup_task)
+            .await
+            .expect("cleanup must finish")
+            .expect("cleanup task must not panic")
+            .expect("cleanup must succeed");
+        assert_eq!(cleanup_res, "cleaned");
+        assert!(!orphan.exists(), "cleanup must delete the old .bili-work");
+
+        let task = tokio::time::timeout(Duration::from_secs(5), enq_task)
+            .await
+            .expect("enqueue must proceed after cleanup releases the lock")
+            .expect("enqueue task must not panic");
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            entered_assembly_rx.wait_for(|&v| v),
+        )
+        .await
+        .expect("download must reach assembly")
+        .expect("watch sender alive");
+        let work_files = collect_workspace_files(&save_root.join(".bili-work"));
+        assert!(
+            has_workspace_file(&work_files, |p| {
+                p.file_name().and_then(|n| n.to_str()) == Some("owner.lock")
+            }),
+            "active task must hold owner.lock under .bili-work: {:?}",
+            work_files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            has_workspace_file(&work_files, |p| {
+                p.extension().is_some_and(|e| e == "part")
+            }),
+            "active task must create segment .part files under .bili-work: {:?}",
+            work_files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !orphan.exists(),
+            "old orphan file must stay deleted while new task is active"
+        );
+
+        let _ = release_assembly_tx.send(true);
+        let done = wait_for_status(&mgr, &task.id, |s| s == TaskStatus::Completed).await;
+        let out_path = done.output_path.expect("completed output path");
+        assert_eq!(
+            std::fs::read(&out_path).unwrap().as_slice(),
+            payload.as_slice()
+        );
+        mgr.queue.read().await.assert_invariants();
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cache_cleanup_rejects_when_active_or_paused_task_exists_and_preserves_workspace() {
+        let dir = mk_temp_dir("cache_cleanup_reject_paused");
+        let payload = Arc::new(synth_bytes(65_536, 122));
+        let (srv, srv_handle) =
+            spawn_simple_data_server(payload.clone(), Some("\"cache-b\""), 5).await;
+        let url = format!("{srv}/v.mp4");
+        let hooks = TestHooks {
+            resolve_override: Some(Arc::new(move |_c, _q, _f, _m| {
+                let u = url.clone();
+                Box::pin(async move {
+                    Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Direct {
+                        urls: vec![u],
+                        extension: ".mp4".into(),
+                        real_qn: 80,
+                    }))
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) = make_manager(&dir, 2, hooks).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.multi_thread_count = 2;
+            c.multi_thread_min_file_size_mb = 0;
+        }
+        let save_root = {
+            let c = cfg_arc.read().await;
+            PathBuf::from(&c.save_path)
+        };
+
+        let task = mgr
+            .enqueue(sample_req(
+                sample_clip(
+                    "BV1CacheB",
+                    102,
+                    "CacheCleanupPaused",
+                    "http://127.0.0.1:1/x",
+                ),
+                80,
+                DownloadMode::All,
+            ))
+            .await;
+
+        let work_root = save_root.join(".bili-work");
+        let mut saw_part = false;
+        for _ in 0..400 {
+            let files = collect_workspace_files(&work_root);
+            if has_workspace_file(&files, |p| {
+                p.extension().is_some_and(|e| e == "part")
+            }) {
+                saw_part = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(saw_part, "expected an active .part segment before pause");
+        assert!(mgr.pause_task(&task.id).await, "pause must succeed");
+        let paused = wait_for_status(&mgr, &task.id, |s| s == TaskStatus::Paused).await;
+        assert_eq!(paused.status, TaskStatus::Paused);
+
+        let before = collect_workspace_files(&work_root);
+        assert!(
+            has_workspace_file(&before, |p| {
+                p.file_name().and_then(|n| n.to_str()) == Some("owner.lock")
+            }),
+            "paused workspace must keep owner.lock"
+        );
+        assert!(
+            has_workspace_file(&before, |p| {
+                p.file_name().and_then(|n| n.to_str()) == Some("manifest.json")
+            }),
+            "paused workspace must keep manifest.json"
+        );
+        assert!(
+            has_workspace_file(&before, |p| {
+                p.extension().is_some_and(|e| e == "part")
+            }),
+            "paused workspace must keep .part segments"
+        );
+
+        let clean_called = Arc::new(AtomicBool::new(false));
+        let clean_called_flag = clean_called.clone();
+        let res = mgr
+            .run_exclusive_save_root_cleanup(&save_root, move |_root| {
+                clean_called_flag.store(true, Ordering::SeqCst);
+                true
+            })
+            .await;
+        assert!(res.is_err(), "cleanup must reject paused task");
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("当前有进行中或已暂停的下载任务"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !clean_called.load(Ordering::SeqCst),
+            "clean_fn must never execute when rejected"
+        );
+        let after = collect_workspace_files(&work_root);
+        assert_eq!(
+            after, before,
+            "rejected cleanup must preserve owner.lock, manifest and segment files"
+        );
+
+        assert!(mgr.resume_or_retry_task(&task.id).await);
+        let done = wait_for_status(&mgr, &task.id, |s| s == TaskStatus::Completed).await;
+        let out_path = done.output_path.expect("completed output path");
+        assert_eq!(
+            std::fs::read(&out_path).unwrap().as_slice(),
+            payload.as_slice()
+        );
+        mgr.queue.read().await.assert_invariants();
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cache_cleanup_blocks_concurrent_resume_until_done_preserving_workspace() {
+        let dir = mk_temp_dir("cache_cleanup_resume");
+        let payload = Arc::new(synth_bytes(32_768, 123));
+        let (srv, srv_handle) =
+            spawn_simple_data_server(payload.clone(), Some("\"cache-c\""), 0).await;
+        let url = format!("{srv}/v.mp4");
+
+        let (entered_assembly_tx, mut entered_assembly_rx) = watch::channel(false);
+        let (release_assembly_tx, release_assembly_rx) = watch::channel(false);
+        let hooks = TestHooks {
+            resolve_override: Some(Arc::new(move |_c, _q, _f, _m| {
+                let u = url.clone();
+                Box::pin(async move {
+                    Ok(ResolvedMediaWithMeta::plain(ResolvedMedia::Direct {
+                        urls: vec![u],
+                        extension: ".mp4".into(),
+                        real_qn: 80,
+                    }))
+                })
+            })),
+            during_assembly: Some(Arc::new(move || {
+                let etx = entered_assembly_tx.clone();
+                let mut rrx = release_assembly_rx.clone();
+                Box::pin(async move {
+                    let _ = etx.send(true);
+                    let _ = rrx.wait_for(|&v| v).await;
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let (mgr, cfg_arc) = make_manager(&dir, 2, hooks).await;
+        {
+            let mut c = cfg_arc.write().await;
+            c.multi_thread_count = 2;
+            c.multi_thread_min_file_size_mb = 0;
+        }
+        let base_cfg = cfg_arc.read().await.clone();
+        let save_root = PathBuf::from(&base_cfg.save_path);
+
+        let req = sample_req(
+            sample_clip(
+                "BV1CacheC",
+                103,
+                "CacheCleanupResume",
+                "http://127.0.0.1:1/x",
+            ),
+            80,
+            DownloadMode::All,
+        );
+        let frozen = FrozenRequestParams::from_request(&req, &base_cfg);
+        let task_id = "cache-cleanup-resume-task".to_string();
+        let failed_snap = DownloadTaskSnapshot {
+            id: task_id.clone(),
+            av_id: "BV1CacheC".into(),
+            cid: 103,
+            page: 1,
+            title: "CacheCleanupResume".into(),
+            requested_qn: 80,
+            real_qn: 80,
+            mode: DownloadMode::All,
+            status: TaskStatus::Failed,
+            stage_label: "下载失败".into(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            speed_bytes_per_sec: 0,
+            progress: 0.0,
+            output_path: None,
+            content_uri: None,
+            notice: None,
+            error: Some("simulated previous failure".into()),
+        };
+        let entry = TaskEntry {
+            snapshot: failed_snap.clone(),
+            request: req,
+            frozen,
+            generation: 1,
+            phase: TaskPhase::Settled,
+            control: ActiveControl::new_settled(failed_snap),
+            workspace: None,
+            owner_key: None,
+            has_executor: false,
+            published_main: None,
+        };
+        {
+            let mut q = mgr.queue.write().await;
+            q.order.push(task_id.clone());
+            q.entries.insert(task_id.clone(), entry);
+            q.assert_invariants();
+        }
+
+        // Stale Failed workspace from the previous attempt.
+        let stale_ws = save_root
+            .join(".bili-work")
+            .join("v1")
+            .join("stale_req")
+            .join("stale_ws");
+        std::fs::create_dir_all(&stale_ws).unwrap();
+        std::fs::write(
+            save_root
+                .join(".bili-work")
+                .join("v1")
+                .join("stale_req")
+                .join("owner.lock"),
+            b"",
+        )
+        .unwrap();
+        std::fs::write(stale_ws.join("manifest.json"), b"{}").unwrap();
+        std::fs::write(stale_ws.join("seg-0000.part"), b"STALE-SEGMENT").unwrap();
+
+        let (cleanup_entered_tx, cleanup_entered_rx) =
+            tokio::sync::oneshot::channel::<()>();
+        let (cleanup_unblock_tx, cleanup_unblock_rx) =
+            tokio::sync::oneshot::channel::<()>();
+        let mgr_clean = mgr.clone();
+        let save_root_clean = save_root.clone();
+        let cleanup_task = tokio::spawn(async move {
+            mgr_clean
+                .run_exclusive_save_root_cleanup(&save_root_clean, move |root| {
+                    let _ = cleanup_entered_tx.send(());
+                    let _ = cleanup_unblock_rx.blocking_recv();
+                    let _ = std::fs::remove_dir_all(root.join(".bili-work"));
+                    !root.join(".bili-work").exists()
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), cleanup_entered_rx)
+            .await
+            .expect("cleanup must enter clean_fn")
+            .expect("cleanup signal must arrive");
+
+        let mgr_resume = mgr.clone();
+        let resume_task_id = task_id.clone();
+        let resume_task = tokio::spawn(async move {
+            mgr_resume.resume_or_retry_task(&resume_task_id).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !resume_task.is_finished(),
+            "resume must wait for cache cleanup to release the exclusive lock"
+        );
+        {
+            let tasks = mgr.list_tasks().await;
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(
+                tasks[0].status,
+                TaskStatus::Failed,
+                "resume must not transition the task before cleanup releases the lock"
+            );
+            let q = mgr.queue.read().await;
+            let e = q.entries.get(&task_id).expect("entry exists");
+            assert_eq!(e.phase, TaskPhase::Settled);
+        }
+
+        let _ = cleanup_unblock_tx.send(());
+        let cleanup_res = tokio::time::timeout(Duration::from_secs(5), cleanup_task)
+            .await
+            .expect("cleanup must finish")
+            .expect("cleanup task must not panic")
+            .expect("cleanup must succeed");
+        assert!(cleanup_res, "stale cached workspace must be removed");
+
+        let resumed = tokio::time::timeout(Duration::from_secs(5), resume_task)
+            .await
+            .expect("resume must proceed after cleanup releases the lock")
+            .expect("resume task must not panic");
+        assert!(resumed, "resume_or_retry_task must succeed");
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            entered_assembly_rx.wait_for(|&v| v),
+        )
+        .await
+        .expect("retried download must reach assembly")
+        .expect("watch sender alive");
+        let work_files = collect_workspace_files(&save_root.join(".bili-work"));
+        assert!(
+            has_workspace_file(&work_files, |p| {
+                p.file_name().and_then(|n| n.to_str()) == Some("owner.lock")
+            }),
+            "retried task must hold owner.lock under .bili-work: {:?}",
+            work_files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            has_workspace_file(&work_files, |p| {
+                p.extension().is_some_and(|e| e == "part")
+            }),
+            "retried task must create segment .part files under .bili-work: {:?}",
+            work_files.keys().collect::<Vec<_>>()
+        );
+
+        let _ = release_assembly_tx.send(true);
+        let done = wait_for_status(&mgr, &task_id, |s| s == TaskStatus::Completed).await;
+        let out_path = done.output_path.expect("completed output path");
+        assert_eq!(
+            std::fs::read(&out_path).unwrap().as_slice(),
+            payload.as_slice()
+        );
+        mgr.queue.read().await.assert_invariants();
+
+        srv_handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,8 @@ interface Props {
   onOpenLogin: () => void;
   onTasksEnqueued: () => void;
   incomingShare?: { id: number; text: string } | null;
-  onIncomingShareHandled?: () => void;
+  onIncomingShareHandled?: (id: number) => void;
+  sessionReady?: boolean;
 }
 
 function LaunchArt() {
@@ -72,7 +73,13 @@ export function MobileParse(props: Props) {
   const [notice, setNotice] = useState("");
   const revision = useRef(0);
   const handledIdRef = useRef<number | null>(null);
+  const settledUidRef = useRef<number | null | undefined>(undefined);
+  const queryRef = useRef(query);
+  const resultRef = useRef(result);
   const input = useRef<HTMLTextAreaElement>(null);
+  const sessionReady = props.sessionReady ?? true;
+  queryRef.current = query;
+  resultRef.current = result;
   function edit(value: string) {
     ++revision.current;
     setError("");
@@ -129,13 +136,41 @@ export function MobileParse(props: Props) {
   useEffect(() => {
     const incoming = props.incomingShare;
     if (!incoming || handledIdRef.current === incoming.id) return;
-    handledIdRef.current = incoming.id;
     const target = parseTarget(incoming.text);
-    props.onIncomingShareHandled?.();
-    if (!target) return;
+    if (!target) {
+      handledIdRef.current = incoming.id;
+      props.onIncomingShareHandled?.(incoming.id);
+      return;
+    }
+    if (!sessionReady) {
+      setQuery(target);
+      setError("");
+      setNotice("已收到系统分享，正在恢复登录状态…");
+      return;
+    }
+    handledIdRef.current = incoming.id;
+    props.onIncomingShareHandled?.(incoming.id);
     setNotice("已收到系统分享，正在解析…");
     void parse(target, 1, true);
-  }, [props.incomingShare?.id]);
+  }, [props.incomingShare?.id, props.incomingShare?.text, sessionReady]);
+
+  useEffect(() => {
+    if (!sessionReady) return;
+    const uid = props.user?.uid ?? null;
+    if (settledUidRef.current === undefined) {
+      settledUidRef.current = uid;
+      return;
+    }
+    if (settledUidRef.current === uid) return;
+    settledUidRef.current = uid;
+    // Skip while a system share is pending or was just handled in this commit;
+    // its parse already runs under the updated account state.
+    if (props.incomingShare) return;
+    const currentResult = resultRef.current;
+    const currentQuery = queryRef.current.trim();
+    if (!currentResult || !currentQuery) return;
+    void parse(currentQuery, currentResult.page, true);
+  }, [sessionReady, props.user?.uid, props.incomingShare?.id]);
 
   return <div className={result ? "mp mp-compact" : "mp"}>
     {!result && <div className="mp-intro">

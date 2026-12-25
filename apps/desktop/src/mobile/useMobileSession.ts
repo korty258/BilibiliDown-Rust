@@ -6,6 +6,7 @@ export function useMobileSession(enabled: boolean, setUser: (user: UserInfo | nu
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [canClear, setCanClear] = useState(false);
+  const [ready, setReady] = useState(!enabled);
   const revision = useRef(0);
   const lastCheck = useRef(0);
 
@@ -15,6 +16,7 @@ export function useMobileSession(enabled: boolean, setUser: (user: UserInfo | nu
     setMessage("");
     setCanClear(false);
     setBusy(false);
+    setReady(true);
     setUser(user);
   }, [setUser]);
 
@@ -38,7 +40,10 @@ export function useMobileSession(enabled: boolean, setUser: (user: UserInfo | nu
         reason === "SESSION_STORAGE" ? "无法读取加密凭据，请重试或清除本机登录信息。" :
         "暂时无法验证登录状态，请检查网络后重试。");
     } finally {
-      if (id === revision.current) setBusy(false);
+      if (id === revision.current) {
+        setBusy(false);
+        setReady(true);
+      }
     }
   }, [setUser]);
 
@@ -71,9 +76,12 @@ export function useMobileSession(enabled: boolean, setUser: (user: UserInfo | nu
       setMessage("未能完全清除本机登录信息，请重试。");
       setCanClear(true);
     } finally {
-      if (id === revision.current) setBusy(false);
+      if (id === revision.current) {
+        setBusy(false);
+        setReady(true);
+      }
     }
   };
 
-  return { check, signedIn, logout, message, busy, canClear };
+  return { check, signedIn, logout, message, busy, canClear, ready };
 }

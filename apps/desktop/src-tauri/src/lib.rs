@@ -537,16 +537,11 @@ async fn get_storage_summary(state: State<'_, AppState>) -> Result<StorageSummar
 
 #[tauri::command]
 async fn clear_download_cache(state: State<'_, AppState>) -> Result<CacheCleanResult, String> {
-    let tasks = state.engine.list_tasks().await;
-    if tasks
-        .iter()
-        .any(|task| is_active_or_paused_status(task.status))
-    {
-        return Err("当前有进行中或已暂停的下载任务，请先完成或取消后再清理缓存".to_string());
-    }
     let cfg = state.engine.get_config().await;
     let save_root = PathBuf::from(&cfg.save_path);
-    tokio::task::spawn_blocking(move || clean_download_cache(&save_root))
+    state
+        .engine
+        .run_exclusive_save_root_cleanup(&save_root, |root| clean_download_cache(root))
         .await
         .map_err(err_str)
 }
