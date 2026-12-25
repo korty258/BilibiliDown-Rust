@@ -27,6 +27,9 @@ pub struct DownloadHistoryEntry {
     pub downloaded_at_ms: i64,
 }
 
+/// Maximum number of persisted entries retained in `history.json`.
+pub const MAX_HISTORY_ENTRIES: usize = 2000;
+
 /// Persistent JSON download history store (`config/history.json`), newest entries first.
 /// Uses atomic writes, lock-poison recovery, and corrupt-file backup so history is never silently wiped.
 pub struct DownloadHistory {
@@ -156,11 +159,14 @@ impl DownloadHistory {
         };
 
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert(0, entry.clone());
-        if guard.len() > 2000 {
-            guard.truncate(2000);
+        let mut next = guard.clone();
+        next.insert(0, entry.clone());
+        if next.len() > MAX_HISTORY_ENTRIES {
+            next.truncate(MAX_HISTORY_ENTRIES);
         }
-        self.save_locked(&guard)?;
+        self.save_locked(&next)?;
+        // Only mutate in-memory state after persistence succeeds.
+        *guard = next;
         Ok(entry)
     }
 
@@ -188,15 +194,17 @@ impl DownloadHistory {
         let Some(pos) = guard.iter().position(|e| e.id == id) else {
             return Ok(None);
         };
-        let removed = guard.remove(pos);
-        self.save_locked(&guard)?;
+        let mut next = guard.clone();
+        let removed = next.remove(pos);
+        self.save_locked(&next)?;
+        *guard = next;
         Ok(Some(removed))
     }
 
     pub fn clear(&self) -> Result<()> {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        self.save_locked(&[])?;
         guard.clear();
-        self.save_locked(&guard)?;
         Ok(())
     }
 

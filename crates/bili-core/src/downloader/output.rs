@@ -1,6 +1,6 @@
 use crate::error::{BiliError, Result};
 use crate::model::{DownloadFormat, DownloadMode, DownloadRequest};
-use crate::naming::candidate_output_path;
+use crate::naming::{try_candidate_output_path, validate_extension};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -94,10 +94,9 @@ pub(crate) fn canonical_root_id(path: &Path) -> String {
                 .unwrap_or_else(|_| path.to_path_buf())
         }
     });
-    let s = resolved
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .replace('\\', "/");
+    let raw = resolved.to_string_lossy();
+    let stripped = crate::ffmpeg::strip_windows_verbatim_prefix(&raw);
+    let s = stripped.replace('\\', "/");
     let trimmed = s.trim_end_matches('/');
     #[cfg(target_os = "windows")]
     {
@@ -422,13 +421,7 @@ pub(crate) struct StagingFile {
 impl StagingFile {
     pub(crate) fn create_exclusive(final_parent: &Path, extension_with_dot: &str) -> Result<Self> {
         ensure_dir_exists(final_parent)?;
-        let ext = if extension_with_dot.starts_with('.') {
-            extension_with_dot.to_string()
-        } else if extension_with_dot.is_empty() {
-            String::new()
-        } else {
-            format!(".{extension_with_dot}")
-        };
+        let ext = validate_extension(extension_with_dot)?;
 
         for _ in 0..16 {
             let run_id = Uuid::new_v4().simple();
@@ -445,6 +438,17 @@ impl StagingFile {
             }
         }
         Err(BiliError::Other("无法创建独占暂存文件".into()))
+    }
+
+    pub(crate) async fn create_exclusive_async(
+        final_parent: PathBuf,
+        extension_with_dot: String,
+    ) -> Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            Self::create_exclusive(&final_parent, &extension_with_dot)
+        })
+        .await
+        .map_err(|e| BiliError::Other(format!("创建暂存文件任务异常: {e}")))?
     }
 
     /// Disarm automatic cleanup (called once hard-link commit succeeded).
@@ -516,8 +520,14 @@ impl CommitError {
 
 /// Atomically install `staging_path` at `candidate` WITHOUT overwriting an existing file.
 ///
-/// Uses `std::fs::hard_link` (atomic fail-if-exists on NTFS, ext4, APFS), then removes
-/// the staging link. NEVER falls back to an overwriting `rename` or delete-then-rename.
+/// Primary path uses `std::fs::hard_link` (atomic fail-if-exists on NTFS, ext4, APFS), then removes
+/// the staging link. When the filesystem reports that hard links are unsupported (e.g. exFAT,
+/// FAT32, some NAS mounts), falls back to platform-native atomic no-overwrite rename:
+/// - Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`
+/// - Linux: `renameat2(..., RENAME_NOREPLACE)`
+/// - macOS: `renamex_np(..., RENAME_EXCL)`
+///
+/// NEVER falls back to an overwriting `rename` or delete-then-rename.
 pub(crate) fn install_file_no_overwrite(
     staging_path: &Path,
     candidate: &Path,
@@ -553,12 +563,186 @@ pub(crate) fn install_file_no_overwrite(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(CommitError::TargetExists(candidate.to_path_buf()))
         }
+        Err(e) if should_fallback_no_overwrite_rename(&e) => {
+            rename_no_overwrite_platform(staging_path, candidate, &e)
+        }
         Err(e) => Err(CommitError::UnsupportedOrIo(format!(
             "无覆盖原子提交失败（{} -> {}）: {e}。当前文件系统可能不支持硬链接提交，已保留原有文件。",
             staging_path.display(),
             candidate.display()
         ))),
     }
+}
+
+fn should_fallback_no_overwrite_rename(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    if let Some(code) = err.raw_os_error() {
+        #[cfg(target_os = "windows")]
+        {
+            // ERROR_INVALID_FUNCTION(1), ERROR_NOT_SUPPORTED(50), ERROR_INVALID_PARAMETER(87), ERROR_NOT_SAME_DEVICE(17)
+            if matches!(code, 1 | 17 | 50 | 87) {
+                return true;
+            }
+        }
+        #[cfg(unix)]
+        {
+            // EPERM(1), ENOENT excluded, EXDEV(18), EINVAL(22), EMLINK(31), ENOTSUP/EOPNOTSUPP(95/102/45)
+            if matches!(code, 1 | 18 | 22 | 31 | 45 | 95 | 102) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn rename_no_overwrite_platform(
+    staging_path: &Path,
+    candidate: &Path,
+    orig_err: &std::io::Error,
+) -> std::result::Result<(), CommitError> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    // Intentionally omit MOVEFILE_REPLACE_EXISTING (0x1) and MOVEFILE_COPY_ALLOWED (0x2).
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    const ERROR_FILE_EXISTS: i32 = 80;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+
+    let src: Vec<u16> = staging_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst: Vec<u16> = candidate
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        let io_err = std::io::Error::last_os_error();
+        if io_err.kind() == std::io::ErrorKind::AlreadyExists
+            || matches!(
+                io_err.raw_os_error(),
+                Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)
+            )
+        {
+            Err(CommitError::TargetExists(candidate.to_path_buf()))
+        } else {
+            Err(CommitError::UnsupportedOrIo(format!(
+                "无覆盖原子提交失败（hard_link: {orig_err}; MoveFileExW: {io_err}），已保留原有文件。"
+            )))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn rename_no_overwrite_platform(
+    staging_path: &Path,
+    candidate: &Path,
+    orig_err: &std::io::Error,
+) -> std::result::Result<(), CommitError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn renameat2(
+            olddirfd: i32,
+            oldpath: *const std::ffi::c_char,
+            newdirfd: i32,
+            newpath: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
+    }
+    const AT_FDCWD: i32 = -100;
+    const RENAME_NOREPLACE: u32 = 1;
+
+    let src = CString::new(staging_path.as_os_str().as_bytes())
+        .map_err(|_| CommitError::UnsupportedOrIo("暂存路径包含非法 NUL 字节".into()))?;
+    let dst = CString::new(candidate.as_os_str().as_bytes())
+        .map_err(|_| CommitError::UnsupportedOrIo("目标路径包含非法 NUL 字节".into()))?;
+    let rc = unsafe {
+        renameat2(
+            AT_FDCWD,
+            src.as_ptr(),
+            AT_FDCWD,
+            dst.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let io_err = std::io::Error::last_os_error();
+        if io_err.kind() == std::io::ErrorKind::AlreadyExists || io_err.raw_os_error() == Some(17) {
+            Err(CommitError::TargetExists(candidate.to_path_buf()))
+        } else {
+            Err(CommitError::UnsupportedOrIo(format!(
+                "无覆盖原子提交失败（hard_link: {orig_err}; renameat2: {io_err}），已保留原有文件。"
+            )))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn rename_no_overwrite_platform(
+    staging_path: &Path,
+    candidate: &Path,
+    orig_err: &std::io::Error,
+) -> std::result::Result<(), CommitError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn renamex_np(
+            from: *const std::ffi::c_char,
+            to: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
+    }
+    const RENAME_EXCL: u32 = 0x0000_0004;
+
+    let src = CString::new(staging_path.as_os_str().as_bytes())
+        .map_err(|_| CommitError::UnsupportedOrIo("暂存路径包含非法 NUL 字节".into()))?;
+    let dst = CString::new(candidate.as_os_str().as_bytes())
+        .map_err(|_| CommitError::UnsupportedOrIo("目标路径包含非法 NUL 字节".into()))?;
+    let rc = unsafe { renamex_np(src.as_ptr(), dst.as_ptr(), RENAME_EXCL) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let io_err = std::io::Error::last_os_error();
+        if io_err.kind() == std::io::ErrorKind::AlreadyExists || io_err.raw_os_error() == Some(17) {
+            Err(CommitError::TargetExists(candidate.to_path_buf()))
+        } else {
+            Err(CommitError::UnsupportedOrIo(format!(
+                "无覆盖原子提交失败（hard_link: {orig_err}; renamex_np: {io_err}），已保留原有文件。"
+            )))
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+pub(crate) fn rename_no_overwrite_platform(
+    staging_path: &Path,
+    candidate: &Path,
+    orig_err: &std::io::Error,
+) -> std::result::Result<(), CommitError> {
+    Err(CommitError::UnsupportedOrIo(format!(
+        "无覆盖原子提交失败（{} -> {}）: {orig_err}。当前平台不支持无覆盖重命名回退，已保留原有文件。",
+        staging_path.display(),
+        candidate.display()
+    )))
 }
 
 /// Commit a completed staging file to an exact path with NO auto-numbering and NO overwrite.
@@ -578,6 +762,7 @@ pub(crate) fn commit_exact_no_overwrite_path(
 }
 
 /// Commit a completed staging file to an exact path with NO auto-numbering and NO overwrite.
+#[allow(dead_code)]
 pub(crate) fn commit_exact_no_overwrite(
     staging: &mut StagingFile,
     dst: &Path,
@@ -633,10 +818,11 @@ pub(crate) fn commit_with_candidates_path(
     auto_number: bool,
     #[cfg(test)] inject_install_err: Option<&str>,
 ) -> Result<PathBuf> {
+    let ext = validate_extension(extension_with_dot)?;
     let max_attempts = if auto_number { 105 } else { 1 };
     let mut last_conflict = None;
     for attempt in 0..max_attempts {
-        let candidate = candidate_output_path(base, stem, extension_with_dot, attempt);
+        let candidate = try_candidate_output_path(base, stem, &ext, attempt)?;
         match install_file_no_overwrite(
             staging_path,
             &candidate,

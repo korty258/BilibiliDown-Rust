@@ -45,6 +45,19 @@ pub async fn parse_cv(client: &BiliClient, cv_id: &str) -> Result<VideoInfo> {
     parse_initial_state_pictures(client, &url, &format!("cv{cv_id}"), "CVPictureParser").await
 }
 
+fn extract_initial_state_json(html: &str, page_url: &str) -> Result<Value> {
+    let marker = "window.__INITIAL_STATE__=";
+    let start = html.find(marker).ok_or_else(|| {
+        BiliError::Other(format!("Could not locate __INITIAL_STATE__ on {page_url}"))
+    })? + marker.len();
+    let rest = html[start..].trim_start();
+    let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+    stream
+        .next()
+        .transpose()?
+        .ok_or_else(|| BiliError::Other("Could not parse __INITIAL_STATE__ JSON object".into()))
+}
+
 async fn parse_initial_state_pictures(
     client: &BiliClient,
     page_url: &str,
@@ -54,16 +67,7 @@ async fn parse_initial_state_pictures(
     let html = client
         .get_text(page_url, "https://www.bilibili.com/")
         .await?;
-    let marker = "window.__INITIAL_STATE__=";
-    let start = html.find(marker).ok_or_else(|| {
-        BiliError::Other(format!("Could not locate __INITIAL_STATE__ on {page_url}"))
-    })? + marker.len();
-    let rest = &html[start..];
-    let end = rest
-        .find(";(function()")
-        .or_else(|| rest.find(";</script>"))
-        .ok_or_else(|| BiliError::Other("Could not parse __INITIAL_STATE__ boundary".into()))?;
-    let state: Value = serde_json::from_str(&rest[..end])?;
+    let state = extract_initial_state_json(&html, page_url)?;
 
     // Handle opus redirecting to cv article
     if let Some(cvid) = state

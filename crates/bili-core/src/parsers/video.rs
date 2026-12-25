@@ -223,15 +223,27 @@ pub async fn fetch_accept_qualities(
     cid: u64,
 ) -> Result<Vec<QualityOption>> {
     let referer = format!("https://www.bilibili.com/video/{bv_id}");
-    let try_look = if client.has_login_cookie().await {
-        ""
-    } else {
-        "&try_look=1"
-    };
-    let url = format!(
-        "https://api.bilibili.com/x/player/playurl?cid={cid}&bvid={bv_id}&qn=127&type=&otype=json&fnver=0&fnval=4048&fourk=1{try_look}"
-    );
-    let json = client.get_json(&url, &referer).await?;
+    let mut params = vec![
+        ("cid".into(), cid.to_string()),
+        ("bvid".into(), bv_id.to_string()),
+        ("qn".into(), "127".into()),
+        ("type".into(), String::new()),
+        ("otype".into(), "json".into()),
+        ("fnver".into(), "0".into()),
+        ("fnval".into(), "4048".into()),
+        ("fourk".into(), "1".into()),
+    ];
+    if !client.has_login_cookie().await {
+        params.push(("try_look".into(), "1".into()));
+    }
+    let json = client
+        .get_wbi_json(
+            "https://api.bilibili.com/x/player/wbi/playurl",
+            &params,
+            true,
+            &referer,
+        )
+        .await?;
     let data = if json.get("code").and_then(Value::as_i64) == Some(0) {
         json.get("data").cloned()
     } else {
@@ -327,18 +339,26 @@ pub async fn resolve_subtitle(client: &BiliClient, bv_id: &str, cid: u64) -> Res
         .get("subtitle_url")
         .and_then(Value::as_str)
         .ok_or_else(|| BiliError::NoSubtitle("Empty subtitle_url".into()))?;
-    let lang = chosen
-        .get("lan")
-        .and_then(Value::as_str)
-        .unwrap_or("zh-CN")
-        .to_string();
-    let url = if raw_url.starts_with("//") {
-        format!("https:{raw_url}")
-    } else {
-        raw_url.to_string()
-    };
+    let raw_lang = chosen.get("lan").and_then(Value::as_str).unwrap_or("zh-CN");
+    let lang = sanitize_subtitle_lang(raw_lang);
+    let url = normalize_cover_url(raw_url);
 
     Ok(ResolvedMedia::Subtitle { url, lang })
+}
+
+/// Strictly whitelist subtitle language tags to `[A-Za-z0-9_-]` (max 32 chars); fallback to `"und"`.
+pub fn sanitize_subtitle_lang(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 32
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        trimmed.to_string()
+    } else {
+        "und".to_string()
+    }
 }
 
 pub async fn resolve_video_stream(
@@ -515,79 +535,54 @@ pub(crate) fn parse_playurl_payload_with_meta_and_policy(
                         .preferred_video_codecs
                         .clone()
                         .unwrap_or_else(|| cfg.video_codec_priority.clone());
-                    let use_legacy_selection = policy.preferred_video_codecs.is_none()
-                        && policy.disallowed_video_codecs.is_empty();
-
-                    let selected = if use_legacy_selection {
-                        let mut matching: Vec<&Value> = videos
+                    let allowed: Vec<&Value> = videos
+                        .iter()
+                        .filter(|v| !is_video_codec_disallowed(v, &policy.disallowed_video_codecs))
+                        .collect();
+                    if allowed.is_empty() {
+                        return Err(BiliError::Other(format!(
+                            "No compatible video codec available for {bv_id} cid={cid}: all DASH video streams use disallowed codecs {:?}",
+                            policy.disallowed_video_codecs
+                        )));
+                    }
+                    // Never silently upgrade above the user's requested quality ceiling (both Desktop & Android).
+                    let ceiling_qn = if qn > 0 { qn } else { u32::MAX };
+                    if real_qn > ceiling_qn {
+                        real_qn = ceiling_qn;
+                    }
+                    let mut matching: Vec<&Value> = allowed
+                        .iter()
+                        .copied()
+                        .filter(|v| v.get("id").and_then(Value::as_u64) == Some(real_qn as u64))
+                        .collect();
+                    if matching.is_empty() {
+                        // Current quality is missing or only has disallowed codecs:
+                        // downgrade to the highest compatible quality at or below the ceiling.
+                        let best_qn = allowed
                             .iter()
-                            .filter(|v| v.get("id").and_then(Value::as_u64) == Some(real_qn as u64))
-                            .collect();
-                        if matching.is_empty() {
-                            matching.push(&videos[0]);
-                            real_qn = videos[0]
-                                .get("id")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(real_qn as u64)
-                                as u32;
-                        }
-                        select_by_codec(&matching, &preferred_codecs)
-                    } else {
-                        let allowed: Vec<&Value> = videos
-                            .iter()
-                            .filter(|v| {
-                                !is_video_codec_disallowed(v, &policy.disallowed_video_codecs)
-                            })
-                            .collect();
-                        if allowed.is_empty() {
-                            return Err(BiliError::Other(format!(
-                                "No compatible video codec available for {bv_id} cid={cid}: all DASH video streams use disallowed codecs {:?}",
-                                policy.disallowed_video_codecs
-                            )));
-                        }
-                        // Never silently upgrade above the user's requested quality ceiling.
-                        let ceiling_qn = if qn > 0 { qn } else { u32::MAX };
-                        if real_qn > ceiling_qn {
-                            real_qn = ceiling_qn;
-                        }
-                        let mut matching: Vec<&Value> = allowed
+                            .filter_map(|v| v.get("id").and_then(Value::as_u64).map(|id| id as u32))
+                            .filter(|id| *id <= ceiling_qn)
+                            .max()
+                            .ok_or_else(|| {
+                                let best_higher = allowed
+                                    .iter()
+                                    .filter_map(|v| {
+                                        v.get("id").and_then(Value::as_u64).map(|id| id as u32)
+                                    })
+                                    .max()
+                                    .unwrap_or(real_qn);
+                                BiliError::Other(format!(
+                                    "所选画质 ({qn}) 及以下暂无兼容编码流，可用更高画质为 {best_higher}，请手动调整清晰度后重试"
+                                ))
+                            })?;
+                        real_qn = best_qn;
+                        matching = allowed
                             .iter()
                             .copied()
-                            .filter(|v| v.get("id").and_then(Value::as_u64) == Some(real_qn as u64))
+                            .filter(|v| v.get("id").and_then(Value::as_u64) == Some(best_qn as u64))
                             .collect();
-                        if matching.is_empty() {
-                            // Current quality is missing or only has disallowed codecs:
-                            // downgrade to the highest compatible quality at or below the ceiling.
-                            let best_qn = allowed
-                                .iter()
-                                .filter_map(|v| {
-                                    v.get("id").and_then(Value::as_u64).map(|id| id as u32)
-                                })
-                                .filter(|id| *id <= ceiling_qn)
-                                .max()
-                                .ok_or_else(|| {
-                                    let best_higher = allowed
-                                        .iter()
-                                        .filter_map(|v| {
-                                            v.get("id").and_then(Value::as_u64).map(|id| id as u32)
-                                        })
-                                        .max()
-                                        .unwrap_or(real_qn);
-                                    BiliError::Other(format!(
-                                        "所选画质 ({qn}) 及以下暂无兼容编码流，可用更高画质为 {best_higher}，请手动调整清晰度后重试"
-                                    ))
-                                })?;
-                            real_qn = best_qn;
-                            matching = allowed
-                                .iter()
-                                .copied()
-                                .filter(|v| {
-                                    v.get("id").and_then(Value::as_u64) == Some(best_qn as u64)
-                                })
-                                .collect();
-                        }
-                        select_by_codec(&matching, &preferred_codecs)
-                    };
+                    }
+                    let selected = select_by_codec(&matching, &preferred_codecs);
                     video_urls = extract_stream_urls(selected);
                     video_meta = extract_track_meta(selected);
                 }

@@ -9,6 +9,19 @@ use uuid::Uuid;
 
 const FFMPEG_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const FFMPEG_PROCESS_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MAX_STDERR_TAIL_BYTES: usize = 64 * 1024;
+
+/// Strip Windows verbatim prefix safely, converting `\\?\UNC\server\share` to `\\server\share`
+/// and `\\?\C:\path` to `C:\path`.
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
 
 struct RemoveOnDrop(PathBuf);
 
@@ -18,56 +31,54 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-/// Resolve a configured FFmpeg path by checking:
-/// 1. Direct path if it exists on disk.
-/// 2. Ancestor directories of current working directory.
-/// 3. Executable directory (including bundled `resources/ffmpeg.exe`).
-/// 4. Falls back to the configured string (e.g. `"ffmpeg"` on `PATH`).
+/// Resolve a configured FFmpeg path by checking (in strict order):
+/// 1. Explicit absolute path if it exists as a file on disk.
+/// 2. Bundled binary alongside `current_exe()` (including `resources/` and `release/`).
+/// 3. Falls back to the configured bare command name (e.g. `"ffmpeg"`) for `PATH` lookup.
+///
+/// Never scans arbitrary CWD parent directories to avoid untrusted binary hijacking.
 pub fn resolve_ffmpeg_path(configured: &str) -> PathBuf {
     let trimmed = configured.trim();
-    let candidate = Path::new(trimmed);
-    if !trimmed.is_empty() && candidate.exists() {
-        return candidate.to_path_buf();
+    if !trimmed.is_empty() {
+        let candidate = Path::new(trimmed);
+        if candidate.is_absolute() && candidate.is_file() {
+            return candidate.to_path_buf();
+        }
     }
 
-    let relative_names: Vec<&str> =
+    let relative_names: &[&str] =
         if trimmed.is_empty() || trimmed == "ffmpeg" || trimmed == "ffmpeg.exe" {
-            vec![
+            &[
+                "ffmpeg.exe",
+                "ffmpeg",
                 "resources/ffmpeg.exe",
+                "resources/ffmpeg",
+                "release/ffmpeg.exe",
+                "release/ffmpeg",
+            ]
+        } else {
+            &[
+                "resources/ffmpeg.exe",
+                "resources/ffmpeg",
                 "release/ffmpeg.exe",
                 "release/ffmpeg",
                 "ffmpeg.exe",
                 "ffmpeg",
             ]
-        } else {
-            vec![
-                trimmed,
-                "resources/ffmpeg.exe",
-                "release/ffmpeg.exe",
-                "release/ffmpeg",
-                "ffmpeg.exe",
-            ]
         };
-
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors().take(7) {
-            for rel in &relative_names {
-                let p = ancestor.join(rel);
-                if p.is_file() {
-                    return p;
-                }
-            }
-        }
-    }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            for ancestor in exe_dir.ancestors().take(5) {
-                for rel in &relative_names {
-                    let p = ancestor.join(rel);
-                    if p.is_file() {
-                        return p;
-                    }
+            if !trimmed.is_empty() && !Path::new(trimmed).is_absolute() {
+                let direct = exe_dir.join(trimmed);
+                if direct.is_file() {
+                    return direct;
+                }
+            }
+            for rel in relative_names {
+                let p = exe_dir.join(rel);
+                if p.is_file() {
+                    return p;
                 }
             }
         }
@@ -152,9 +163,28 @@ where
 
     let stderr_task = child.stderr.take().map(|mut err_pipe| {
         tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = err_pipe.read_to_end(&mut buf).await;
-            buf
+            // Drain stderr completely so FFmpeg never blocks on a full pipe,
+            // while retaining only the trailing 64 KiB in memory.
+            let mut tail: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match err_pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if n >= MAX_STDERR_TAIL_BYTES {
+                            tail.clear();
+                            tail.extend_from_slice(&chunk[n - MAX_STDERR_TAIL_BYTES..n]);
+                        } else {
+                            let overflow = (tail.len() + n).saturating_sub(MAX_STDERR_TAIL_BYTES);
+                            if overflow > 0 {
+                                tail.drain(..overflow);
+                            }
+                            tail.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+            tail
         })
     });
 
@@ -184,22 +214,27 @@ where
         }
     };
 
-    let mut child = reap_guard.child.take().expect("child present");
-    let stderr_task = reap_guard.stderr_task.take();
-
+    // Keep `child` INSIDE `reap_guard` until BOTH `kill().await` and `wait().await` complete
+    // so dropping/cancelling this future mid-reap still guarantees cleanup before releasing `on_drop_guard`.
     let result = match outcome {
         Outcome::Cancelled(err) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if let Some(t) = stderr_task {
+            if let Some(child) = reap_guard.child.as_mut() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            reap_guard.child = None;
+            if let Some(t) = reap_guard.stderr_task.take() {
                 let _ = t.await;
             }
             Err(err)
         }
         Outcome::TimedOut => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if let Some(t) = stderr_task {
+            if let Some(child) = reap_guard.child.as_mut() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            reap_guard.child = None;
+            if let Some(t) = reap_guard.stderr_task.take() {
                 let _ = t.await;
             }
             Err(BiliError::Ffmpeg(format!(
@@ -208,13 +243,14 @@ where
             )))
         }
         Outcome::Exited(status_res) => {
+            reap_guard.child = None;
             let status = status_res.map_err(|e| {
                 BiliError::Ffmpeg(format!(
                     "Failed waiting for FFmpeg '{}': {e}",
                     resolved.display()
                 ))
             })?;
-            let stderr_bytes = match stderr_task {
+            let stderr_bytes = match reap_guard.stderr_task.take() {
                 Some(t) => t.await.unwrap_or_default(),
                 None => Vec::new(),
             };
@@ -443,9 +479,8 @@ where
     let mut list_content = String::new();
     for seg in segments {
         let abs = std::fs::canonicalize(seg).unwrap_or_else(|_| seg.clone());
-        let normalized = abs
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
+        let raw = abs.to_string_lossy();
+        let normalized = strip_windows_verbatim_prefix(&raw)
             .replace('\\', "/")
             .replace('\'', "'\\''");
         list_content.push_str(&format!("file '{normalized}'\n"));

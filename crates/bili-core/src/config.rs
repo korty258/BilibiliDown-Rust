@@ -1,5 +1,5 @@
 use crate::error::{BiliError, Result};
-use crate::fs_util::write_atomic;
+use crate::fs_util::write_atomic_private;
 use crate::model::{DownloadFormat, DownloadMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -190,11 +190,30 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.save_path.trim().is_empty() {
+            return Err(BiliError::Config("保存路径 save_path 不能为空".into()));
+        }
+        if self.max_concurrent_downloads < 1 {
+            return Err(BiliError::Config(
+                "最大并发下载数 max_concurrent_downloads 必须 >= 1".into(),
+            ));
+        }
+        if self.page_size < 1 {
+            return Err(BiliError::Config("分页大小 page_size 必须 >= 1".into()));
+        }
+        if !is_valid_audio_suffix(&self.suffix_for_audio_only) {
+            return Err(BiliError::Config(format!(
+                "无效的音频后缀 suffix_for_audio_only '{}': 必须匹配 ^\\.[A-Za-z0-9]{{1,8}}$",
+                self.suffix_for_audio_only
+            )));
+        }
         if let Some(ref proxy) = self.proxy_url {
             let trimmed = proxy.trim();
             if !trimmed.is_empty() {
-                reqwest::Proxy::all(trimmed)
-                    .map_err(|e| BiliError::Config(format!("无效的代理地址 '{trimmed}': {e}")))?;
+                reqwest::Proxy::all(trimmed).map_err(|e| {
+                    let safe = crate::client::sanitize_url_for_log(trimmed);
+                    BiliError::Config(format!("无效的代理地址 '{safe}': {e}"))
+                })?;
             }
         }
         Ok(())
@@ -203,7 +222,7 @@ impl AppConfig {
     pub fn save(&self) -> Result<()> {
         self.validate()?;
         let content = serde_json::to_string_pretty(self)?;
-        write_atomic(&self.config_file_path(), content.as_bytes())
+        write_atomic_private(&self.config_file_path(), content.as_bytes())
     }
 
     /// Parse legacy Java key=value `app.config` properties and apply supported keys.
@@ -306,6 +325,13 @@ impl AppConfig {
             }
         }
     }
+}
+
+fn is_valid_audio_suffix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (2..=9).contains(&bytes.len())
+        && bytes[0] == b'.'
+        && bytes[1..].iter().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// Convert common Java SimpleDateFormat tokens to chrono `strftime` format.

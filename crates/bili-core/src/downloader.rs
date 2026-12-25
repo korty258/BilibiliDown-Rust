@@ -5,8 +5,8 @@ mod resume;
 pub use queue::TaskSignal;
 
 use self::output::{
-    canonical_root_id, commit_exact_no_overwrite, compute_direct_request_digest,
-    verify_staging_non_empty, StagingFile, WorkspaceLease, DUPLICATE_TASK_MSG,
+    canonical_root_id, compute_direct_request_digest, verify_staging_non_empty, StagingFile,
+    WorkspaceLease, DUPLICATE_TASK_MSG,
 };
 use self::queue::{
     load_persisted_queue, save_persisted_queue, ActiveControl, ConcurrencyPermit,
@@ -30,7 +30,8 @@ use crate::model::{
     QualityRequirement, ResolvedMedia, TaskStatus, VideoQuality,
 };
 use crate::naming::{format_clip_name, resolve_base_and_stem, resolve_output_path};
-use crate::notifier::send_webhook;
+use crate::notifier::{build_webhook_client, send_webhook};
+use crate::parsers::video::sanitize_subtitle_lang;
 use crate::parsers::{resolve_media_with_meta_and_policy, ResolvedMediaWithMeta};
 use crate::platform::{
     DesktopPlatform, DownloadPlatform, MuxKind, PublishRequest, PublishedOutput,
@@ -41,12 +42,12 @@ use futures_util::StreamExt;
 use reqwest::header::{ACCEPT_ENCODING, IF_RANGE, RANGE};
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 use uuid::Uuid;
 
@@ -54,6 +55,49 @@ const SUB_CHUNK_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB bounded sub-chunks (Akama
 const MAX_SUB_CHUNK_ATTEMPTS: u32 = 3;
 const ASSEMBLY_BUF_SIZE: usize = 64 * 1024;
 const QUEUE_PROGRESS_FLUSH_INTERVAL_MS: u64 = 2000;
+const MAX_DANMAKU_COMPRESSED_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const MAX_DANMAKU_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB decompressed cap
+const MAX_COVER_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
+
+fn subtract_atomic_saturating(counter: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(delta);
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+async fn read_response_bytes_limited(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(BiliError::Other(format!(
+                "{label} 响应过大 ({cl} > {max_bytes} 字节)，已中止"
+            )));
+        }
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        if out.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(BiliError::Other(format!(
+                "{label} 响应体超过上限 ({max_bytes} 字节)，已中止"
+            )));
+        }
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
 
 #[cfg(test)]
 type BoxedUnitHook =
@@ -609,6 +653,8 @@ impl DownloadManager {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
         tokio::fs::create_dir_all(&save_root).await?;
+        // Hold shared save_root_lock for the entire transfer + commit so cache cleanup cannot race.
+        let _root_guard = self.save_root_lock(&save_root).read_owned().await;
         let exact_name = dst
             .file_name()
             .and_then(|s| s.to_str())
@@ -688,7 +734,7 @@ impl DownloadManager {
         verify_staging_non_empty(&assembled_path)?;
 
         // Copy verified assembled bytes into an exclusive staging file in target dir, then commit atomically.
-        let mut staging = StagingFile::create_exclusive(&save_root, &ext)?;
+        let mut staging = StagingFile::create_exclusive_async(save_root.clone(), ext).await?;
         let copy_res = copy_file_cancellable(&assembled_path, &staging.path, signal).await;
         if let Err(e) = copy_res {
             staging.remove_now();
@@ -701,14 +747,23 @@ impl DownloadManager {
         }
         verify_staging_non_empty(&staging.path)?;
 
-        let commit_res = commit_exact_no_overwrite(
-            &mut staging,
-            dst,
-            #[cfg(test)]
-            self.test_hooks.inject_install_error.as_deref(),
-        );
+        let dst_owned = dst.to_path_buf();
+        let staging_path_commit = staging.path.clone();
+        #[cfg(test)]
+        let inject_install_err = self.test_hooks.inject_install_error.clone();
+        let commit_res = tokio::task::spawn_blocking(move || {
+            output::commit_exact_no_overwrite_path(
+                &staging_path_commit,
+                &dst_owned,
+                #[cfg(test)]
+                inject_install_err.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| BiliError::Other(format!("提交文件任务异常: {e}")))?;
         match commit_res {
             Ok(_) => {
+                staging.disarm();
                 if let Err(e) = lease.cleanup_owned_workspace_async().await {
                     tracing::warn!("Post-commit direct workspace cleanup failed: {e}");
                 }
@@ -1834,12 +1889,18 @@ impl DownloadManager {
                     .await;
                 return;
             }
-            let history_matches = self.history.read().await.find_matching(
-                &req.clip.av_id,
-                req.clip.page,
-                req.qn,
-                cfg.repo_definition_strict_mode,
-            );
+            let hist_guard = self.history.clone().read_owned().await;
+            let av_id_q = req.clip.av_id.clone();
+            let page_q = req.clip.page;
+            let qn_q = req.qn;
+            let strict_q = cfg.repo_definition_strict_mode;
+            let (history_matches, hist_at_capacity) = tokio::task::spawn_blocking(move || {
+                let matches = hist_guard.find_matching(&av_id_q, page_q, qn_q, strict_q);
+                let at_cap = hist_guard.count() >= crate::history::MAX_HISTORY_ENTRIES;
+                (matches, at_cap)
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), true));
             let mut any_file_still_exists = false;
             for entry in &history_matches {
                 if self
@@ -1851,8 +1912,11 @@ impl DownloadManager {
                     break;
                 }
             }
-            if !any_file_still_exists {
-                let _ = self.repo.read().await.remove_record(&record_key);
+            // Do not evict a repo dedup record simply because history.json hit its 2000-entry cap.
+            if !any_file_still_exists && !(history_matches.is_empty() && hist_at_capacity) {
+                let repo_guard = self.repo.clone().read_owned().await;
+                let rk = record_key.clone();
+                let _ = tokio::task::spawn_blocking(move || repo_guard.remove_record(&rk)).await;
             }
         }
 
@@ -1942,6 +2006,13 @@ impl DownloadManager {
                     return;
                 }
                 Err(e) => {
+                    // Once we entered TaskPhase::Committing, publish/finalize errors MUST NOT
+                    // re-enter the outer download retry loop (where a second `try_enter_committing`
+                    // would return false and mis-settle as Paused, swallowing the original error).
+                    if self.is_in_committing(&task_id, generation).await {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
                     // A04: Stop intent accepted during a failing attempt wins over Failed.
                     if let Err(stop_err) = signal.check() {
                         if matches!(stop_err, BiliError::Paused) {
@@ -2050,25 +2121,42 @@ impl DownloadManager {
         // Main file is ALREADY atomically committed! Never roll back or re-run main media.
         if cfg.save_to_repo {
             let done_record = DownloadRepo::make_record(&req.clip.av_id, real_qn, req.clip.page);
-            let _ = self.repo.read().await.insert_and_save(&done_record);
+            let repo_guard = self.repo.clone().read_owned().await;
+            let _ =
+                tokio::task::spawn_blocking(move || repo_guard.insert_and_save(&done_record)).await;
         }
         if cfg.thumb_up_after_download && req.clip.av_id.starts_with("BV") {
             let _ = self.client.like_video(&req.clip.av_id).await;
         }
         let out_str = output_path.clone();
-        let _ = self.history.read().await.record_full(
-            &req.clip.av_id,
-            req.clip.cid,
-            req.clip.page,
-            &req.clip.av_title,
-            &req.clip.title,
-            &req.clip.up_name,
-            real_qn,
-            &out_str,
-            file_size,
-            content_uri.clone(),
-            Some(frozen.effective_mode),
-        );
+        {
+            let hist_guard = self.history.clone().read_owned().await;
+            let av_id_h = req.clip.av_id.clone();
+            let cid_h = req.clip.cid;
+            let page_h = req.clip.page;
+            let av_title_h = req.clip.av_title.clone();
+            let title_h = req.clip.title.clone();
+            let up_name_h = req.clip.up_name.clone();
+            let out_h = out_str.clone();
+            let uri_h = content_uri.clone();
+            let mode_h = Some(frozen.effective_mode);
+            let _ = tokio::task::spawn_blocking(move || {
+                hist_guard.record_full(
+                    &av_id_h,
+                    cid_h,
+                    page_h,
+                    &av_title_h,
+                    &title_h,
+                    &up_name_h,
+                    real_qn,
+                    &out_h,
+                    file_size,
+                    uri_h,
+                    mode_h,
+                )
+            })
+            .await;
+        }
         #[cfg(test)]
         if let Some(ref counter) = self.test_hooks.side_effect_counter {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -2102,16 +2190,17 @@ impl DownloadManager {
 
         if cfg.push_enabled {
             if let Some(ref webhook) = cfg.push_webhook_url {
-                let http = self.client.http();
-                let url = webhook.clone();
-                let title = format!("BilibiliDown 下载完成: {}", req.clip.av_title);
-                let msg = format!(
-                    "分P: {}\n编号: {} (QN {})\n文件: {}",
-                    req.clip.title, req.clip.av_id, real_qn, out_str
-                );
-                tokio::spawn(async move {
-                    let _ = send_webhook(&http, &url, &title, &msg).await;
-                });
+                if let Ok(http) = build_webhook_client(cfg.proxy_url.as_deref()) {
+                    let url = webhook.clone();
+                    let title = format!("BilibiliDown 下载完成: {}", req.clip.av_title);
+                    let msg = format!(
+                        "分P: {}\n编号: {} (QN {})\n文件: {}",
+                        req.clip.title, req.clip.av_id, real_qn, out_str
+                    );
+                    tokio::spawn(async move {
+                        let _ = send_webhook(&http, &url, &title, &msg).await;
+                    });
+                }
             }
         }
     }
@@ -2686,11 +2775,13 @@ impl DownloadManager {
             }
 
             ResolvedMedia::Subtitle { url, lang } => {
+                let safe_lang = sanitize_subtitle_lang(&lang);
                 let rel = format_clip_name(&req.clip, 800, cfg);
-                let ext = format!(".{lang}.srt");
+                let ext = format!(".{safe_lang}.srt");
                 let (base, stem) = resolve_base_and_stem(&save_dir, &rel);
                 tokio::fs::create_dir_all(&base).await?;
-                let staging = StagingFile::create_exclusive(&base, &ext)?;
+                let staging =
+                    StagingFile::create_exclusive_async(base.clone(), ext.clone()).await?;
                 // R2-02: Separate cancellable network fetch from non-abortable local disk write.
                 let srt = signal.race(self.fetch_subtitle_srt(&url)).await??;
                 signal.check()?;
@@ -2703,11 +2794,15 @@ impl DownloadManager {
                 let rel = format_clip_name(&req.clip, 801, cfg);
                 let (base, stem) = resolve_base_and_stem(&save_dir, &rel);
                 tokio::fs::create_dir_all(&base).await?;
-                let staging = StagingFile::create_exclusive(&base, ".ass")?;
+                let staging =
+                    StagingFile::create_exclusive_async(base.clone(), ".ass".to_string()).await?;
                 // R2-02: Separate cancellable network fetch from non-abortable local disk write.
                 let xml = signal.race(self.fetch_danmaku_xml(&url)).await??;
                 signal.check()?;
-                write_danmaku_ass_file(&xml, &staging.path, 1920, 1080)?;
+                let sp = staging.path.clone();
+                tokio::task::spawn_blocking(move || write_danmaku_ass_file(&xml, &sp, 1920, 1080))
+                    .await
+                    .map_err(|e| BiliError::Other(format!("生成弹幕 ASS 任务异常: {e}")))??;
                 signal.check()?;
                 (staging, base, stem, ".ass".to_string(), 801)
             }
@@ -2946,8 +3041,14 @@ impl DownloadManager {
                     media: ResolvedMedia::Subtitle { url, lang },
                     ..
                 }) => {
-                    let ext = format!(".{lang}.srt");
-                    match StagingFile::create_exclusive(staging_base, &ext) {
+                    let safe_lang = sanitize_subtitle_lang(&lang);
+                    let ext = format!(".{safe_lang}.srt");
+                    match StagingFile::create_exclusive_async(
+                        staging_base.to_path_buf(),
+                        ext.clone(),
+                    )
+                    .await
+                    {
                         Ok(staging) => {
                             match self.download_subtitle_to_srt(&url, &staging.path).await {
                                 Ok(()) => {
@@ -3022,7 +3123,7 @@ impl DownloadManager {
     async fn fetch_subtitle_srt(&self, url: &str) -> Result<String> {
         let json_str = self
             .client
-            .get_text(url, "https://www.bilibili.com/")
+            .get_public_text(url, "https://www.bilibili.com/")
             .await?;
         subtitle_json_to_srt(&json_str)
     }
@@ -3030,68 +3131,85 @@ impl DownloadManager {
     async fn download_subtitle_to_srt(&self, url: &str, dst: &Path) -> Result<()> {
         let srt = self.fetch_subtitle_srt(url).await?;
         if let Some(parent) = dst.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
         }
         tokio::fs::write(dst, srt.as_bytes()).await?;
         Ok(())
     }
 
     async fn fetch_danmaku_xml(&self, url: &str) -> Result<String> {
-        let headers = self
-            .client
-            .build_api_headers("https://www.bilibili.com/")
-            .await;
+        let ua = self.client.config_snapshot().await.user_agent;
         // Bilibili's `dm/list.so` advertises `Content-Encoding: deflate` while returning a raw
         // RFC 1951 deflate stream (no zlib header), which fails reqwest's automatic zlib decoder.
-        // Use `media_http()` (auto-decompression disabled) and decode explicitly below.
+        // Use `media_http()` (auto-decompression disabled, NO cookies) with explicit timeout and size caps.
         let resp = self
             .client
             .media_http()
             .get(url)
-            .headers(headers)
+            .header(reqwest::header::USER_AGENT, ua)
+            .header(reqwest::header::REFERER, "https://www.bilibili.com/")
+            .timeout(Duration::from_secs(20))
             .send()
             .await?
             .error_for_status()?;
-        let bytes = resp.bytes().await?;
+        let bytes = read_response_bytes_limited(resp, MAX_DANMAKU_COMPRESSED_BYTES, "弹幕").await?;
 
-        let xml = if bytes.starts_with(b"<?xml") || bytes.starts_with(b"<i") {
-            String::from_utf8_lossy(&bytes).to_string()
-        } else {
-            let mut decoded = String::new();
-            if DeflateDecoder::new(&bytes[..])
-                .read_to_string(&mut decoded)
-                .is_ok()
-                && !decoded.is_empty()
-            {
-                decoded
-            } else {
-                let mut zlib_decoded = String::new();
-                if flate2::read::ZlibDecoder::new(&bytes[..])
-                    .read_to_string(&mut zlib_decoded)
-                    .is_ok()
-                    && !zlib_decoded.is_empty()
+        let xml = tokio::task::spawn_blocking(move || -> Result<String> {
+            fn try_decode_limited<R: Read>(mut reader: R) -> Option<String> {
+                let mut buf = Vec::new();
+                if (&mut reader)
+                    .take(MAX_DANMAKU_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .is_err()
+                    || buf.is_empty()
                 {
-                    zlib_decoded
-                } else {
-                    let mut gz_decoded = String::new();
-                    if flate2::read::GzDecoder::new(&bytes[..])
-                        .read_to_string(&mut gz_decoded)
-                        .is_ok()
-                        && !gz_decoded.is_empty()
-                    {
-                        gz_decoded
-                    } else {
-                        String::from_utf8_lossy(&bytes).to_string()
-                    }
+                    return None;
                 }
+                if buf.len() as u64 > MAX_DANMAKU_BYTES {
+                    return None;
+                }
+                Some(String::from_utf8_lossy(&buf).into_owned())
             }
-        };
+
+            if bytes.starts_with(b"<?xml") || bytes.starts_with(b"<i") {
+                if bytes.len() as u64 > MAX_DANMAKU_BYTES {
+                    return Err(BiliError::Other("弹幕 XML 超过大小上限".into()));
+                }
+                return Ok(String::from_utf8_lossy(&bytes).into_owned());
+            }
+
+            if let Some(decoded) = try_decode_limited(DeflateDecoder::new(&bytes[..])) {
+                return Ok(decoded);
+            }
+            if let Some(decoded) = try_decode_limited(flate2::read::ZlibDecoder::new(&bytes[..])) {
+                return Ok(decoded);
+            }
+            if let Some(decoded) = try_decode_limited(flate2::read::GzDecoder::new(&bytes[..])) {
+                return Ok(decoded);
+            }
+            // Reject decompression bombs rather than passing raw garbage through.
+            let mut probe = Vec::new();
+            let _ = DeflateDecoder::new(&bytes[..])
+                .take(MAX_DANMAKU_BYTES + 1)
+                .read_to_end(&mut probe);
+            if probe.len() as u64 > MAX_DANMAKU_BYTES {
+                return Err(BiliError::Other("弹幕解压后超过 64 MiB 安全上限".into()));
+            }
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .await
+        .map_err(|e| BiliError::Other(format!("弹幕解压任务异常: {e}")))??;
         Ok(xml)
     }
 
     async fn download_danmaku_to_ass(&self, url: &str, dst: &Path) -> Result<()> {
         let xml = self.fetch_danmaku_xml(url).await?;
-        write_danmaku_ass_file(&xml, dst, 1920, 1080)?;
+        let dst_owned = dst.to_path_buf();
+        tokio::task::spawn_blocking(move || write_danmaku_ass_file(&xml, &dst_owned, 1920, 1080))
+            .await
+            .map_err(|e| BiliError::Other(format!("写入弹幕 ASS 任务异常: {e}")))??;
         Ok(())
     }
 
@@ -3106,18 +3224,25 @@ impl DownloadManager {
             .media_http()
             .get(url)
             .headers(headers)
+            .timeout(Duration::from_secs(30))
             .send()
             .await?;
         validate_media_http_status(resp.status(), false)?;
         validate_content_encoding(resp.headers())?;
-        let _ = parse_content_length_strict(resp.headers())?;
-        let bytes = resp.bytes().await?;
+        if let Some(cl) = parse_content_length_strict(resp.headers())? {
+            if cl > MAX_COVER_BYTES as u64 {
+                return Err(BiliError::Other(format!(
+                    "封面/图片响应过大 ({cl} > {MAX_COVER_BYTES} 字节)，已中止"
+                )));
+            }
+        }
+        let bytes = read_response_bytes_limited(resp, MAX_COVER_BYTES, "封面/图片").await?;
         if bytes.is_empty() {
             return Err(BiliError::Other(
                 "Received empty media/image response".into(),
             ));
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     async fn download_raw_bytes_to_file(&self, url: &str, av_id: &str, dst: &Path) -> Result<()> {
@@ -3298,6 +3423,54 @@ impl DownloadManager {
             }
         }
 
+        // P1 #5: When Akamai/PCDN rejects the bytes=0-0 probe with 403, we do NOT have probe
+        // metadata yet. Check existing candidate workspaces for a valid `chunked_4m` manifest
+        // matching `identity` BEFORE creating a fresh workspace or calling `reset_transfer_dir`.
+        if probe_403 {
+            if let Some((_ws_id, tdir, mut m)) = self
+                .find_compatible_chunked_manifest_by_identity(
+                    ctx.lease,
+                    &transfer_digest,
+                    identity,
+                    trusted_sha256.as_deref(),
+                )
+                .await?
+            {
+                return self
+                    .execute_bounded_chunked_transfer(
+                        ctx,
+                        url,
+                        label,
+                        &tdir,
+                        identity,
+                        m.source.clone(),
+                        Some(&mut m),
+                        None,
+                        trusted_sha256.as_deref(),
+                    )
+                    .await;
+            }
+            let ws_id = match ctx.lease.current_workspace_id() {
+                Some(id) => id,
+                None => ctx.lease.create_fresh_workspace()?.0,
+            };
+            let tdir = ctx.lease.workspace_dir(&ws_id).join(&transfer_digest);
+            reset_transfer_dir(&tdir)?;
+            return self
+                .execute_bounded_chunked_transfer(
+                    ctx,
+                    url,
+                    label,
+                    &tdir,
+                    identity,
+                    source,
+                    None,
+                    None,
+                    trusted_sha256.as_deref(),
+                )
+                .await;
+        }
+
         let (transport_mode, planned_ranges) = if use_mt {
             let threads = ctx.cfg.multi_thread_count.clamp(2, 16);
             (
@@ -3361,22 +3534,6 @@ impl DownloadManager {
                 .await;
         }
 
-        if probe_403 {
-            return self
-                .execute_bounded_chunked_transfer(
-                    ctx,
-                    url,
-                    label,
-                    &transfer_dir,
-                    identity,
-                    source,
-                    None,
-                    None,
-                    trusted_sha256.as_deref(),
-                )
-                .await;
-        }
-
         // Single-stream (with 403 -> bounded 4 MiB chunked fallback & strict 200/206/416 handling)
         self.execute_single_or_chunked_transfer(
             ctx,
@@ -3391,6 +3548,76 @@ impl DownloadManager {
             trusted_sha256.as_deref(),
         )
         .await
+    }
+
+    /// Locate a valid `chunked_4m` manifest matching `identity` (and `trusted_sha256` if set)
+    /// when a `bytes=0-0` probe returned 403 and therefore yielded no `total_bytes`/`etag`.
+    async fn find_compatible_chunked_manifest_by_identity(
+        &self,
+        lease: &Arc<WorkspaceLease>,
+        transfer_digest: &str,
+        identity: &MediaIdentity,
+        trusted_sha256: Option<&str>,
+    ) -> Result<Option<(String, PathBuf, TransferManifest)>> {
+        let candidate_ws: Vec<(String, PathBuf)> = match lease.current_workspace_id() {
+            Some(id) => vec![(id.clone(), lease.workspace_dir(&id))],
+            None => lease.list_candidate_workspaces(),
+        };
+
+        for (ws_id, ws_path) in candidate_ws {
+            let tdir = ws_path.join(transfer_digest);
+            if !tdir.is_dir() {
+                continue;
+            }
+            let Some(mut m) = TransferManifest::load(&tdir) else {
+                continue;
+            };
+            if !m.validate_structure(&lease.request_digest, &ws_id, transfer_digest) {
+                continue;
+            }
+            if m.transport_mode != "chunked_4m" || m.segments.is_empty() || m.identity != *identity
+            {
+                continue;
+            }
+            if let Some(expected_sha) = trusted_sha256 {
+                if let Some(m_sha) = m.source.content_sha256.as_deref() {
+                    if !m_sha.eq_ignore_ascii_case(expected_sha) {
+                        continue;
+                    }
+                }
+            }
+            if m.source.total_bytes == 0 {
+                continue;
+            }
+            let tdir_verify = tdir.clone();
+            let mut segs_snapshot = m.segments.clone();
+            let verified_segs = tokio::task::spawn_blocking(move || {
+                let empty_hash = empty_sha256_hex();
+                for seg in &mut segs_snapshot {
+                    let p = seg_file_path(&tdir_verify, seg.index);
+                    if !verify_segment_prefix_blocking(
+                        &p,
+                        seg.expected_len,
+                        seg.verified_len,
+                        &seg.verified_sha256,
+                    ) {
+                        let _ = std::fs::File::create(&p);
+                        seg.verified_len = 0;
+                        seg.verified_sha256 = empty_hash.clone();
+                    }
+                }
+                segs_snapshot
+            })
+            .await
+            .map_err(|e| BiliError::Other(format!("校验断点异常: {e}")))?;
+
+            m.segments = verified_segs;
+            m.state = ManifestState::Active;
+            lease.set_workspace_id(Some(ws_id.clone()));
+            self.save_manifest_checked_async(&tdir, &m).await?;
+            return Ok(Some((ws_id, tdir, m)));
+        }
+        Ok(None)
     }
 
     async fn find_compatible_manifest(
@@ -3571,6 +3798,32 @@ impl DownloadManager {
             let _ = rem.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst);
         }
         manifest.save_atomic(transfer_dir)
+    }
+
+    async fn save_manifest_checked_async(
+        &self,
+        transfer_dir: &Path,
+        manifest: &TransferManifest,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if let Some(ref msg) = self.test_hooks.inject_manifest_write_error {
+            return Err(BiliError::Other(format!("清单写入失败: {msg}")));
+        }
+        #[cfg(test)]
+        if let Some(ref rem) = self.test_hooks.manifest_fail_after_n {
+            let cur = rem.load(Ordering::SeqCst);
+            if cur == 0 {
+                return Err(BiliError::Other(
+                    "清单写入失败: injected mid-write error".into(),
+                ));
+            }
+            let _ = rem.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        let tdir = transfer_dir.to_path_buf();
+        let m = manifest.clone();
+        tokio::task::spawn_blocking(move || m.save_atomic(&tdir))
+            .await
+            .map_err(|e| BiliError::Other(format!("清单写入任务异常: {e}")))?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4656,76 +4909,52 @@ impl DownloadManager {
                 let checkpoint_offset = offset;
                 let checkpoint_hasher = hasher.clone();
                 let mut stream = resp.bytes_stream();
-                let mut written_chunk: u64 = 0;
-                loop {
-                    let next = match ctx.signal.race(stream.next()).await {
-                        Ok(p) => p,
-                        Err(BiliError::Paused) => {
-                            file.flush().await?;
-                            file.sync_all().await?;
-                            seal_pause(self, &mut manifest_opt, offset, hasher)?;
-                            return Err(BiliError::Paused);
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    let Some(part) = next else {
-                        break;
-                    };
-                    let bytes = part?;
-                    let n = bytes.len() as u64;
-                    if written_chunk + n > declared_len {
-                        file.set_len(checkpoint_offset).await?;
+                let stream_res = self
+                    .write_bounded_chunk_stream(
+                        ctx,
+                        &mut file,
+                        &mut stream,
+                        &mut hasher,
+                        &mut offset,
+                        total_bytes,
+                        Some(declared_len),
+                        &mut last_tick,
+                        &mut bytes_since_tick,
+                        "Chunked 206 body",
+                    )
+                    .await;
+                let written_chunk = offset.saturating_sub(checkpoint_offset);
+                match stream_res {
+                    Ok(()) => {}
+                    Err(BiliError::Paused) => {
+                        file.flush().await?;
                         file.sync_all().await?;
+                        seal_pause(self, &mut manifest_opt, offset, hasher)?;
+                        return Err(BiliError::Paused);
+                    }
+                    Err(e) => {
+                        let _ = file.set_len(checkpoint_offset).await;
+                        let _ = file.seek(SeekFrom::Start(checkpoint_offset)).await;
+                        let _ = file.sync_all().await;
                         if let Some(m) = manifest_opt.as_mut() {
                             m.segments[0].verified_len = checkpoint_offset;
                             m.segments[0].verified_sha256 =
                                 hex::encode(checkpoint_hasher.finalize());
                             m.state = ManifestState::Paused;
-                            let _ = self.save_manifest_checked(transfer_dir, m);
+                            let _ = self.save_manifest_checked_async(transfer_dir, m).await;
                         }
-                        return Err(BiliError::Other(format!(
-                            "Chunked 206 body exceeded declared length ({} > {declared_len})",
-                            written_chunk + n
-                        )));
-                    }
-                    file.write_all(&bytes).await?;
-                    hasher.update(&bytes);
-                    offset += n;
-                    written_chunk += n;
-                    bytes_since_tick += n;
-
-                    let elapsed = last_tick.elapsed();
-                    if elapsed.as_millis() >= 250 {
-                        let speed = (bytes_since_tick as f64 / elapsed.as_secs_f64()) as u64;
-                        let progress = if total_bytes > 0 {
-                            (offset as f64 / total_bytes as f64).min(1.0)
-                        } else {
-                            0.0
-                        };
-                        self.update_progress_if_running(
-                            &ctx.task_id,
-                            ctx.generation,
-                            ctx.signal,
-                            |t| {
-                                t.downloaded_bytes = offset;
-                                t.total_bytes = total_bytes;
-                                t.speed_bytes_per_sec = speed;
-                                t.progress = progress;
-                            },
-                        )
-                        .await;
-                        last_tick = Instant::now();
-                        bytes_since_tick = 0;
+                        return Err(e);
                     }
                 }
                 if written_chunk != declared_len || resp_end < checkpoint_offset {
                     file.set_len(checkpoint_offset).await?;
+                    file.seek(SeekFrom::Start(checkpoint_offset)).await?;
                     file.sync_all().await?;
                     if let Some(m) = manifest_opt.as_mut() {
                         m.segments[0].verified_len = checkpoint_offset;
                         m.segments[0].verified_sha256 = hex::encode(checkpoint_hasher.finalize());
                         m.state = ManifestState::Paused;
-                        let _ = self.save_manifest_checked(transfer_dir, m);
+                        let _ = self.save_manifest_checked_async(transfer_dir, m).await;
                     }
                     return Err(BiliError::Other(format!(
                         "Truncated chunked 206 body: got {written_chunk} of {declared_len} bytes"
@@ -4736,7 +4965,7 @@ impl DownloadManager {
                 if let Some(m) = manifest_opt.as_mut() {
                     m.segments[0].verified_len = offset;
                     m.segments[0].verified_sha256 = hex::encode(hasher.clone().finalize());
-                    self.save_manifest_checked(transfer_dir, m)?;
+                    self.save_manifest_checked_async(transfer_dir, m).await?;
                 }
                 if offset >= total_bytes {
                     break;
@@ -4761,18 +4990,50 @@ impl DownloadManager {
                     m.source.source_id_digest = resp_src_digest;
                     m.segments[0].verified_len = 0;
                     m.segments[0].verified_sha256 = empty_sha256_hex();
-                    self.save_manifest_checked(transfer_dir, m)?;
+                    self.save_manifest_checked_async(transfer_dir, m).await?;
                 }
                 hasher = Sha256::new();
                 let mut stream = resp.bytes_stream();
-                while let Some(part) = ctx.signal.race(stream.next()).await? {
-                    let bytes = part?;
-                    file.write_all(&bytes).await?;
-                    hasher.update(&bytes);
-                    offset += bytes.len() as u64;
+                let stream_res = self
+                    .write_bounded_chunk_stream(
+                        ctx,
+                        &mut file,
+                        &mut stream,
+                        &mut hasher,
+                        &mut offset,
+                        total_bytes,
+                        cl,
+                        &mut last_tick,
+                        &mut bytes_since_tick,
+                        "HTTP 200 body",
+                    )
+                    .await;
+                match stream_res {
+                    Ok(()) => {}
+                    Err(BiliError::Paused) => {
+                        file.flush().await?;
+                        file.sync_all().await?;
+                        seal_pause(self, &mut manifest_opt, offset, hasher)?;
+                        return Err(BiliError::Paused);
+                    }
+                    Err(e) => {
+                        let _ = file.set_len(0).await;
+                        let _ = file.seek(SeekFrom::Start(0)).await;
+                        let _ = file.sync_all().await;
+                        if let Some(m) = manifest_opt.as_mut() {
+                            m.segments[0].verified_len = 0;
+                            m.segments[0].verified_sha256 = empty_sha256_hex();
+                            m.state = ManifestState::Paused;
+                            let _ = self.save_manifest_checked_async(transfer_dir, m).await;
+                        }
+                        return Err(e);
+                    }
                 }
                 if let Some(exp) = cl {
                     if offset != exp {
+                        let _ = file.set_len(0).await;
+                        let _ = file.seek(SeekFrom::Start(0)).await;
+                        let _ = file.sync_all().await;
                         return Err(BiliError::Other(format!(
                             "Incomplete 200 OK body in chunked fallback: {offset}/{exp}"
                         )));
@@ -4956,6 +5217,76 @@ impl DownloadManager {
                 entry.published_main = None;
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_bounded_chunk_stream<S, B>(
+        &self,
+        ctx: &TransferCtx<'_>,
+        file: &mut tokio::fs::File,
+        stream: &mut S,
+        hasher: &mut Sha256,
+        offset: &mut u64,
+        total_bytes: u64,
+        declared_len: Option<u64>,
+        last_tick: &mut Instant,
+        bytes_since_tick: &mut u64,
+        body_label: &str,
+    ) -> Result<()>
+    where
+        S: futures_util::Stream<Item = std::result::Result<B, reqwest::Error>> + Unpin,
+        B: AsRef<[u8]>,
+    {
+        let mut written_this_resp: u64 = 0;
+        while let Some(part) = ctx.signal.race(stream.next()).await? {
+            let bytes = part?;
+            let slice = bytes.as_ref();
+            let n = slice.len() as u64;
+            if let Some(max_len) = declared_len {
+                if written_this_resp.saturating_add(n) > max_len {
+                    return Err(BiliError::Other(format!(
+                        "{body_label} exceeded declared length ({} > {max_len})",
+                        written_this_resp.saturating_add(n)
+                    )));
+                }
+            }
+            file.write_all(slice).await?;
+            hasher.update(slice);
+            *offset = offset.saturating_add(n);
+            written_this_resp = written_this_resp.saturating_add(n);
+            *bytes_since_tick = bytes_since_tick.saturating_add(n);
+
+            let elapsed = last_tick.elapsed();
+            if elapsed.as_millis() >= 250 {
+                let speed = (*bytes_since_tick as f64 / elapsed.as_secs_f64()) as u64;
+                let progress = if total_bytes > 0 {
+                    (*offset as f64 / total_bytes as f64).min(1.0)
+                } else {
+                    0.0
+                };
+                let cur_offset = *offset;
+                self.update_progress_if_running(&ctx.task_id, ctx.generation, ctx.signal, |t| {
+                    t.downloaded_bytes = cur_offset;
+                    t.total_bytes = total_bytes;
+                    t.speed_bytes_per_sec = speed;
+                    t.progress = progress;
+                })
+                .await;
+                *last_tick = Instant::now();
+                *bytes_since_tick = 0;
+            }
+        }
+        Ok(())
+    }
+
+    async fn is_in_committing(&self, task_id: &str, generation: Generation) -> bool {
+        if task_id.is_empty() {
+            return false;
+        }
+        let q = self.queue.read().await;
+        q.entries
+            .get(task_id)
+            .is_some_and(|e| e.generation == generation && e.phase == TaskPhase::Committing)
     }
 
     async fn try_enter_committing(
@@ -5567,14 +5898,28 @@ async fn download_segment_worker(
     let file_res = if checkpoint_len > 0 {
         tokio::fs::OpenOptions::new()
             .write(true)
-            .append(true)
             .open(seg_path)
             .await
     } else {
         tokio::fs::File::create(seg_path).await
     };
     let mut file = match file_res {
-        Ok(f) => f,
+        Ok(mut f) => {
+            if checkpoint_len > 0 {
+                if let Err(e) = f.seek(SeekFrom::Start(checkpoint_len)).await {
+                    return SegmentOutcome {
+                        index,
+                        verified_len: checkpoint_len,
+                        verified_sha256: hex::encode(checkpoint_hasher.finalize()),
+                        observed_etag: None,
+                        observed_source_digest: None,
+                        err: Some(BiliError::Io(e)),
+                        protocol_invalidated: false,
+                    };
+                }
+            }
+            f
+        }
         Err(e) => {
             return SegmentOutcome {
                 index,
@@ -5767,8 +6112,18 @@ async fn download_segment_worker(
 
             // Flush before advancing ANY checkpoint state!
             if let Err(e) = file.flush().await {
-                let _ = file.set_len(checkpoint_len).await;
-                let _ = file.sync_all().await;
+                subtract_atomic_saturating(shared_downloaded, written_this_resp);
+                let rollback_ok = file.set_len(checkpoint_len).await.is_ok()
+                    && file.seek(SeekFrom::Start(checkpoint_len)).await.is_ok()
+                    && file.sync_all().await.is_ok();
+                if !rollback_ok {
+                    checkpoint_len = 0;
+                    checkpoint_hasher = Sha256::new();
+                    cursor = seg_start;
+                    let _ = file.set_len(0).await;
+                    let _ = file.seek(SeekFrom::Start(0)).await;
+                    let _ = file.sync_all().await;
+                }
                 protocol_invalidated = true;
                 last_err = Some(BiliError::Io(e));
                 break;
@@ -5777,7 +6132,16 @@ async fn download_segment_worker(
             // On clean Pause mid-response (no protocol violation), seal continuous verified bytes.
             if matches!(sub_err, Some(BiliError::Paused)) {
                 if let Err(e) = file.sync_all().await {
-                    let _ = file.set_len(checkpoint_len).await;
+                    subtract_atomic_saturating(shared_downloaded, written_this_resp);
+                    let rollback_ok = file.set_len(checkpoint_len).await.is_ok()
+                        && file.seek(SeekFrom::Start(checkpoint_len)).await.is_ok();
+                    if !rollback_ok {
+                        checkpoint_len = 0;
+                        checkpoint_hasher = Sha256::new();
+                        cursor = seg_start;
+                        let _ = file.set_len(0).await;
+                        let _ = file.seek(SeekFrom::Start(0)).await;
+                    }
                     protocol_invalidated = true;
                     last_err = Some(BiliError::Io(e));
                 } else {
@@ -5797,7 +6161,16 @@ async fn download_segment_worker(
             if sub_err.is_none() && written_this_resp == declared_len && resp_end >= cursor {
                 // Response completely verified -> promote in-flight progress to durable checkpoint!
                 if let Err(e) = file.sync_all().await {
-                    let _ = file.set_len(checkpoint_len).await;
+                    subtract_atomic_saturating(shared_downloaded, written_this_resp);
+                    let rollback_ok = file.set_len(checkpoint_len).await.is_ok()
+                        && file.seek(SeekFrom::Start(checkpoint_len)).await.is_ok();
+                    if !rollback_ok {
+                        checkpoint_len = 0;
+                        checkpoint_hasher = Sha256::new();
+                        cursor = seg_start;
+                        let _ = file.set_len(0).await;
+                        let _ = file.seek(SeekFrom::Start(0)).await;
+                    }
                     protocol_invalidated = true;
                     last_err = Some(BiliError::Io(e));
                     break;
@@ -5816,13 +6189,18 @@ async fn download_segment_worker(
             }
 
             // A03: Any protocol violation (overrun, clean EOF truncation, IO error) MUST roll back
-            // the file to `checkpoint_len` so poisoned bytes can NEVER survive into the next retry!
-            let rollback_ok =
-                file.set_len(checkpoint_len).await.is_ok() && file.sync_all().await.is_ok();
+            // the file AND cursor to `checkpoint_len`, and deduct in-flight bytes from progress,
+            // so poisoned bytes can NEVER survive into the next retry!
+            subtract_atomic_saturating(shared_downloaded, written_this_resp);
+            let rollback_ok = file.set_len(checkpoint_len).await.is_ok()
+                && file.seek(SeekFrom::Start(checkpoint_len)).await.is_ok()
+                && file.sync_all().await.is_ok();
             if !rollback_ok {
                 checkpoint_len = 0;
                 checkpoint_hasher = Sha256::new();
+                cursor = seg_start;
                 let _ = file.set_len(0).await;
+                let _ = file.seek(SeekFrom::Start(0)).await;
                 let _ = file.sync_all().await;
             }
             protocol_invalidated = true;

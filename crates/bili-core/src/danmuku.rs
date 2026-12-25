@@ -43,7 +43,12 @@ impl DanmakuItem {
     }
 
     pub fn format_ass_time(time_sec: f64) -> String {
-        let total_cs = (time_sec.max(0.0) * 100.0).floor() as u64;
+        let safe = if time_sec.is_finite() {
+            time_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let total_cs = (safe * 100.0).floor() as u64;
         let cs = total_cs % 100;
         let total_secs = total_cs / 100;
         let secs = total_secs % 60;
@@ -66,19 +71,45 @@ fn danmaku_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"<d p="([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*)(?:,[0-9]*)?">(.*?)</d>"#,
+            r#"(?s)<d p="([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*)(?:,[0-9]*)?">(.*?)</d>"#,
         )
         .expect("valid danmaku regex")
     })
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&lt;", "<")
+    static NUM_ENTITY_RE: OnceLock<Regex> = OnceLock::new();
+    let decoded_nums = NUM_ENTITY_RE
+        .get_or_init(|| Regex::new(r"&#(x[0-9A-Fa-f]+|[0-9]+);").unwrap())
+        .replace_all(s, |caps: &regex::Captures<'_>| {
+            let body = &caps[1];
+            let code_opt =
+                if let Some(hex_str) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
+                    u32::from_str_radix(hex_str, 16).ok()
+                } else {
+                    body.parse::<u32>().ok()
+                };
+            code_opt
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| caps[0].to_string())
+        });
+    decoded_nums
+        .replace("&lt;", "<")
         .replace("&gt;", ">")
-        .replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
         .replace(['\r', '\n'], " ")
+}
+
+fn escape_ass_text(s: &str) -> String {
+    s.replace("\\N", " ")
+        .replace("\\n", " ")
+        .replace("\\h", " ")
+        .replace(['\r', '\n'], " ")
+        .replace('{', "｛")
+        .replace('}', "｝")
 }
 
 /// Parse Bilibili XML danmaku content into sorted `DanmakuItem` records.
@@ -90,6 +121,9 @@ pub fn parse_danmaku_xml(xml: &str) -> Vec<DanmakuItem> {
         let Ok(time_sec) = caps[1].parse::<f64>() else {
             continue;
         };
+        if !time_sec.is_finite() {
+            continue;
+        }
         let Ok(raw_type) = caps[2].parse::<i32>() else {
             continue;
         };
@@ -158,52 +192,59 @@ pub fn danmaku_to_ass(items: &[DanmakuItem], width: i32, height: i32) -> String 
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n",
     );
 
-    let normal_size = DanmakuItem::font_size(3);
-    let max_size = DanmakuItem::font_size(6);
-    let mut normal_y = 0i32;
-    let mut top_y = 0i32;
-    let mut bottom_y = height - max_size;
+    let height64 = i64::from(height.max(1));
+    let width64 = i64::from(width.max(1));
+    let normal_size = i64::from(DanmakuItem::font_size(3));
+    let max_size = i64::from(DanmakuItem::font_size(6));
+    let mut normal_y: i64 = 0;
+    let mut top_y: i64 = 0;
+    let mut bottom_y: i64 = height64.saturating_sub(max_size).max(0);
 
     for item in items {
+        if !item.time_sec.is_finite() {
+            continue;
+        }
         let style = DanmakuItem::font_type_str(item.font_size_type);
         let color = DanmakuItem::ass_color_bgr(item.color);
         let start = DanmakuItem::format_ass_time(item.time_sec);
+        let safe_content = escape_ass_text(&item.content);
 
         match item.mode {
             0 => {
                 let end = DanmakuItem::format_ass_time(item.time_sec + 10.0);
-                let char_count = item.content.chars().count() as i32;
-                let end_x = -DanmakuItem::font_size(item.font_size_type) * char_count * 2;
+                let char_count = i64::try_from(safe_content.chars().count()).unwrap_or(i64::MAX);
+                let font_sz = i64::from(DanmakuItem::font_size(item.font_size_type));
+                let end_x = font_sz
+                    .saturating_mul(char_count)
+                    .saturating_mul(2)
+                    .saturating_neg();
                 out.push_str(&format!(
-                    "Dialogue: 2,{start},{end},{style},,0000,0000,0000,,{{\\move({width}, {normal_y}, {end_x}, {normal_y})\\c&H{color}&}}{}\r\n",
-                    item.content
+                    "Dialogue: 2,{start},{end},{style},,0000,0000,0000,,{{\\move({width64}, {normal_y}, {end_x}, {normal_y})\\c&H{color}&}}{safe_content}\r\n"
                 ));
-                normal_y += normal_size;
-                if normal_y >= height - max_size {
+                normal_y = normal_y.saturating_add(normal_size);
+                if normal_y >= height64.saturating_sub(max_size) {
                     normal_y = 0;
                 }
             }
             1 => {
                 let end = DanmakuItem::format_ass_time(item.time_sec + 5.0);
-                let center_x = width / 2;
+                let center_x = width64 / 2;
                 out.push_str(&format!(
-                    "Dialogue: 2,{start},{end},{style},,0000,0000,0000,,{{\\an8\\pos({center_x}, {bottom_y})\\c&H{color}&}}{}\r\n",
-                    item.content
+                    "Dialogue: 2,{start},{end},{style},,0000,0000,0000,,{{\\an8\\pos({center_x}, {bottom_y})\\c&H{color}&}}{safe_content}\r\n"
                 ));
-                bottom_y -= normal_size;
-                if bottom_y <= height / 2 {
-                    bottom_y = height - max_size;
+                bottom_y = bottom_y.saturating_sub(normal_size);
+                if bottom_y <= height64 / 2 {
+                    bottom_y = height64.saturating_sub(max_size).max(0);
                 }
             }
             2 => {
                 let end = DanmakuItem::format_ass_time(item.time_sec + 5.0);
-                let center_x = width / 2;
+                let center_x = width64 / 2;
                 out.push_str(&format!(
-                    "Dialogue: 2,{start},{end},{style},,0000,0000,0000,,{{\\an8\\pos({center_x}, {top_y})\\c&H{color}&}}{}\r\n",
-                    item.content
+                    "Dialogue: 2,{start},{end},{style},,0000,0000,0000,,{{\\an8\\pos({center_x}, {top_y})\\c&H{color}&}}{safe_content}\r\n"
                 ));
-                top_y += normal_size;
-                if top_y >= height / 2 {
+                top_y = top_y.saturating_add(normal_size);
+                if top_y >= height64 / 2 {
                     top_y = 0;
                 }
             }
@@ -223,7 +264,9 @@ pub fn write_danmaku_ass_file(
     let items = parse_danmaku_xml(xml);
     let ass = danmaku_to_ass(&items, width, height);
     if let Some(parent) = ass_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
     let mut file = File::create(ass_path)?;
     file.write_all(&[0xEF, 0xBB, 0xBF])?;
@@ -244,7 +287,12 @@ struct BiliSubtitleLine {
 }
 
 fn format_srt_time(seconds: f64) -> String {
-    let total_ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    let safe = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    let total_ms = (safe * 1000.0).round() as u64;
     let ms = total_ms % 1000;
     let total_secs = total_ms / 1000;
     let secs = total_secs % 60;

@@ -13,8 +13,16 @@ pub fn extract_ss_id(input: &str) -> Option<String> {
     if input.contains("/cheese/play/") {
         return None;
     }
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"ss([0-9]+)").unwrap())
+    static PATH_RE: OnceLock<Regex> = OnceLock::new();
+    static BARE_RE: OnceLock<Regex> = OnceLock::new();
+    if let Some(c) = PATH_RE
+        .get_or_init(|| Regex::new(r"(?i)/bangumi/(?:play|media)/ss([0-9]+)(?:$|[/ ?#&])").unwrap())
+        .captures(input)
+    {
+        return Some(c[1].to_string());
+    }
+    BARE_RE
+        .get_or_init(|| Regex::new(r"(?i)(?:^|\s)ss([0-9]+)(?:$|\s)").unwrap())
         .captures(input)
         .map(|c| c[1].to_string())
 }
@@ -23,15 +31,31 @@ pub fn extract_ep_id(input: &str) -> Option<String> {
     if input.contains("/cheese/play/") {
         return None;
     }
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"ep([0-9]+)").unwrap())
+    static PATH_RE: OnceLock<Regex> = OnceLock::new();
+    static BARE_RE: OnceLock<Regex> = OnceLock::new();
+    if let Some(c) = PATH_RE
+        .get_or_init(|| Regex::new(r"(?i)/bangumi/(?:play|media)/ep([0-9]+)(?:$|[/ ?#&])").unwrap())
+        .captures(input)
+    {
+        return Some(c[1].to_string());
+    }
+    BARE_RE
+        .get_or_init(|| Regex::new(r"(?i)(?:^|\s)ep([0-9]+)(?:$|\s)").unwrap())
         .captures(input)
         .map(|c| c[1].to_string())
 }
 
 pub fn extract_md_id(input: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"md([0-9]+)").unwrap())
+    static PATH_RE: OnceLock<Regex> = OnceLock::new();
+    static BARE_RE: OnceLock<Regex> = OnceLock::new();
+    if let Some(c) = PATH_RE
+        .get_or_init(|| Regex::new(r"(?i)/bangumi/(?:play|media)/md([0-9]+)(?:$|[/ ?#&])").unwrap())
+        .captures(input)
+    {
+        return Some(c[1].to_string());
+    }
+    BARE_RE
+        .get_or_init(|| Regex::new(r"(?i)(?:^|\s)md([0-9]+)(?:$|\s)").unwrap())
         .captures(input)
         .map(|c| c[1].to_string())
 }

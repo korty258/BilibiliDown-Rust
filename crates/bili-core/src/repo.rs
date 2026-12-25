@@ -70,7 +70,7 @@ impl DownloadRepo {
         };
 
         let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        if !guard.insert(key) {
+        if guard.contains(&key) {
             return Ok(false);
         }
 
@@ -85,6 +85,8 @@ impl DownloadRepo {
             .open(&self.file_path)?;
         writeln!(file, "{record}")?;
         file.sync_data()?;
+        // Only mutate in-memory state after persistence succeeds.
+        guard.insert(key);
         Ok(true)
     }
 
@@ -98,7 +100,7 @@ impl DownloadRepo {
             return Ok(false);
         };
         let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
-        if !guard.remove(&target_key) {
+        if !guard.contains(&target_key) {
             return Ok(false);
         }
         if self.file_path.exists() {
@@ -116,18 +118,17 @@ impl DownloadRepo {
             }
             write_atomic(&self.file_path, out.as_bytes())?;
         }
+        guard.remove(&target_key);
         Ok(true)
     }
 
     /// Clear all deduplication records from memory and `repo.config` atomically.
     pub fn clear(&self) -> Result<()> {
-        self.records
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
         if self.file_path.exists() {
             write_atomic(&self.file_path, b"")?;
         }
+        guard.clear();
         Ok(())
     }
 }

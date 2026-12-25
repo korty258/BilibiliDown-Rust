@@ -69,7 +69,7 @@ pub async fn poll_qr_login(client: &BiliClient, qrcode_key: &str) -> Result<QrPo
         urlencoding::encode(qrcode_key)
     );
     let headers = client
-        .build_api_headers("https://passport.bilibili.com/login")
+        .build_api_headers_for_url(&url, "https://passport.bilibili.com/login")
         .await;
     let resp = client.http().get(&url).headers(headers).send().await?;
 
@@ -141,6 +141,7 @@ pub async fn check_and_refresh_cookie(
     client: &BiliClient,
     force: bool,
 ) -> Result<CookieRefreshResult> {
+    let _flight = client.lock_cookie_refresh().await;
     if !client.has_login_cookie().await {
         return Ok(CookieRefreshResult::NotLoggedIn);
     }
@@ -205,7 +206,9 @@ pub async fn check_and_refresh_cookie(
 
     // Step 3: Exchange old refresh_token + refresh_csrf for fresh Cookie & new refresh_token
     let refresh_url = "https://passport.bilibili.com/x/passport-login/web/cookie/refresh";
-    let headers = client.build_api_headers("https://www.bilibili.com/").await;
+    let headers = client
+        .build_api_headers_for_url(refresh_url, "https://www.bilibili.com/")
+        .await;
     let resp = client
         .http()
         .post(refresh_url)
@@ -249,7 +252,9 @@ pub async fn check_and_refresh_cookie(
     // Step 4: Confirm refresh to invalidate the old refresh_token
     if let Some(new_csrf) = client.csrf().await {
         let confirm_url = "https://passport.bilibili.com/x/passport-login/web/confirm/refresh";
-        let confirm_headers = client.build_api_headers("https://www.bilibili.com/").await;
+        let confirm_headers = client
+            .build_api_headers_for_url(confirm_url, "https://www.bilibili.com/")
+            .await;
         let _ = client
             .http()
             .post(confirm_url)

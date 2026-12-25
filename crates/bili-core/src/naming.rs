@@ -225,12 +225,54 @@ pub(crate) fn resolve_base_and_stem(save_dir: &Path, formatted_rel: &str) -> (Pa
     (base, stem)
 }
 
-/// Generate the `attempt`-th candidate destination path:
+/// Validate and normalize a file extension so it can never traverse directories.
+/// Rejects `/`, `\`, `..`, `\0`, and control characters.
+pub(crate) fn validate_extension(ext: &str) -> crate::error::Result<String> {
+    if ext.contains('/')
+        || ext.contains('\\')
+        || ext.contains("..")
+        || ext.contains('\0')
+        || ext.chars().any(char::is_control)
+    {
+        return Err(crate::error::BiliError::Config(format!(
+            "非法的文件扩展名（包含路径穿越或控制字符）: {ext:?}"
+        )));
+    }
+    if ext.is_empty() || ext.starts_with('.') {
+        Ok(ext.to_string())
+    } else {
+        Ok(format!(".{ext}"))
+    }
+}
+
+/// Generate the `attempt`-th candidate destination path after strictly validating `extension_with_dot`:
 /// - `0`: base name (`<stem><ext>`)
 /// - `1..=99`: numbered (`<stem>(01)<ext>` .. `<stem>(99)<ext>`)
 /// - `100`: millisecond timestamp suffix
 /// - `>=101`: UUID v4 suffix
+pub(crate) fn try_candidate_output_path(
+    base: &Path,
+    stem: &str,
+    extension_with_dot: &str,
+    attempt: usize,
+) -> crate::error::Result<PathBuf> {
+    let ext = validate_extension(extension_with_dot)?;
+    Ok(candidate_output_path_unchecked(base, stem, &ext, attempt))
+}
+
+/// Generate the `attempt`-th candidate destination path.
+/// Unsafe extensions are stripped to an empty string so callers can never escape `base`.
 pub(crate) fn candidate_output_path(
+    base: &Path,
+    stem: &str,
+    extension_with_dot: &str,
+    attempt: usize,
+) -> PathBuf {
+    let safe_ext = validate_extension(extension_with_dot).unwrap_or_default();
+    candidate_output_path_unchecked(base, stem, &safe_ext, attempt)
+}
+
+fn candidate_output_path_unchecked(
     base: &Path,
     stem: &str,
     extension_with_dot: &str,

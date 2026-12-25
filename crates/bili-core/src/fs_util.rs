@@ -1,5 +1,5 @@
 use crate::error::Result;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
@@ -27,14 +27,29 @@ fn write_atomic_impl(path: &Path, data: &[u8], private_mode: bool) -> Result<()>
     let tmp_path = path.with_file_name(tmp_name);
 
     let write_res = (|| -> Result<()> {
-        let mut file = File::create(&tmp_path)?;
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            if private_mode {
+                opts.mode(0o600);
+            }
+            opts.open(&tmp_path)?
+        };
+        #[cfg(not(unix))]
+        let mut file = {
+            let _ = private_mode;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?
+        };
         #[cfg(unix)]
         if private_mode {
             use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        #[cfg(not(unix))]
-        let _ = private_mode;
 
         file.write_all(data)?;
         file.sync_all()?;

@@ -20,9 +20,9 @@ pub async fn parse_input(client: &BiliClient, raw_input: &str, page: u32) -> Res
         return Err(BiliError::UnsupportedInput("Input cannot be empty".into()));
     }
 
-    // 1. Expand b23.tv short URLs first so downstream matchers see the canonical URL.
-    let expanded = if is_b23_url(trimmed) {
-        client.resolve_redirect(trimmed).await?
+    // 1. Expand strictly validated b23.tv short URLs first so downstream matchers see the canonical URL.
+    let expanded = if let Some(b23_url) = extract_b23_url(trimmed) {
+        client.resolve_redirect(&b23_url).await?
     } else {
         trimmed.to_string()
     };
@@ -30,6 +30,10 @@ pub async fn parse_input(client: &BiliClient, raw_input: &str, page: u32) -> Res
     let page = page.max(1);
 
     // 2. Priority dispatch across all supported Bilibili input types.
+    // Explicit /video/ paths must take precedence over non-path fuzzy matchers (e.g. query params).
+    if let Some(bv_id) = extract_explicit_video_bv(&expanded)? {
+        return video::fetch_av_detail(client, &bv_id).await;
+    }
     if let Some(ss_id) = cheese::extract_cheese_ss(&expanded) {
         return cheese::parse_cheese_ss(client, &ss_id, page).await;
     }
@@ -201,10 +205,66 @@ pub async fn resolve_media_with_policy(
         .map(|r| r.media)
 }
 
-fn is_b23_url(input: &str) -> bool {
+/// Extract an explicit `/video/BV...` or `/video/av...` identifier from a URL path.
+fn extract_explicit_video_bv(input: &str) -> Result<Option<String>> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"https?://b23\.tv/\S+").unwrap())
-        .is_match(input)
+    let Some(caps) = RE
+        .get_or_init(|| {
+            Regex::new(r"(?i)/video/(BV1[0-9A-Za-z]{9}|av[0-9]+)(?:$|[/ ?#&])").unwrap()
+        })
+        .captures(input)
+    else {
+        return Ok(None);
+    };
+    let raw = &caps[1];
+    if raw.starts_with("BV") || raw.starts_with("bv") {
+        // Normalize exact BV casing from the matched slice
+        if raw.starts_with("BV1") {
+            Ok(Some(raw.to_string()))
+        } else {
+            video::extract_bv_or_av(raw)
+        }
+    } else {
+        video::extract_bv_or_av(raw)
+    }
+}
+
+/// Extract a strictly validated `b23.tv` short URL from raw input or share text
+/// (e.g. `【标题】 https://b23.tv/abc123`), rejecting userinfo, non-default ports, and spoofing hosts.
+pub(crate) fn extract_b23_url(input: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re =
+        RE.get_or_init(|| Regex::new(r#"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]+"#).unwrap());
+    for m in re.find_iter(input) {
+        // Reject URLs embedded inside query parameters, paths, or userinfo (e.g. `?next=https://b23.tv/...`)
+        if let Some(prev) = input[..m.start()].chars().next_back() {
+            if prev.is_ascii_alphanumeric()
+                || matches!(prev, '=' | '/' | '&' | '?' | '@' | '.' | ':')
+            {
+                continue;
+            }
+        }
+        let cleaned = m
+            .as_str()
+            .trim_end_matches([',', '.', '。', '，', '!', '！', ';', '；', '、']);
+        let Ok(url) = reqwest::Url::parse(cleaned) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            continue;
+        }
+        if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+            continue;
+        }
+        if url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("b23.tv"))
+            && url.path().len() > 1
+        {
+            return Some(url.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -213,8 +273,18 @@ mod tests {
 
     #[test]
     fn recognizes_b23_short_links() {
-        assert!(is_b23_url("https://b23.tv/abc123"));
-        assert!(!is_b23_url("https://www.bilibili.com/video/BV1Yx411w777"));
+        assert_eq!(
+            extract_b23_url("https://b23.tv/abc123").as_deref(),
+            Some("https://b23.tv/abc123")
+        );
+        assert_eq!(
+            extract_b23_url("【标题】 https://b23.tv/abc123，快来看！").as_deref(),
+            Some("https://b23.tv/abc123")
+        );
+        assert!(extract_b23_url("https://www.bilibili.com/video/BV1Yx411w777").is_none());
+        assert!(extract_b23_url("https://b23.tv.evil.com/abc123").is_none());
+        assert!(extract_b23_url("https://b23.tv@evil.com/abc123").is_none());
+        assert!(extract_b23_url("https://evil.com/?next=https://b23.tv/abc123").is_none());
     }
 
     #[test]

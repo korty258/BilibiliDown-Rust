@@ -160,7 +160,11 @@ pub async fn parse_favlist(client: &BiliClient, fav_id: &str, page: u32) -> Resu
             av_title: title.clone(),
             title,
             page: 1,
-            remark: ((page - 1) * ps as u32) + idx as u32 + 1,
+            remark: page
+                .saturating_sub(1)
+                .saturating_mul(ps as u32)
+                .saturating_add(idx as u32)
+                .saturating_add(1),
             pic_preview: item_cover,
             up_name,
             up_id,
@@ -292,7 +296,11 @@ pub async fn parse_up_space(client: &BiliClient, uid: &str, page: u32) -> Result
             av_title: title.clone(),
             title,
             page: 1,
-            remark: ((page - 1) * ps as u32) + idx as u32 + 1,
+            remark: page
+                .saturating_sub(1)
+                .saturating_mul(ps as u32)
+                .saturating_add(idx as u32)
+                .saturating_add(1),
             pic_preview: pic,
             up_name: author.clone(),
             up_id: uid.to_string(),
@@ -307,7 +315,7 @@ pub async fn parse_up_space(client: &BiliClient, uid: &str, page: u32) -> Result
         });
     }
 
-    let has_more = (page as u64 * ps as u64) < total_count;
+    let has_more = (u64::from(page)).saturating_mul(ps as u64) < total_count;
     Ok(VideoInfo {
         video_id: format!("uid{uid}"),
         parser_name: "URL4UPAllParser".to_string(),

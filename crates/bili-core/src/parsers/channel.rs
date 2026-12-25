@@ -2,6 +2,7 @@ use crate::client::BiliClient;
 use crate::error::{BiliError, Result};
 use crate::model::{ClipInfo, VideoInfo};
 use crate::parsers::video::{check_api_code, default_quality_options, normalize_cover_url};
+use futures_util::stream::{self, StreamExt};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -116,51 +117,89 @@ pub async fn parse_channel_collection(
         .unwrap_or_default();
 
     let qualities = default_quality_options();
-    let mut clips = Vec::new();
     let mut author = format!("UID {uid}");
 
-    for (idx, item) in archives.iter().enumerate() {
-        let bvid = item.get("bvid").and_then(Value::as_str).unwrap_or("");
-        if bvid.is_empty() {
-            continue;
+    // Resolve UP author name from the first non-empty bvid independently so skipping the first
+    // item due to a missing cid never loses the author name.
+    if let Some(first_bvid) = archives
+        .iter()
+        .filter_map(|item| item.get("bvid").and_then(Value::as_str))
+        .find(|s| !s.is_empty())
+    {
+        if let Ok(detail) = client
+            .get_json(
+                &format!("https://api.bilibili.com/x/web-interface/view?bvid={first_bvid}"),
+                &referer,
+            )
+            .await
+        {
+            if let Some(up) = detail.pointer("/data/owner/name").and_then(Value::as_str) {
+                author = up.to_string();
+            }
         }
-        let cid = resolve_first_cid(client, bvid).await.unwrap_or(0);
+    }
+
+    let pending: Vec<(usize, String, &Value)> = archives
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let bvid = item.get("bvid").and_then(Value::as_str).unwrap_or("");
+            if bvid.is_empty() {
+                None
+            } else {
+                Some((idx, bvid.to_string(), item))
+            }
+        })
+        .collect();
+
+    let cid_jobs: Vec<(usize, String)> = pending
+        .iter()
+        .enumerate()
+        .map(|(pos, (_, bvid, _))| (pos, bvid.clone()))
+        .collect();
+    let resolved_cids: Vec<(usize, u64)> = stream::iter(cid_jobs)
+        .map(|(pos, bvid)| {
+            let client = client.clone();
+            async move {
+                let cid = resolve_first_cid(&client, &bvid).await.unwrap_or(0);
+                (pos, cid)
+            }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+
+    let mut cid_by_pos = vec![0u64; pending.len()];
+    for (pos, cid) in resolved_cids {
+        cid_by_pos[pos] = cid;
+    }
+
+    let base_offset = page.saturating_sub(1).saturating_mul(ps as u32);
+    let mut clips = Vec::new();
+    for (pos, (idx, bvid, item)) in pending.into_iter().enumerate() {
+        let cid = cid_by_pos[pos];
         if cid == 0 {
             continue;
         }
         let title = item
             .get("title")
             .and_then(Value::as_str)
-            .unwrap_or(bvid)
+            .unwrap_or(&bvid)
             .to_string();
         let pic = normalize_cover_url(item.get("pic").and_then(Value::as_str).unwrap_or(&cover));
         let ctime_ms = item
             .get("pubdate")
             .and_then(Value::as_i64)
-            .map(|s| s * 1000);
+            .map(|s| s.saturating_mul(1000));
         let duration_sec = item.get("duration").and_then(Value::as_u64);
 
-        if idx == 0 {
-            if let Ok(detail) = client
-                .get_json(
-                    &format!("https://api.bilibili.com/x/web-interface/view?bvid={bvid}"),
-                    &referer,
-                )
-                .await
-            {
-                if let Some(up) = detail.pointer("/data/owner/name").and_then(Value::as_str) {
-                    author = up.to_string();
-                }
-            }
-        }
-
         clips.push(ClipInfo {
-            av_id: bvid.to_string(),
+            av_id: bvid,
             cid,
             av_title: title.clone(),
             title,
             page: 1,
-            remark: ((page - 1) * ps as u32) + idx as u32 + 1,
+            remark: base_offset.saturating_add(idx as u32).saturating_add(1),
             pic_preview: pic,
             up_name: author.clone(),
             up_id: uid.to_string(),
@@ -175,7 +214,7 @@ pub async fn parse_channel_collection(
         });
     }
 
-    let has_more = (page as u64 * ps as u64) < total;
+    let has_more = (u64::from(page)).saturating_mul(ps as u64) < total;
     Ok(VideoInfo {
         video_id: format!("collection_{uid}_{sid}"),
         parser_name: "ChannelCollectionParser".to_string(),
@@ -241,35 +280,66 @@ pub async fn parse_channel_series(
         .unwrap_or_default();
     let author = format!("UID {uid}");
     let qualities = default_quality_options();
-    let mut clips = Vec::new();
+    let pending: Vec<(usize, String, &Value)> = archives
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let bvid = item.get("bvid").and_then(Value::as_str).unwrap_or("");
+            if bvid.is_empty() {
+                None
+            } else {
+                Some((idx, bvid.to_string(), item))
+            }
+        })
+        .collect();
 
-    for (idx, item) in archives.iter().enumerate() {
-        let bvid = item.get("bvid").and_then(Value::as_str).unwrap_or("");
-        if bvid.is_empty() {
-            continue;
-        }
-        let cid = resolve_first_cid(client, bvid).await.unwrap_or(0);
+    let cid_jobs: Vec<(usize, String)> = pending
+        .iter()
+        .enumerate()
+        .map(|(pos, (_, bvid, _))| (pos, bvid.clone()))
+        .collect();
+    let resolved_cids: Vec<(usize, u64)> = stream::iter(cid_jobs)
+        .map(|(pos, bvid)| {
+            let client = client.clone();
+            async move {
+                let cid = resolve_first_cid(&client, &bvid).await.unwrap_or(0);
+                (pos, cid)
+            }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+
+    let mut cid_by_pos = vec![0u64; pending.len()];
+    for (pos, cid) in resolved_cids {
+        cid_by_pos[pos] = cid;
+    }
+
+    let base_offset = page.saturating_sub(1).saturating_mul(ps as u32);
+    let mut clips = Vec::new();
+    for (pos, (idx, bvid, item)) in pending.into_iter().enumerate() {
+        let cid = cid_by_pos[pos];
         if cid == 0 {
             continue;
         }
         let title = item
             .get("title")
             .and_then(Value::as_str)
-            .unwrap_or(bvid)
+            .unwrap_or(&bvid)
             .to_string();
         let pic = normalize_cover_url(item.get("pic").and_then(Value::as_str).unwrap_or(&cover));
         let ctime_ms = item
             .get("pubdate")
             .and_then(Value::as_i64)
-            .map(|s| s * 1000);
+            .map(|s| s.saturating_mul(1000));
 
         clips.push(ClipInfo {
-            av_id: bvid.to_string(),
+            av_id: bvid,
             cid,
             av_title: title.clone(),
             title,
             page: 1,
-            remark: ((page - 1) * ps as u32) + idx as u32 + 1,
+            remark: base_offset.saturating_add(idx as u32).saturating_add(1),
             pic_preview: pic,
             up_name: author.clone(),
             up_id: uid.to_string(),
@@ -284,7 +354,7 @@ pub async fn parse_channel_series(
         });
     }
 
-    let has_more = (page as u64 * ps as u64) < total;
+    let has_more = (u64::from(page)).saturating_mul(ps as u64) < total;
     Ok(VideoInfo {
         video_id: format!("series_{uid}_{sid}"),
         parser_name: "ChannelSeriesParser".to_string(),

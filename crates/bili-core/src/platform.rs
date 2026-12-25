@@ -163,12 +163,20 @@ pub trait DownloadPlatform: Send + Sync {
 /// Desktop implementation preserving the existing FFmpeg and local-FS behavior.
 pub struct DesktopPlatform;
 
-fn normalize_extension(ext: &str) -> String {
-    if ext.is_empty() || ext.starts_with('.') {
-        ext.to_string()
-    } else {
-        format!(".{ext}")
+fn validate_sidecar_stem(stem: &str) -> Result<()> {
+    if stem.is_empty()
+        || stem == "."
+        || stem == ".."
+        || stem.contains('/')
+        || stem.contains('\\')
+        || stem.contains('\0')
+        || stem.chars().any(char::is_control)
+    {
+        return Err(crate::error::BiliError::Config(format!(
+            "非法的附属文件主名（包含路径穿越或控制字符）: {stem:?}"
+        )));
     }
+    Ok(())
 }
 
 impl DownloadPlatform for DesktopPlatform {
@@ -245,38 +253,45 @@ impl DownloadPlatform for DesktopPlatform {
         _signal: TaskSignal,
     ) -> BoxFuture<'static, Result<PublishedOutput>> {
         Box::pin(async move {
-            let ext = normalize_extension(&req.extension);
-            let final_path = if req.is_sidecar {
-                let dst = req.target_base_dir.join(format!("{}{}", req.stem, ext));
-                crate::downloader::output::commit_exact_no_overwrite_path(
-                    &req.staging_path,
-                    &dst,
-                    #[cfg(test)]
-                    None,
-                )?;
-                dst
-            } else {
-                crate::downloader::output::commit_with_candidates_path(
-                    &req.staging_path,
-                    &req.target_base_dir,
-                    &req.stem,
-                    &ext,
-                    req.auto_number_when_exists,
-                    #[cfg(test)]
-                    None,
-                )?
-            };
-            let file_size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
-            let display_name = final_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(ToString::to_string);
-            Ok(PublishedOutput {
-                output_path: final_path.to_string_lossy().to_string(),
-                file_size,
-                content_uri: None,
-                display_name,
+            let ext = crate::naming::validate_extension(&req.extension)?;
+            if req.is_sidecar {
+                validate_sidecar_stem(&req.stem)?;
+            }
+            tokio::task::spawn_blocking(move || {
+                let final_path = if req.is_sidecar {
+                    let dst = req.target_base_dir.join(format!("{}{}", req.stem, ext));
+                    crate::downloader::output::commit_exact_no_overwrite_path(
+                        &req.staging_path,
+                        &dst,
+                        #[cfg(test)]
+                        None,
+                    )?;
+                    dst
+                } else {
+                    crate::downloader::output::commit_with_candidates_path(
+                        &req.staging_path,
+                        &req.target_base_dir,
+                        &req.stem,
+                        &ext,
+                        req.auto_number_when_exists,
+                        #[cfg(test)]
+                        None,
+                    )?
+                };
+                let file_size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+                let display_name = final_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string);
+                Ok(PublishedOutput {
+                    output_path: final_path.to_string_lossy().to_string(),
+                    file_size,
+                    content_uri: None,
+                    display_name,
+                })
             })
+            .await
+            .map_err(|e| crate::error::BiliError::Other(format!("发布文件任务异常: {e}")))?
         })
     }
 
@@ -285,7 +300,11 @@ impl DownloadPlatform for DesktopPlatform {
         output_path: String,
         _content_uri: Option<String>,
     ) -> BoxFuture<'static, bool> {
-        Box::pin(async move { Path::new(&output_path).is_file() })
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || Path::new(&output_path).is_file())
+                .await
+                .unwrap_or(false)
+        })
     }
 }
 

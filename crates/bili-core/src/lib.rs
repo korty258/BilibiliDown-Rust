@@ -105,14 +105,40 @@ impl BiliEngine {
 
     pub async fn update_config(&self, new_cfg: AppConfig) -> Result<AppConfig> {
         new_cfg.validate()?;
-        self.client.reload_http_clients(&new_cfg)?;
-        let new_repo = DownloadRepo::open(
-            new_cfg.repo_file_path(),
-            new_cfg.repo_definition_strict_mode,
-        )?;
-        new_cfg.save()?;
-        *self.config.write().await = new_cfg.clone();
-        *self.repo.write().await = new_repo;
+        let prev_cfg = self.config.read().await.clone();
+        let need_repo_reload = prev_cfg.repo_file_path() != new_cfg.repo_file_path()
+            || prev_cfg.repo_definition_strict_mode != new_cfg.repo_definition_strict_mode;
+
+        // Pre-validate/build HTTP clients and repo BEFORE persisting or mutating memory.
+        let prepared_clients = self.client.prepare_http_clients(&new_cfg)?;
+        let maybe_new_repo = if need_repo_reload {
+            let repo_path = new_cfg.repo_file_path();
+            let strict = new_cfg.repo_definition_strict_mode;
+            Some(
+                tokio::task::spawn_blocking(move || DownloadRepo::open(repo_path, strict))
+                    .await
+                    .map_err(|e| error::BiliError::Other(format!("重载去重库任务异常: {e}")))??,
+            )
+        } else {
+            None
+        };
+
+        // Persist config to disk FIRST so a write failure never leaves memory ahead of disk.
+        let cfg_to_save = new_cfg.clone();
+        tokio::task::spawn_blocking(move || cfg_to_save.save())
+            .await
+            .map_err(|e| error::BiliError::Other(format!("保存配置任务异常: {e}")))??;
+
+        // Commit atomically in memory under locks; only swap repo when path/strict mode changed.
+        {
+            let mut cfg_guard = self.config.write().await;
+            if let Some(new_repo) = maybe_new_repo {
+                let mut repo_guard = self.repo.write().await;
+                *repo_guard = new_repo;
+            }
+            self.client.install_http_clients(prepared_clients);
+            *cfg_guard = new_cfg.clone();
+        }
         self.downloads
             .set_max_concurrent(new_cfg.max_concurrent_downloads);
         Ok(new_cfg)
@@ -200,8 +226,15 @@ impl BiliEngine {
     }
 
     pub async fn set_cookies(&self, cookie_str: &str) -> Result<Option<UserInfo>> {
-        self.client.set_cookie_string(cookie_str, None).await?;
-        self.client.get_user_info().await
+        // Validate against an isolated ephemeral client FIRST so invalid cookies never
+        // overwrite an existing valid session on disk or in memory.
+        let cfg = self.config.read().await.clone();
+        let probe_client = BiliClient::new_ephemeral_with_cookies(&cfg, cookie_str).await?;
+        let user = probe_client.get_user_info().await?;
+        if user.is_some() {
+            self.client.set_cookie_string(cookie_str, None).await?;
+        }
+        Ok(user)
     }
 
     pub async fn check_and_refresh_cookie(&self, force: bool) -> Result<CookieRefreshResult> {
@@ -226,11 +259,16 @@ impl BiliEngine {
     }
 
     pub async fn delete_history_entry(&self, id: &str, also_remove_repo: bool) -> Result<bool> {
-        let removed = self.history.read().await.remove(id)?;
+        let hist_guard = self.history.clone().read_owned().await;
+        let id_owned = id.to_string();
+        let removed = tokio::task::spawn_blocking(move || hist_guard.remove(&id_owned))
+            .await
+            .map_err(|e| error::BiliError::Other(format!("删除历史记录任务异常: {e}")))??;
         if let Some(entry) = removed {
             if also_remove_repo {
                 let rec = DownloadRepo::make_record(&entry.av_id, entry.qn, entry.page);
-                let _ = self.repo.read().await.remove_record(&rec);
+                let repo_guard = self.repo.clone().read_owned().await;
+                let _ = tokio::task::spawn_blocking(move || repo_guard.remove_record(&rec)).await;
             }
             return Ok(true);
         }
@@ -238,9 +276,15 @@ impl BiliEngine {
     }
 
     pub async fn clear_history(&self, also_clear_repo: bool) -> Result<()> {
-        self.history.read().await.clear()?;
+        let hist_guard = self.history.clone().read_owned().await;
+        tokio::task::spawn_blocking(move || hist_guard.clear())
+            .await
+            .map_err(|e| error::BiliError::Other(format!("清空历史记录任务异常: {e}")))??;
         if also_clear_repo {
-            self.repo.read().await.clear()?;
+            let repo_guard = self.repo.clone().read_owned().await;
+            tokio::task::spawn_blocking(move || repo_guard.clear())
+                .await
+                .map_err(|e| error::BiliError::Other(format!("清空去重库任务异常: {e}")))??;
         }
         Ok(())
     }
@@ -283,7 +327,8 @@ impl BiliEngine {
     }
 
     pub async fn test_webhook(&self, webhook_url: &str) -> Result<()> {
-        let http = self.client.http();
+        let proxy_url = self.config.read().await.proxy_url.clone();
+        let http = notifier::build_webhook_client(proxy_url.as_deref())?;
         notifier::send_webhook(
             &http,
             webhook_url,

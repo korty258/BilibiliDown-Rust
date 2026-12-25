@@ -29,6 +29,9 @@ pub struct BiliClient {
     fingerprint: Arc<RwLock<BTreeMap<String, String>>>,
     refresh_token: Arc<RwLock<Option<String>>>,
     wbi_keys: Arc<RwLock<Option<(WbiKeys, Instant)>>>,
+    fingerprint_lock: Arc<tokio::sync::Mutex<()>>,
+    wbi_lock: Arc<tokio::sync::Mutex<()>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl BiliClient {
@@ -46,8 +49,28 @@ impl BiliClient {
             fingerprint: Arc::new(RwLock::new(BTreeMap::new())),
             refresh_token: Arc::new(RwLock::new(None)),
             wbi_keys: Arc::new(RwLock::new(None)),
+            fingerprint_lock: Arc::new(tokio::sync::Mutex::new(())),
+            wbi_lock: Arc::new(tokio::sync::Mutex::new(())),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         Ok(client)
+    }
+
+    /// Build an isolated, non-persisting `BiliClient` preloaded with candidate cookies
+    /// for validating login state before overwriting the active session on disk.
+    pub(crate) async fn new_ephemeral_with_cookies(
+        cfg: &AppConfig,
+        raw_cookie: &str,
+    ) -> Result<Self> {
+        let cfg_arc = Arc::new(RwLock::new(cfg.clone()));
+        let client = Self::new(cfg_arc, cfg)?;
+        let parsed = parse_cookie_str(raw_cookie);
+        *client.cookies.write().await = parsed;
+        Ok(client)
+    }
+
+    pub(crate) async fn lock_cookie_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.refresh_lock.lock().await
     }
 
     pub fn http(&self) -> Client {
@@ -68,18 +91,29 @@ impl BiliClient {
             .clone()
     }
 
-    /// Rebuild HTTP clients from updated config (e.g. proxy, TLS, user-agent).
-    /// Builds all three clients before swapping so an invalid config leaves existing clients intact.
-    pub fn reload_http_clients(&self, cfg: &AppConfig) -> Result<()> {
+    /// Build new HTTP clients without mutating existing ones (supports validate-then-persist-then-swap).
+    pub(crate) fn prepare_http_clients(&self, cfg: &AppConfig) -> Result<(Client, Client, Client)> {
         let new_http = build_reqwest_client(cfg, true, true)?;
         let new_no_redirect = build_reqwest_client(cfg, false, true)?;
         let new_media_http = build_reqwest_client(cfg, true, false)?;
+        Ok((new_http, new_no_redirect, new_media_http))
+    }
+
+    pub(crate) fn install_http_clients(&self, clients: (Client, Client, Client)) {
+        let (new_http, new_no_redirect, new_media_http) = clients;
         *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_http;
         *self
             .no_redirect_http
             .write()
             .unwrap_or_else(|e| e.into_inner()) = new_no_redirect;
         *self.media_http.write().unwrap_or_else(|e| e.into_inner()) = new_media_http;
+    }
+
+    /// Rebuild HTTP clients from updated config (e.g. proxy, TLS, user-agent).
+    /// Builds all three clients before swapping so an invalid config leaves existing clients intact.
+    pub fn reload_http_clients(&self, cfg: &AppConfig) -> Result<()> {
+        let clients = self.prepare_http_clients(cfg)?;
+        self.install_http_clients(clients);
         Ok(())
     }
 
@@ -203,7 +237,12 @@ impl BiliClient {
     }
 
     /// Ensure basic anti-bot fingerprint cookies (`buvid3`, `buvid4`, `b_lsid`, `_uuid`) exist.
+    /// Serialized with a single-flight mutex to avoid concurrent thundering-herd requests.
     pub async fn ensure_fingerprint(&self) {
+        if !self.fingerprint.read().await.is_empty() {
+            return;
+        }
+        let _flight = self.fingerprint_lock.lock().await;
         if !self.fingerprint.read().await.is_empty() {
             return;
         }
@@ -269,7 +308,10 @@ impl BiliClient {
         format_cookie_map(&merged)
     }
 
-    pub async fn build_api_headers(&self, referer: &str) -> HeaderMap {
+    /// Build API headers scoped strictly to `target_url`.
+    /// Login cookies and `Origin` are ONLY attached when `target_url` is `https://`
+    /// and its host is `bilibili.com` or a subdomain of `.bilibili.com`.
+    pub async fn build_api_headers_for_url(&self, target_url: &str, referer: &str) -> HeaderMap {
         let ua = self.config.read().await.user_agent.clone();
         let mut headers = HeaderMap::new();
         if let Ok(v) = HeaderValue::from_str(&ua) {
@@ -278,14 +320,22 @@ impl BiliClient {
         if let Ok(v) = HeaderValue::from_str(referer) {
             headers.insert(REFERER, v);
         }
-        headers.insert(ORIGIN, HeaderValue::from_static("https://www.bilibili.com"));
-        let cookie_str = self.combined_cookie_header().await;
-        if !cookie_str.is_empty() {
-            if let Ok(v) = HeaderValue::from_str(&cookie_str) {
-                headers.insert(COOKIE, v);
+        if is_bilibili_https_url(target_url) {
+            headers.insert(ORIGIN, HeaderValue::from_static("https://www.bilibili.com"));
+            let cookie_str = self.combined_cookie_header().await;
+            if !cookie_str.is_empty() {
+                if let Ok(v) = HeaderValue::from_str(&cookie_str) {
+                    headers.insert(COOKIE, v);
+                }
             }
         }
         headers
+    }
+
+    /// Backward-compatible wrapper that derives target domain eligibility from `referer`.
+    /// Prefer `build_api_headers_for_url` whenever the concrete request URL is known.
+    pub async fn build_api_headers(&self, referer: &str) -> HeaderMap {
+        self.build_api_headers_for_url(referer, referer).await
     }
 
     pub async fn build_media_headers(&self, av_id: &str) -> HeaderMap {
@@ -303,39 +353,113 @@ impl BiliClient {
     }
 
     pub async fn get_json(&self, url: &str, referer: &str) -> Result<Value> {
-        let headers = self.build_api_headers(referer).await;
+        let headers = self.build_api_headers_for_url(url, referer).await;
         let resp = self
             .http()
             .get(url)
             .headers(headers)
             .timeout(Duration::from_secs(20))
             .send()
-            .await?;
+            .await
+            .map_err(|e| {
+                let safe_url = sanitize_url_for_log(url);
+                BiliError::Other(format!(
+                    "HTTP request to {safe_url} failed: {}",
+                    sanitize_error_text(&e.to_string())
+                ))
+            })?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let text = resp.text().await.map_err(|e| {
+            let safe_url = sanitize_url_for_log(url);
+            BiliError::Other(format!(
+                "Failed reading response body from {safe_url}: {}",
+                sanitize_error_text(&e.to_string())
+            ))
+        })?;
         let val: Value = serde_json::from_str(&text).map_err(|e| {
             let preview: String = text.chars().take(200).collect();
+            let safe_url = sanitize_url_for_log(url);
             BiliError::Other(format!(
-                "Failed to decode JSON from {url} (HTTP {status}): {e} (preview: {preview})"
+                "Failed to decode JSON from {safe_url} (HTTP {status}): {e} (preview: {preview})"
             ))
         })?;
         Ok(val)
     }
 
     pub async fn get_text(&self, url: &str, referer: &str) -> Result<String> {
-        let headers = self.build_api_headers(referer).await;
+        let headers = self.build_api_headers_for_url(url, referer).await;
         let resp = self
             .http()
             .get(url)
             .headers(headers)
             .timeout(Duration::from_secs(20))
             .send()
-            .await?;
-        Ok(resp.text().await?)
+            .await
+            .map_err(|e| {
+                let safe_url = sanitize_url_for_log(url);
+                BiliError::Other(format!(
+                    "HTTP request to {safe_url} failed: {}",
+                    sanitize_error_text(&e.to_string())
+                ))
+            })?;
+        resp.text().await.map_err(|e| {
+            let safe_url = sanitize_url_for_log(url);
+            BiliError::Other(format!(
+                "Failed reading text from {safe_url}: {}",
+                sanitize_error_text(&e.to_string())
+            ))
+        })
+    }
+
+    /// Fetch text from a public CDN resource (such as subtitles) WITHOUT attaching cookies.
+    pub async fn get_public_text(&self, url: &str, referer: &str) -> Result<String> {
+        let ua = self.config.read().await.user_agent.clone();
+        let mut headers = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(&ua) {
+            headers.insert(USER_AGENT, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(referer) {
+            headers.insert(REFERER, v);
+        }
+        let resp = self
+            .http()
+            .get(url)
+            .headers(headers)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| {
+                let safe_url = sanitize_url_for_log(url);
+                BiliError::Other(format!(
+                    "HTTP request to {safe_url} failed: {}",
+                    sanitize_error_text(&e.to_string())
+                ))
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let safe_url = sanitize_url_for_log(url);
+            return Err(BiliError::Other(format!(
+                "HTTP {status} fetching resource {safe_url}"
+            )));
+        }
+        resp.text().await.map_err(|e| {
+            let safe_url = sanitize_url_for_log(url);
+            BiliError::Other(format!(
+                "Failed reading text from {safe_url}: {}",
+                sanitize_error_text(&e.to_string())
+            ))
+        })
     }
 
     /// Fetch and cache WBI `img_key` + `sub_key` from `/x/web-interface/nav` with a TTL.
+    /// Serialized with a single-flight mutex to avoid concurrent thundering-herd requests.
     pub async fn get_wbi_keys(&self) -> Result<WbiKeys> {
+        if let Some((keys, fetched_at)) = self.wbi_keys.read().await.clone() {
+            if fetched_at.elapsed() < WBI_KEY_TTL {
+                return Ok(keys);
+            }
+        }
+        let _flight = self.wbi_lock.lock().await;
         if let Some((keys, fetched_at)) = self.wbi_keys.read().await.clone() {
             if fetched_at.elapsed() < WBI_KEY_TTL {
                 return Ok(keys);
@@ -416,12 +540,21 @@ impl BiliClient {
                 "https://www.bilibili.com/",
             )
             .await?;
-        // Do not mistake network challenges or malformed responses for an expired login.
-        #[cfg(target_os = "android")]
+        // Do not mistake network challenges, risk control (-352/-412), or malformed responses
+        // for an expired login on ANY platform.
         match json.get("code").and_then(Value::as_i64) {
             Some(-101) => return Ok(None),
             Some(0) if json.pointer("/data/isLogin").is_some_and(Value::is_boolean) => (),
-            _ => return Err(BiliError::Auth("无法确认登录状态".into())),
+            Some(code) => {
+                let msg = json
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("无法确认登录状态");
+                return Err(BiliError::Auth(format!(
+                    "无法确认登录状态 (code={code}): {msg}"
+                )));
+            }
+            None => return Err(BiliError::Auth("无法确认登录状态：响应格式异常".into())),
         }
         let is_login = json
             .pointer("/data/isLogin")
@@ -473,11 +606,12 @@ impl BiliClient {
         };
         let aid = bv_to_av(bv_id)?;
         let referer = format!("https://www.bilibili.com/video/{bv_id}");
-        let headers = self.build_api_headers(&referer).await;
+        let like_url = "https://api.bilibili.com/x/web-interface/archive/like";
+        let headers = self.build_api_headers_for_url(like_url, &referer).await;
 
         let resp = self
             .http()
-            .post("https://api.bilibili.com/x/web-interface/archive/like")
+            .post(like_url)
             .headers(headers)
             .form(&[
                 ("aid", aid.to_string()),
@@ -494,10 +628,13 @@ impl BiliClient {
     /// Log out on Bilibili passport and clear local cookies.
     pub async fn logout(&self) -> Result<()> {
         if let Some(csrf) = self.csrf().await {
-            let headers = self.build_api_headers("https://www.bilibili.com/").await;
+            let exit_url = "https://passport.bilibili.com/login/exit/v2";
+            let headers = self
+                .build_api_headers_for_url(exit_url, "https://www.bilibili.com/")
+                .await;
             let _ = self
                 .http()
-                .post("https://passport.bilibili.com/login/exit/v2")
+                .post(exit_url)
                 .headers(headers)
                 .form(&[("biliCSRF", csrf)])
                 .send()
@@ -505,6 +642,84 @@ impl BiliClient {
         }
         self.clear_cookies().await
     }
+}
+
+/// Strictly check whether `target_url` uses HTTPS and targets `bilibili.com` or `.bilibili.com`.
+pub(crate) fn is_bilibili_https_url(target_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(target_url.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "bilibili.com" || host.ends_with(".bilibili.com")
+}
+
+/// Redact userinfo and sensitive query parameters from a URL string before logging or returning errors.
+pub(crate) fn sanitize_url_for_log(raw: &str) -> String {
+    const SENSITIVE_KEYS: &[&str] = &[
+        "csrf",
+        "bili_jct",
+        "token",
+        "refresh_token",
+        "access_token",
+        "qrcode_key",
+        "auth_code",
+        "sessdata",
+        "dedeuserid",
+        "refresh_csrf",
+        "signature",
+        "sign",
+        "key",
+        "secret",
+        "password",
+        "pass",
+    ];
+    if let Ok(mut parsed) = reqwest::Url::parse(raw.trim()) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                if SENSITIVE_KEYS
+                    .iter()
+                    .any(|s| lower == *s || lower.contains("token") || lower.contains("csrf"))
+                {
+                    (k.into_owned(), "REDACTED".to_string())
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect();
+        if parsed.query().is_some() {
+            parsed.query_pairs_mut().clear().extend_pairs(pairs);
+        }
+        return parsed.to_string();
+    }
+    sanitize_error_text(raw)
+}
+
+/// Best-effort redaction for free-form error text containing URLs or credentials.
+pub(crate) fn sanitize_error_text(text: &str) -> String {
+    static USERINFO_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static QUERY_SECRET_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let step1 = USERINFO_RE
+        .get_or_init(|| regex::Regex::new(r"://[^/\s@]+@").unwrap())
+        .replace_all(text, "://REDACTED@");
+    QUERY_SECRET_RE
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"(?i)([?&](?:csrf|bili_jct|refresh_csrf|qrcode_key|auth_code|sessdata|dedeuserid|signature|sign|key|secret|password|[^=&\s]*(?:token|csrf))=)[^&\s#)]+",
+            )
+            .unwrap()
+        })
+        .replace_all(&step1, "${1}REDACTED")
+        .into_owned()
 }
 
 fn build_reqwest_client(
@@ -529,18 +744,27 @@ fn build_reqwest_client(
     }
     if let Some(ref proxy_url) = cfg.proxy_url {
         if !proxy_url.trim().is_empty() {
-            let proxy = reqwest::Proxy::all(proxy_url)
-                .map_err(|e| BiliError::Config(format!("Invalid proxy URL '{proxy_url}': {e}")))?;
+            let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| {
+                let safe = sanitize_url_for_log(proxy_url);
+                BiliError::Config(format!("Invalid proxy URL '{safe}': {e}"))
+            })?;
             builder = builder.proxy(proxy);
         }
     }
     Ok(builder.build()?)
 }
 
-/// Parse cookies in either `k=v; k2=v2` or Java `HttpCookie` list `[k=v, k2=v2]` format.
+/// Parse cookies in `Cookie: k=v; ...`, `k=v; k2=v2`, or Java `HttpCookie` list `[k=v, k2=v2]` format.
 pub fn parse_cookie_str(raw: &str) -> BTreeMap<String, String> {
+    static COOKIE_PREFIX_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let mut map = BTreeMap::new();
-    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    let stripped = COOKIE_PREFIX_RE
+        .get_or_init(|| regex::Regex::new(r"(?i)^\s*cookie\s*:\s*").unwrap())
+        .replace(raw, "");
+    let trimmed = stripped
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     let splitter = if trimmed.contains(';') { ';' } else { ',' };
     for part in trimmed.split(splitter) {
         if let Some((k, v)) = part.trim().split_once('=') {
