@@ -73,23 +73,24 @@
 
 ## 下载与安装
 
-> **v0.4.1 平台说明**
+> **v1.0.0-pre.1 平台说明**
 >
-> Windows 11（NTFS）已通过核心功能验收。**macOS 和 Linux 未经实机验证**，请先用小任务试下载，确认暂停、续传和音视频合并正常。
+> Windows 11（NTFS）与 **Android 12+（API 31+）** 已完成核心功能验证。**macOS 和 Linux 未经实机验证**，请先用小任务试下载，确认暂停、续传和音视频合并正常。
 
 ### 方式一：下载预编译发行版（推荐）
 
 前往 [GitHub Releases](https://github.com/korty258/BilibiliDown-Rust/releases) 获取最新版本（完整变更日志见 [CHANGELOG.md](CHANGELOG.md)）：
 
-| 平台 | 桌面端安装包 | 命令行工具（CLI） | FFmpeg 说明 |
+| 平台 | 桌面端 / 移动端安装包 | 命令行工具（CLI） | FFmpeg / 运行说明 |
 | --- | --- | --- | --- |
 | **Windows (x64)** | `*_x64-setup.exe` | `bili-windows-x86_64.exe` | 安装包已内置 `ffmpeg.exe`，零配置即用 |
 | **macOS (Apple Silicon)** | `*.dmg` | `bili-macos-aarch64` | 需预先安装：`brew install ffmpeg` |
 | **Linux (x64)** | `*.AppImage` / `*.deb` | `bili-linux-x86_64` | 需预先安装：`sudo apt install ffmpeg` |
+| **Android (12+ / API 31+)** | `*-arm64-v8a.apk` / `*-universal.apk` | - | 原生 `MediaMuxer` + `MediaStore` 导出至 `Download/BilibiliDown`，无需 FFmpeg（支持 Keystore AES-GCM 加密凭据、系统分享与后台前台服务；若发行版未配置签名密钥则附带 `*-unsigned.apk`，需自行签名后安装） |
 
 ### 方式二：从源码构建
 
-> 前置环境：Rust stable、Node.js 20+（仅构建桌面端需要）、FFmpeg（Linux 构建桌面端另需 WebKitGTK/AppIndicator 系统依赖）。
+> 前置环境：Rust stable、Node.js **22.18+**（运行 `npm test` 原生 TypeScript 单测需 Node.js 22.18+；仅执行前端构建兼容 Node.js 20+）、FFmpeg（Linux 构建桌面端另需 WebKitGTK/AppIndicator 系统依赖；Android 构建另需 JDK 17、Android SDK/NDK 与 `aarch64-linux-android` / `x86_64-linux-android` Rust target）。
 
 ```bash
 # 1. 运行代码格式、Clippy 与全量单元/集成测试
@@ -97,13 +98,18 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# 2. 启动 Tauri 2 桌面端开发模式
+# 2. 启动 Tauri 2 桌面端开发模式（或执行前端 lint / 单测 / 构建）
 cd apps/desktop
 npm install
+npm run lint
+npm test
 npm run tauri dev
 
 # 3. 打包当前平台桌面安装包
 npm run tauri build
+
+# 4. 构建 Android APK（需提前配置 ANDROID_HOME 与 NDK_HOME）
+npm run tauri -- android build --apk --ci --target aarch64 x86_64
 ```
 
 ---
@@ -185,8 +191,11 @@ stop.bv.bounds = exclude
 │   │   └── tests/              # 离线 Mock HTTP 健壮性集成测试
 │   └── bili-cli/               # 命令行工具 `bili`
 ├── apps/
-│   └── desktop/                # Tauri 2 + React 19 + TypeScript 桌面客户端
-└── .github/workflows/          # 三端 CI 门禁（fmt / clippy / test）与自动打包发版流水线
+│   └── desktop/                # Tauri 2 + React 19 + TypeScript 桌面端与 Android 客户端
+│       ├── src/                # 桌面端与移动端共享前端
+│       ├── src-tauri/          # Rust Tauri 桥接与 Android 原生 Kotlin 代码
+│       └── tests/              # 前端 Node 原生单元测试
+└── .github/workflows/          # 桌面端 / Android CI 门禁与自动打包发版流水线
 ```
 
 ---

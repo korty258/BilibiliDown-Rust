@@ -9,6 +9,7 @@ apps/desktop/src-tauri/gen/android/.kotlin/
 # Node / Frontend
 apps/desktop/node_modules/
 apps/desktop/dist/
+e2e/node_modules/
 
 # Runtime user config, credentials & downloads (NEVER commit secrets!)
 config/
@@ -36,3 +37,8 @@ Thumbs.db
 *.keystore
 keystore.properties
 **/keystore.properties
+
+# Internal non-public notes & drafts
+Neon/
+2026-12-13_220522_ROBUSTNESS_IMPROVEMENTS.md
+docs/handover/

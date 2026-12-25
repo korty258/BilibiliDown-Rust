@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.3.0)"
+        description: "Release tag name (e.g. v1.0.0-pre.1)"
         required: true
 
 permissions:
@@ -15,22 +15,62 @@ permissions:
 
 jobs:
   prepare-notes:
-    name: Extract Release Notes
+    name: Validate Version & Extract Release Notes
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       notes: ${{ steps.meta.outputs.notes }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      android_signed: ${{ steps.meta.outputs.android_signed }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Extract changelog section and build release notes
-        id: meta
+      - name: Resolve target tag
+        id: tag_ref
         shell: bash
         run: |
           set -euo pipefail
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag_ref.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Validate version consistency across manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag_ref.outputs.tag }}"
+          EXPECTED="${TAG#v}"
+          CARGO_VER=$(awk -F'"' '
+            /^\[workspace\.package\]/ { in_ws=1; next }
+            /^\[/ { in_ws=0 }
+            in_ws && $1 ~ /^[[:space:]]*version[[:space:]]*=/ { print $2; exit }
+          ' Cargo.toml)
+          PKG_VER=$(node -p "require('./apps/desktop/package.json').version")
+          TAURI_VER=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+
+          echo "Tag version   : ${EXPECTED}"
+          echo "Cargo.toml    : ${CARGO_VER}"
+          echo "package.json  : ${PKG_VER}"
+          echo "tauri.conf    : ${TAURI_VER}"
+
+          if [ "$CARGO_VER" != "$EXPECTED" ] || [ "$PKG_VER" != "$EXPECTED" ] || [ "$TAURI_VER" != "$EXPECTED" ]; then
+            echo "::error::Version mismatch! Tag '${TAG}' expects '${EXPECTED}', but found Cargo.toml='${CARGO_VER}', package.json='${PKG_VER}', tauri.conf.json='${TAURI_VER}'."
+            exit 1
+          fi
+
+      - name: Extract changelog section and build release notes
+        id: meta
+        shell: bash
+        env:
+          HAS_KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag_ref.outputs.tag }}"
           REPO="${GITHUB_REPOSITORY}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           if [[ "$TAG" == *-* ]]; then
@@ -38,6 +78,17 @@ jobs:
           else
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
+
+          if [ "$HAS_KS_B64" = "true" ] && [ "$HAS_KS_PASS" = "true" ] && [ "$HAS_KEY_ALIAS" = "true" ] && [ "$HAS_KEY_PASS" = "true" ]; then
+            ANDROID_SIGNED="true"
+            ANDROID_ASSET='`*-arm64-v8a.apk` / `*-universal.apk`'
+            ANDROID_NOTE='原生 `MediaMuxer` + `MediaStore` 导出，无需 FFmpeg（已签名 Release APK）'
+          else
+            ANDROID_SIGNED="false"
+            ANDROID_ASSET='`*-arm64-v8a-unsigned.apk` / `*-universal-unsigned.apk`'
+            ANDROID_NOTE='原生 `MediaMuxer` + `MediaStore` 导出，无需 FFmpeg（仓库未配置签名密钥，需自行签名后安装 / Unsigned APK）'
+          fi
+          echo "android_signed=${ANDROID_SIGNED}" >> "$GITHUB_OUTPUT"
 
           # Extract exact section for TAG from CHANGELOG.md, trimming leading/trailing blank lines and divider
           SECTION=$(awk -v tag="$TAG" '
@@ -74,9 +125,11 @@ jobs:
             echo "| **Windows (x64)** | \`*_x64-setup.exe\` | \`bili-windows-x86_64.exe\` | 已内置 \`ffmpeg.exe\`，开箱即用 / Bundled \`ffmpeg.exe\` |"
             echo "| **macOS (Apple Silicon)** | \`*.dmg\` | \`bili-macos-aarch64\` | 需安装 FFmpeg：\`brew install ffmpeg\` |"
             echo "| **Linux (x64)** | \`*.AppImage\` / \`*.deb\` | \`bili-linux-x86_64\` | 需安装 FFmpeg：\`sudo apt install ffmpeg\` |"
-            echo "| **Android (12+ / API 31+)** | \`*-arm64-v8a.apk\` / \`*-universal.apk\` | - | 原生 \`MediaMuxer\` + \`MediaStore\` 导出，无需 FFmpeg |"
+            echo "| **Android (12+ / API 31+)** | ${ANDROID_ASSET} | - | ${ANDROID_NOTE} |"
             echo ""
-            echo "> **便携模式 / Portable Mode**：在可执行文件同级目录下放置空文件 \`portable\`，即可将配置与历史数据保存在同级 \`config/\` 目录。"
+            echo "> **校验完整性 / Checksums**：请使用同版本附件 \`SHA256SUMS.txt\` 校验下载文件完整性。"
+            echo ">"
+            echo "> **便携模式 / Portable Mode**：在桌面端可执行文件同级目录下放置空文件 \`portable\`，即可将配置与历史数据保存在同级 \`config/\` 目录。"
             echo ""
             if [ -n "$PREV_TAG" ]; then
               echo "**完整提交对比 / Full Changelog**: https://github.com/${REPO}/compare/${PREV_TAG}...${TAG}"
@@ -101,6 +154,8 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-notes.outputs.tag }}
 
       - uses: actions/setup-node@v4
         with:
@@ -122,7 +177,7 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
-      - name: Build & Upload Tauri Desktop Release
+      - name: Build & Upload Tauri Desktop Release (Draft)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -131,7 +186,7 @@ jobs:
           tagName: ${{ needs.prepare-notes.outputs.tag }}
           releaseName: "BilibiliDown Rust ${{ needs.prepare-notes.outputs.tag }}"
           releaseBody: ${{ needs.prepare-notes.outputs.notes }}
-          releaseDraft: false
+          releaseDraft: true
           prerelease: ${{ needs.prepare-notes.outputs.prerelease == 'true' }}
           args: ${{ matrix.args }}
 
@@ -154,18 +209,173 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-notes.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build bili-cli release binary
-        run: cargo build --release -p bili-cli
+        run: cargo build --release --locked -p bili-cli
       - name: Prepare artifact
         shell: bash
         run: cp "${{ matrix.bin }}" "${{ matrix.artifact }}"
-      - name: Upload CLI binary to GitHub Release
+      - name: Upload CLI binary to Draft Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare-notes.outputs.tag }}
+          draft: true
           prerelease: ${{ needs.prepare-notes.outputs.prerelease == 'true' }}
           files: ${{ matrix.artifact }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-android:
+    name: Build Android Release APKs
+    needs: [prepare-notes, publish-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-notes.outputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK & Build-Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_VERSION="27.2.12479018"
+          sdkmanager --install "ndk;${NDK_VERSION}" "platform-tools" "platforms;android-37" "build-tools;35.0.0" || \
+            sdkmanager --install "ndk;${NDK_VERSION}" "platform-tools"
+          NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          echo "NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-release
+
+      - name: Install frontend dependencies & build dist
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Prepare optional Android signing keystore
+        id: signing
+        if: needs.prepare-notes.outputs.android_signed == 'true'
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KS_PATH="${RUNNER_TEMP}/android-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+          echo "keystore_path=${KS_PATH}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_KEYSTORE_PATH=${KS_PATH}" >> "$GITHUB_ENV"
+
+      - name: Build Android Release APKs (arm64-v8a & universal)
+        working-directory: apps/desktop
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          npm run tauri -- android build --apk --ci --target aarch64 --split-per-abi
+          npm run tauri -- android build --apk --ci --target aarch64 x86_64
+
+      - name: Stage & verify Android APKs
+        id: android_artifacts
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare-notes.outputs.tag }}
+          SIGNED: ${{ needs.prepare-notes.outputs.android_signed }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="android-release-apks"
+          mkdir -p "$OUT_DIR"
+          APK_ROOT="apps/desktop/src-tauri/gen/android/app/build/outputs/apk"
+
+          ARM64_SRC=$(find "$APK_ROOT" -type f -path "*release*" -name "*arm64-v8a*.apk" | head -n 1 || true)
+          UNIV_SRC=$(find "$APK_ROOT" -type f -path "*release*" -name "*universal*.apk" | head -n 1 || true)
+
+          if [ -z "$UNIV_SRC" ]; then
+            echo "::error::Universal Android release APK not found under ${APK_ROOT}"
+            find "$APK_ROOT" -maxdepth 5 || true
+            exit 1
+          fi
+
+          if [ "$SIGNED" = "true" ]; then
+            SUFFIX=""
+          else
+            SUFFIX="-unsigned"
+            echo "::warning::Android signing secrets are not configured; uploading unsigned APKs matching build.gradle.kts conditional signing."
+          fi
+
+          if [ -n "$ARM64_SRC" ]; then
+            cp "$ARM64_SRC" "${OUT_DIR}/BilibiliDown-${TAG}-arm64-v8a${SUFFIX}.apk"
+          fi
+          cp "$UNIV_SRC" "${OUT_DIR}/BilibiliDown-${TAG}-universal${SUFFIX}.apk"
+
+          # Verify non-empty APKs and alignment/signature when build-tools are present
+          BT_DIR=$(ls -1d "${ANDROID_HOME}"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+          for apk in "${OUT_DIR}"/*.apk; do
+            test -s "$apk"
+            if [ -n "$BT_DIR" ] && [ -x "${BT_DIR}/zipalign" ]; then
+              "${BT_DIR}/zipalign" -c -P 16 4 "$apk"
+            fi
+            if [ "$SIGNED" = "true" ] && [ -n "$BT_DIR" ] && [ -x "${BT_DIR}/apksigner" ]; then
+              "${BT_DIR}/apksigner" verify "$apk"
+            fi
+          done
+          ls -lh "$OUT_DIR"
+
+      - name: Upload Android APKs to Draft Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-notes.outputs.tag }}
+          draft: true
+          prerelease: ${{ needs.prepare-notes.outputs.prerelease == 'true' }}
+          files: android-release-apks/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean up temporary keystore
+        if: always() && steps.signing.outputs.keystore_path != ''
+        shell: bash
+        run: rm -f "${{ steps.signing.outputs.keystore_path }}"
+
+  finalize-release:
+    name: Generate SHA256SUMS & Publish Release
+    needs: [prepare-notes, publish-desktop, publish-cli, publish-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate SHA256SUMS.txt and publish completed release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare-notes.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "$TAG" --dir release-assets --clobber
+          (
+            cd release-assets
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+          gh release upload "$TAG" release-assets/SHA256SUMS.txt --clobber
+          gh release edit "$TAG" --draft=false

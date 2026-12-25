@@ -73,23 +73,24 @@ Structured as a clean **Cargo Workspace**, it decouples the pure async core engi
 
 ## Download & Installation
 
-> **Platform support for v0.4.1**
+> **Platform support for v1.0.0-pre.1**
 >
-> Core functionality was tested on Windows 11 (NTFS). **macOS and Linux are unverified on native hardware.** Try a small download first to check pause, resume, and audio/video merging.
+> Core functionality has been verified on Windows 11 (NTFS) and **Android 12+ (API 31+)**. **macOS and Linux are unverified on native hardware.** Try a small download first to check pause, resume, and audio/video merging.
 
 ### Option 1: Prebuilt Releases (Recommended)
 
 Download the latest release from [GitHub Releases](https://github.com/korty258/BilibiliDown-Rust/releases) (see [CHANGELOG.md](CHANGELOG.md) for release notes):
 
-| Platform | Desktop Installer | CLI Binary | FFmpeg Note |
+| Platform | Desktop / Mobile Installer | CLI Binary | FFmpeg / Runtime Note |
 | --- | --- | --- | --- |
 | **Windows (x64)** | `*_x64-setup.exe` | `bili-windows-x86_64.exe` | `ffmpeg.exe` bundled in installer — zero setup |
 | **macOS (Apple Silicon)** | `*.dmg` | `bili-macos-aarch64` | Install FFmpeg via `brew install ffmpeg` |
 | **Linux (x64)** | `*.AppImage` / `*.deb` | `bili-linux-x86_64` | Install FFmpeg via `sudo apt install ffmpeg` |
+| **Android (12+ / API 31+)** | `*-arm64-v8a.apk` / `*-universal.apk` | - | Native `MediaMuxer` + `MediaStore` export to `Download/BilibiliDown` — no FFmpeg required (Android Keystore AES-GCM credentials, share intents, foreground service; if release signing secrets are not configured, `*-unsigned.apk` is published) |
 
 ### Option 2: Build from Source
 
-> Prerequisites: Rust stable, Node.js 20+ (desktop app only), FFmpeg (plus WebKitGTK/AppIndicator dev packages on Linux).
+> Prerequisites: Rust stable, Node.js **22.18+** (`npm test` relies on native TypeScript type stripping; frontend builds alone work on Node.js 20+), FFmpeg (plus WebKitGTK/AppIndicator dev packages on Linux; JDK 17, Android SDK/NDK, and `aarch64-linux-android` / `x86_64-linux-android` Rust targets for Android builds).
 
 ```bash
 # 1. Run formatting, Clippy lints, and all unit + Mock HTTP integration tests
@@ -97,13 +98,18 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# 2. Launch the Tauri 2 desktop app in dev mode
+# 2. Launch the Tauri 2 desktop app in dev mode (or run lint / unit tests / build)
 cd apps/desktop
 npm install
+npm run lint
+npm test
 npm run tauri dev
 
 # 3. Build a native installer for your platform
 npm run tauri build
+
+# 4. Build Android APKs (requires ANDROID_HOME and NDK_HOME)
+npm run tauri -- android build --apk --ci --target aarch64 x86_64
 ```
 
 ---
@@ -185,8 +191,11 @@ stop.bv.bounds = exclude
 │   │   └── tests/              # Offline Mock HTTP robustness integration tests
 │   └── bili-cli/               # Command-line interface (`bili`)
 ├── apps/
-│   └── desktop/                # Tauri 2 + React 19 + TypeScript desktop app
-└── .github/workflows/          # Cross-platform CI (fmt / clippy / test) & automated release pipelines
+│   └── desktop/                # Tauri 2 + React 19 + TypeScript desktop & Android app
+│       ├── src/                # Shared desktop & mobile frontend
+│       ├── src-tauri/          # Rust Tauri bridge & native Android Kotlin layer
+│       └── tests/              # Frontend Node unit tests
+└── .github/workflows/          # Desktop & Android CI gates and automated release pipelines
 ```
 
 ---

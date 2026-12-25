@@ -11,7 +11,7 @@ env:
 
 jobs:
   frontend:
-    name: Frontend TypeCheck & Build
+    name: Frontend Lint, Test & Build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -24,10 +24,20 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
       - run: npm ci
+      - run: npm run lint
+      - run: npm test
       - run: npm run build
+      - name: Upload built frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: apps/desktop/dist
+          if-no-files-found: error
+          retention-days: 1
 
   rust:
     name: Rust Test & Check (${{ matrix.os }})
+    needs: frontend
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -35,11 +45,11 @@ jobs:
         os: [ubuntu-22.04, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Download built frontend dist
+        uses: actions/download-artifact@v4
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
+          name: frontend-dist
+          path: apps/desktop/dist
       - name: Install Linux Tauri system dependencies
         if: runner.os == 'Linux'
         run: |
@@ -49,14 +59,62 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Build frontend dist for Tauri context
-        working-directory: apps/desktop
-        run: |
-          npm ci
-          npm run build
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy lints
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests
         run: cargo test --workspace
+
+  android:
+    name: Android Rust Check & JVM Unit Tests
+    needs: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Download built frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: apps/desktop/dist
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK & configure cross-compile env
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_VERSION="27.2.12479018"
+          sdkmanager --install "ndk;${NDK_VERSION}" "platform-tools"
+          NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          LLVM_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${LLVM_BIN}/clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-C link-arg=--target=aarch64-linux-android31" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=${LLVM_BIN}/aarch64-linux-android31-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=${LLVM_BIN}/llvm-ar" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-ci
+      - name: Check Android Rust target compilation
+        run: cargo check --locked -p bili-desktop --target aarch64-linux-android
+      - name: Generate Android Gradle bindings & run JVM unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd apps/desktop
+          npm ci
+          npx tauri android build --debug --apk --ci --target aarch64
+          cd src-tauri/gen/android
+          ./gradlew :app:testUniversalDebugUnitTest -x rustBuildArm64Debug -x rustBuildArmDebug -x rustBuildX86Debug -x rustBuildX86_64Debug --no-daemon

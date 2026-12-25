@@ -1,0 +1,9 @@
+{
+  "name": "bilibilidown-e2e",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end automated regression suite for BilibiliDown Rust (Windows VM + Android AVD)",
+  "dependencies": {
+    "playwright-core": "^1.52.0"
+  }
+}

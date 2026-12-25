@@ -1,0 +1,27 @@
+# Auto-detect text files and normalize line endings to LF in the repository.
+* text=auto eol=lf
+
+# Windows scripts and batch files require CRLF.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.webp binary
+*.exe binary
+*.dll binary
+*.so binary
+*.jar binary
+*.zip binary
+*.mp4 binary
+*.m4a binary
+*.mp3 binary
+*.flac binary
+*.woff2 binary
+*.ttf binary
