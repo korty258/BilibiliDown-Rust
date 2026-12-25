@@ -93,12 +93,10 @@ body {
   width: 34px;
   height: 34px;
   border-radius: 10px;
-  background: linear-gradient(135deg, var(--accent), var(--blue));
+  background: transparent;
   display: grid;
   place-items: center;
-  font-weight: 800;
-  color: #fff;
-  font-size: 16px;
+  flex-shrink: 0;
 }
 
 .brand-title {

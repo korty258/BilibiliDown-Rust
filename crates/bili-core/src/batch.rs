@@ -279,14 +279,17 @@ async fn enqueue_batch_clip(
             "  ! 跳过/冲突: {} - {} ({})",
             clip.av_id,
             clip.title,
-            snap.error.clone().unwrap_or_else(|| snap.stage_label.clone())
+            snap.error
+                .clone()
+                .unwrap_or_else(|| snap.stage_label.clone())
         ));
     } else {
         report.tasks_enqueued += 1;
         if snap.stage_label == "等待继续下载" {
-            report
-                .logs
-                .push(format!("  + 已继续队列任务: {} - {}", clip.av_id, clip.title));
+            report.logs.push(format!(
+                "  + 已继续队列任务: {} - {}",
+                clip.av_id, clip.title
+            ));
         } else {
             report
                 .logs
@@ -514,7 +517,10 @@ mod tests {
             .enable_persistence(engine.config.read().await.queue_file_path())
             .await
             .unwrap();
-        let engine = BiliEngine { downloads, ..engine };
+        let engine = BiliEngine {
+            downloads,
+            ..engine
+        };
 
         let mut report = BatchRunReport {
             total_rules: 0,

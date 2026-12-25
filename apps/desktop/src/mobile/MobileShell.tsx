@@ -241,45 +241,36 @@ function BrandMark() {
       aria-hidden="true"
       focusable="false"
     >
-      <defs>
-        <linearGradient
-          id="m-brand-gradient"
-          x1="8"
-          y1="8"
-          x2="33"
-          y2="36"
-          gradientUnits="userSpaceOnUse"
-        >
-          <stop offset="0" stopColor="#ff9dbb" />
-          <stop offset="0.55" stopColor="#fb7299" />
-          <stop offset="1" stopColor="#ec5a86" />
-        </linearGradient>
-      </defs>
       <path
-        d="M15.6 11.7c1.2-1.7 2.8-3.6 4.4-5.3M24.3 11.7c-1.3-1.7-2.8-3.5-4.3-5.2"
+        d="M18.1 11.4 13.6 6.4M21.9 11.4 26.4 6.4"
         fill="none"
-        stroke="var(--m-accent)"
-        strokeWidth="2.4"
+        stroke="#FC6D97"
+        strokeWidth="2.6"
         strokeLinecap="round"
       />
       <rect
         x="4.5"
-        y="10.6"
+        y="10.8"
         width="31"
-        height="24"
-        rx="8"
-        fill="url(#m-brand-gradient)"
+        height="24.2"
+        rx="7"
+        fill="#FC6D97"
+      />
+      <rect
+        x="7.7"
+        y="13.8"
+        width="24.6"
+        height="18.2"
+        rx="4"
+        fill="#1F2836"
       />
       <path
-        d="M17 17.4c0-1 1.1-1.6 1.9-1.1l7 4.5c.8.5.8 1.6 0 2.1l-7 4.7c-.8.5-1.9-.1-1.9-1.1V17.4Z"
-        fill="#fff"
+        d="M16.4 16.9h7.2v5.8h3.7L20 29.5l-7.3-6.8h3.7v-5.8Z"
+        fill="#FFFFFF"
       />
       <path
-        d="M10.1 16.7c1.1-.5 2.2-.8 3.4-.9"
-        fill="none"
-        stroke="rgba(255,255,255,0.78)"
-        strokeWidth="1.6"
-        strokeLinecap="round"
+        d="M18.3 20.6v5.1l4.6-2.55-4.6-2.55Z"
+        fill="#FC6D97"
       />
     </svg>
   );

@@ -343,10 +343,7 @@ mod tests {
                 Some(crate::model::DownloadMode::All),
             )
             .unwrap();
-        assert_eq!(
-            recorded.mode,
-            Some(crate::model::DownloadMode::All)
-        );
+        assert_eq!(recorded.mode, Some(crate::model::DownloadMode::All));
 
         let reloaded = DownloadHistory::open(&path).unwrap();
         let entries = reloaded.list(None);

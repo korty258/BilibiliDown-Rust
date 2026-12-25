@@ -617,9 +617,8 @@ pub(crate) fn parse_playurl_payload_with_meta_and_policy(
             }
             let has_video_track = !video_urls.is_empty();
             if raw_audio_present && has_video_track && !policy.disallowed_mux_audio_ids.is_empty() {
-                all_audios.retain(|item| {
-                    !is_audio_id_disallowed(item, &policy.disallowed_mux_audio_ids)
-                });
+                all_audios
+                    .retain(|item| !is_audio_id_disallowed(item, &policy.disallowed_mux_audio_ids));
             }
             if !all_audios.is_empty() {
                 let preferred_audio: Vec<i32> = policy
@@ -1425,7 +1424,10 @@ mod tests {
                 real_qn,
                 ..
             } => {
-                assert_eq!(real_qn, 32, "must downgrade at or below the requested ceiling");
+                assert_eq!(
+                    real_qn, 32,
+                    "must downgrade at or below the requested ceiling"
+                );
                 assert_eq!(video_urls, vec!["https://cdn.example/avc-32.m4s"]);
             }
             other => panic!("expected Dash, got {other:?}"),

@@ -541,7 +541,7 @@ async fn clear_download_cache(state: State<'_, AppState>) -> Result<CacheCleanRe
     let save_root = PathBuf::from(&cfg.save_path);
     state
         .engine
-        .run_exclusive_save_root_cleanup(&save_root, |root| clean_download_cache(root))
+        .run_exclusive_save_root_cleanup(&save_root, clean_download_cache)
         .await
         .map_err(err_str)
 }
@@ -690,9 +690,7 @@ async fn open_media_file(
 }
 
 #[tauri::command]
-async fn get_notification_status(
-    state: State<'_, AppState>,
-) -> Result<NotificationStatus, String> {
+async fn get_notification_status(state: State<'_, AppState>) -> Result<NotificationStatus, String> {
     #[cfg(target_os = "android")]
     {
         state.media.get_notification_status().await

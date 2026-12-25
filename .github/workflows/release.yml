@@ -20,6 +20,7 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       notes: ${{ steps.meta.outputs.notes }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,6 +33,11 @@ jobs:
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           REPO="${GITHUB_REPOSITORY}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if [[ "$TAG" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
 
           # Extract exact section for TAG from CHANGELOG.md, trimming leading/trailing blank lines and divider
           SECTION=$(awk -v tag="$TAG" '
@@ -68,6 +74,7 @@ jobs:
             echo "| **Windows (x64)** | \`*_x64-setup.exe\` | \`bili-windows-x86_64.exe\` | 已内置 \`ffmpeg.exe\`，开箱即用 / Bundled \`ffmpeg.exe\` |"
             echo "| **macOS (Apple Silicon)** | \`*.dmg\` | \`bili-macos-aarch64\` | 需安装 FFmpeg：\`brew install ffmpeg\` |"
             echo "| **Linux (x64)** | \`*.AppImage\` / \`*.deb\` | \`bili-linux-x86_64\` | 需安装 FFmpeg：\`sudo apt install ffmpeg\` |"
+            echo "| **Android (12+ / API 31+)** | \`*-arm64-v8a.apk\` / \`*-universal.apk\` | - | 原生 \`MediaMuxer\` + \`MediaStore\` 导出，无需 FFmpeg |"
             echo ""
             echo "> **便携模式 / Portable Mode**：在可执行文件同级目录下放置空文件 \`portable\`，即可将配置与历史数据保存在同级 \`config/\` 目录。"
             echo ""
@@ -125,7 +132,7 @@ jobs:
           releaseName: "BilibiliDown Rust ${{ needs.prepare-notes.outputs.tag }}"
           releaseBody: ${{ needs.prepare-notes.outputs.notes }}
           releaseDraft: false
-          prerelease: false
+          prerelease: ${{ needs.prepare-notes.outputs.prerelease == 'true' }}
           args: ${{ matrix.args }}
 
   publish-cli:
@@ -158,6 +165,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare-notes.outputs.tag }}
+          prerelease: ${{ needs.prepare-notes.outputs.prerelease == 'true' }}
           files: ${{ matrix.artifact }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -325,7 +325,24 @@ export default function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-badge">B</div>
+          <div className="brand-badge" aria-hidden="true">
+            <svg viewBox="0 0 40 40" width="34" height="34">
+              <path
+                d="M18.1 11.4 13.6 6.4M21.9 11.4 26.4 6.4"
+                fill="none"
+                stroke="#FC6D97"
+                strokeWidth="2.6"
+                strokeLinecap="round"
+              />
+              <rect x="4.5" y="10.8" width="31" height="24.2" rx="7" fill="#FC6D97" />
+              <rect x="7.7" y="13.8" width="24.6" height="18.2" rx="4" fill="#1F2836" />
+              <path
+                d="M16.4 16.9h7.2v5.8h3.7L20 29.5l-7.3-6.8h3.7v-5.8Z"
+                fill="#FFFFFF"
+              />
+              <path d="M18.3 20.6v5.1l4.6-2.55-4.6-2.55Z" fill="#FC6D97" />
+            </svg>
+          </div>
           <div>
             <div className="brand-title">BilibiliDown</div>
             <div className="brand-sub">Rust + Tauri 2 Engine</div>

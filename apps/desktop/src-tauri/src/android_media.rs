@@ -379,10 +379,7 @@ impl AndroidMediaPlatform {
                 text: format!(
                     "{} · {}",
                     snapshot.title,
-                    snapshot
-                        .error
-                        .as_deref()
-                        .unwrap_or("请打开应用查看详情")
+                    snapshot.error.as_deref().unwrap_or("请打开应用查看详情")
                 ),
                 is_error: true,
                 content_uri: None,
@@ -457,10 +454,7 @@ impl AndroidMediaPlatform {
             })
             .unwrap_or(active[0]);
 
-        let speed_bytes_per_sec: u64 = active
-            .iter()
-            .map(|task| task.speed_bytes_per_sec)
-            .sum();
+        let speed_bytes_per_sec: u64 = active.iter().map(|task| task.speed_bytes_per_sec).sum();
         let progress_percent = if active_count == 1 {
             (primary.progress * 100.0).round().clamp(0.0, 100.0) as u32
         } else {
@@ -540,15 +534,10 @@ impl AndroidMediaPlatform {
             .map_err(|err| err.to_string())
     }
 
-    pub async fn get_notification_status(
-        &self,
-    ) -> std::result::Result<NotificationStatus, String> {
+    pub async fn get_notification_status(&self) -> std::result::Result<NotificationStatus, String> {
         let response = self
             .handle
-            .run_mobile_plugin_async::<GetNotificationStatusResponse>(
-                "getNotificationStatus",
-                (),
-            )
+            .run_mobile_plugin_async::<GetNotificationStatusResponse>("getNotificationStatus", ())
             .await
             .map_err(|err| format!("获取通知状态失败: {err}"))?;
         Ok(NotificationStatus {
@@ -751,9 +740,9 @@ impl DownloadPlatform for AndroidMediaPlatform {
             {
                 Ok(response) => map_export_response(response, &fallback_name),
                 Err(JobInvokeError::Cancelled) => Err(BiliError::Cancelled),
-                Err(JobInvokeError::Plugin(detail)) => {
-                    Err(BiliError::Other(format!("导出失败 [NATIVE_ERROR]: {detail}")))
-                }
+                Err(JobInvokeError::Plugin(detail)) => Err(BiliError::Other(format!(
+                    "导出失败 [NATIVE_ERROR]: {detail}"
+                ))),
             }
         })
     }
@@ -791,9 +780,9 @@ impl DownloadPlatform for AndroidMediaPlatform {
             {
                 Ok(response) => map_export_response(response, &fallback_name).map(Some),
                 Err(JobInvokeError::Cancelled) => Err(BiliError::Cancelled),
-                Err(JobInvokeError::Plugin(detail)) => {
-                    Err(BiliError::Other(format!("导出失败 [NATIVE_ERROR]: {detail}")))
-                }
+                Err(JobInvokeError::Plugin(detail)) => Err(BiliError::Other(format!(
+                    "导出失败 [NATIVE_ERROR]: {detail}"
+                ))),
             }
         })
     }
@@ -939,9 +928,9 @@ fn map_mux_response(response: MuxResponse) -> Result<()> {
     let message = response_message(response.message, "");
     match code.as_str() {
         "CANCELLED" => Err(BiliError::Cancelled),
-        "TARGET_EXISTS" => {
-            Err(BiliError::Other("目标文件已存在，且已关闭自动编号（无覆盖）".into()))
-        }
+        "TARGET_EXISTS" => Err(BiliError::Other(
+            "目标文件已存在，且已关闭自动编号（无覆盖）".into(),
+        )),
         _ => Err(BiliError::Ffmpeg(format!("[{code}] {message}"))),
     }
 }
@@ -952,9 +941,9 @@ fn map_export_response(response: ExportResponse, fallback_name: &str) -> Result<
         let message = response_message(response.message, "");
         return match code.as_str() {
             "CANCELLED" => Err(BiliError::Cancelled),
-            "TARGET_EXISTS" => {
-                Err(BiliError::Other("目标文件已存在，且已关闭自动编号（无覆盖）".into()))
-            }
+            "TARGET_EXISTS" => Err(BiliError::Other(
+                "目标文件已存在，且已关闭自动编号（无覆盖）".into(),
+            )),
             _ => Err(BiliError::Other(format!("导出失败 [{code}]: {message}"))),
         };
     }
@@ -989,7 +978,10 @@ fn response_message(message: Option<String>, fallback: &str) -> String {
 }
 
 fn normalize_extension(extension: &str) -> String {
-    let trimmed = extension.trim().trim_start_matches('.').to_ascii_lowercase();
+    let trimmed = extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
     if trimmed.is_empty() {
         String::new()
     } else {

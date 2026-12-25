@@ -9,9 +9,9 @@ use self::output::{
     verify_staging_non_empty, StagingFile, WorkspaceLease, DUPLICATE_TASK_MSG,
 };
 use self::queue::{
-    load_persisted_queue, save_persisted_queue, ActiveControl, ConcurrencyPermit, DynamicConcurrency,
-    FrozenRequestParams, Generation, PersistedQueueEntry, PublishedMainCheckpoint, QueueState,
-    TaskEntry, TaskId, TaskPhase, WorkerStop,
+    load_persisted_queue, save_persisted_queue, ActiveControl, ConcurrencyPermit,
+    DynamicConcurrency, FrozenRequestParams, Generation, PersistedQueueEntry,
+    PublishedMainCheckpoint, QueueState, TaskEntry, TaskId, TaskPhase, WorkerStop,
 };
 use self::resume::{
     empty_sha256_hex, is_416_verified_complete, parse_content_length_strict, parse_strong_etag,
@@ -298,8 +298,7 @@ impl DownloadManager {
                     total_bytes: entry.snapshot.total_bytes,
                     progress: entry.snapshot.progress,
                     notice: entry.snapshot.notice.clone(),
-                    was_paused: status == TaskStatus::Paused
-                        || entry.phase == TaskPhase::Pausing,
+                    was_paused: status == TaskStatus::Paused || entry.phase == TaskPhase::Pausing,
                     published_main: entry.published_main.clone(),
                 })
             })
@@ -589,8 +588,8 @@ impl DownloadManager {
             let _guard = root_guard;
             clean_fn(&root_owned)
         })
-            .await
-            .map_err(|e| BiliError::Other(format!("清理下载缓存任务异常: {e}")))
+        .await
+        .map_err(|e| BiliError::Other(format!("清理下载缓存任务异常: {e}")))
     }
 
     /// Low-level direct URL download helper sharing the EXACT same workspace locking,
@@ -793,45 +792,45 @@ impl DownloadManager {
                     QueueState::emit(&self.events_tx, &snap);
                     (snap, rx, Some(payload))
                 } else {
-                // D1: Duplicate active/paused request retains its own TaskId and fails immediately.
-                let conflict_snap = DownloadTaskSnapshot {
-                    id: id.clone(),
-                    av_id: req.clip.av_id.clone(),
-                    cid: req.clip.cid,
-                    page: req.clip.page,
-                    title: display_title,
-                    requested_qn: req.qn,
-                    real_qn: req.qn,
-                    mode: frozen.effective_mode,
-                    status: TaskStatus::Failed,
-                    stage_label: "请求冲突".into(),
-                    downloaded_bytes: 0,
-                    total_bytes: 0,
-                    speed_bytes_per_sec: 0,
-                    progress: 0.0,
-                    output_path: None,
-                    content_uri: None,
-                    notice: None,
-                    error: Some(DUPLICATE_TASK_MSG.into()),
-                };
-                let control = ActiveControl::new_settled(conflict_snap.clone());
-                let rx = control.settled_rx.clone();
-                let entry = TaskEntry {
-                    snapshot: conflict_snap.clone(),
-                    request: req.clone(),
-                    frozen,
-                    generation: 1,
-                    phase: TaskPhase::Settled,
-                    control,
-                    workspace: None,
-                    owner_key: None,
-                    has_executor: false,
-                    published_main: None,
-                };
-                q.order.push(id.clone());
-                q.entries.insert(id.clone(), entry);
-                QueueState::emit(&self.events_tx, &conflict_snap);
-                (conflict_snap, rx, None)
+                    // D1: Duplicate active/paused request retains its own TaskId and fails immediately.
+                    let conflict_snap = DownloadTaskSnapshot {
+                        id: id.clone(),
+                        av_id: req.clip.av_id.clone(),
+                        cid: req.clip.cid,
+                        page: req.clip.page,
+                        title: display_title,
+                        requested_qn: req.qn,
+                        real_qn: req.qn,
+                        mode: frozen.effective_mode,
+                        status: TaskStatus::Failed,
+                        stage_label: "请求冲突".into(),
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        speed_bytes_per_sec: 0,
+                        progress: 0.0,
+                        output_path: None,
+                        content_uri: None,
+                        notice: None,
+                        error: Some(DUPLICATE_TASK_MSG.into()),
+                    };
+                    let control = ActiveControl::new_settled(conflict_snap.clone());
+                    let rx = control.settled_rx.clone();
+                    let entry = TaskEntry {
+                        snapshot: conflict_snap.clone(),
+                        request: req.clone(),
+                        frozen,
+                        generation: 1,
+                        phase: TaskPhase::Settled,
+                        control,
+                        workspace: None,
+                        owner_key: None,
+                        has_executor: false,
+                        published_main: None,
+                    };
+                    q.order.push(id.clone());
+                    q.entries.insert(id.clone(), entry);
+                    QueueState::emit(&self.events_tx, &conflict_snap);
+                    (conflict_snap, rx, None)
                 }
             } else {
                 let failed_checkpoint_id = q
@@ -887,55 +886,55 @@ impl DownloadManager {
                         }),
                     )
                 } else {
-                let queued_snap = DownloadTaskSnapshot {
-                    id: id.clone(),
-                    av_id: req.clip.av_id.clone(),
-                    cid: req.clip.cid,
-                    page: req.clip.page,
-                    title: display_title,
-                    requested_qn: req.qn,
-                    real_qn: req.qn,
-                    mode: frozen.effective_mode,
-                    status: TaskStatus::Queued,
-                    stage_label: "等待队列".into(),
-                    downloaded_bytes: 0,
-                    total_bytes: 0,
-                    speed_bytes_per_sec: 0,
-                    progress: 0.0,
-                    output_path: None,
-                    content_uri: None,
-                    notice: None,
-                    error: None,
-                };
-                let signal = TaskSignal::new();
-                let control = ActiveControl::new(signal.clone());
-                let rx = control.settled_rx.clone();
-                let owner_key = frozen.owners_key.clone();
-                let entry = TaskEntry {
-                    snapshot: queued_snap.clone(),
-                    request: req.clone(),
-                    frozen: frozen.clone(),
-                    generation: 1,
-                    phase: TaskPhase::Running,
-                    control,
-                    workspace: None,
-                    owner_key: Some(owner_key.clone()),
-                    has_executor: true,
-                    published_main: None,
-                };
-                q.owners.insert(owner_key, id.clone());
-                q.order.push(id.clone());
-                q.entries.insert(id.clone(), entry);
-                QueueState::emit(&self.events_tx, &queued_snap);
-                let payload = SpawnPayload {
-                    task_id: id.clone(),
-                    generation: 1,
-                    req,
-                    frozen,
-                    signal,
-                    existing_lease: None,
-                };
-                (queued_snap, rx, Some(payload))
+                    let queued_snap = DownloadTaskSnapshot {
+                        id: id.clone(),
+                        av_id: req.clip.av_id.clone(),
+                        cid: req.clip.cid,
+                        page: req.clip.page,
+                        title: display_title,
+                        requested_qn: req.qn,
+                        real_qn: req.qn,
+                        mode: frozen.effective_mode,
+                        status: TaskStatus::Queued,
+                        stage_label: "等待队列".into(),
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        speed_bytes_per_sec: 0,
+                        progress: 0.0,
+                        output_path: None,
+                        content_uri: None,
+                        notice: None,
+                        error: None,
+                    };
+                    let signal = TaskSignal::new();
+                    let control = ActiveControl::new(signal.clone());
+                    let rx = control.settled_rx.clone();
+                    let owner_key = frozen.owners_key.clone();
+                    let entry = TaskEntry {
+                        snapshot: queued_snap.clone(),
+                        request: req.clone(),
+                        frozen: frozen.clone(),
+                        generation: 1,
+                        phase: TaskPhase::Running,
+                        control,
+                        workspace: None,
+                        owner_key: Some(owner_key.clone()),
+                        has_executor: true,
+                        published_main: None,
+                    };
+                    q.owners.insert(owner_key, id.clone());
+                    q.order.push(id.clone());
+                    q.entries.insert(id.clone(), entry);
+                    QueueState::emit(&self.events_tx, &queued_snap);
+                    let payload = SpawnPayload {
+                        task_id: id.clone(),
+                        generation: 1,
+                        req,
+                        frozen,
+                        signal,
+                        existing_lease: None,
+                    };
+                    (queued_snap, rx, Some(payload))
                 }
             }
         };
@@ -1109,10 +1108,7 @@ impl DownloadManager {
                     }
                 }
                 Err(e) => {
-                    cleanup_err = Some(format!(
-                        "清理临时工作区失败: {}",
-                        e.into_bili_error()
-                    ));
+                    cleanup_err = Some(format!("清理临时工作区失败: {}", e.into_bili_error()));
                 }
             }
         }
@@ -1271,6 +1267,7 @@ impl DownloadManager {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_task_guarded(
         &self,
         task_id: String,
@@ -1503,13 +1500,8 @@ impl DownloadManager {
                     }
                     return;
                 }
-                self.update_committing_stage(
-                    &task_id,
-                    generation,
-                    &signal,
-                    "完成最终导出...",
-                )
-                .await;
+                self.update_committing_stage(&task_id, generation, &signal, "完成最终导出...")
+                    .await;
                 match self
                     .platform
                     .finalize_prepared_output(
@@ -2956,17 +2948,19 @@ impl DownloadManager {
                 }) => {
                     let ext = format!(".{lang}.srt");
                     match StagingFile::create_exclusive(staging_base, &ext) {
-                        Ok(staging) => match self.download_subtitle_to_srt(&url, &staging.path).await {
-                            Ok(()) => {
-                                if let Err(e) = self
-                                    .publish_sidecar(&staging, parent, &stem, &ext, signal)
-                                    .await
-                                {
-                                    warnings.push(format!("字幕未写入: {e}"));
+                        Ok(staging) => {
+                            match self.download_subtitle_to_srt(&url, &staging.path).await {
+                                Ok(()) => {
+                                    if let Err(e) = self
+                                        .publish_sidecar(&staging, parent, &stem, &ext, signal)
+                                        .await
+                                    {
+                                        warnings.push(format!("字幕未写入: {e}"));
+                                    }
                                 }
+                                Err(e) => warnings.push(format!("字幕下载失败: {e}")),
                             }
-                            Err(e) => warnings.push(format!("字幕下载失败: {e}")),
-                        },
+                        }
                         Err(e) => warnings.push(format!("字幕暂存失败: {e}")),
                     }
                 }
@@ -3064,7 +3058,9 @@ impl DownloadManager {
             String::from_utf8_lossy(&bytes).to_string()
         } else {
             let mut decoded = String::new();
-            if DeflateDecoder::new(&bytes[..]).read_to_string(&mut decoded).is_ok()
+            if DeflateDecoder::new(&bytes[..])
+                .read_to_string(&mut decoded)
+                .is_ok()
                 && !decoded.is_empty()
             {
                 decoded
@@ -4850,11 +4846,10 @@ impl DownloadManager {
                     qn,
                     mode,
                     &cfg.suffix_for_audio_only,
-                )
-                    && self
-                        .platform
-                        .output_exists(entry.output_path.clone(), entry.content_uri.clone())
-                        .await
+                ) && self
+                    .platform
+                    .output_exists(entry.output_path.clone(), entry.content_uri.clone())
+                    .await
                 {
                     return Some((entry.output_path.clone(), entry.content_uri.clone()));
                 }
@@ -5950,8 +5945,7 @@ fn history_entry_matches_download_mode(
     }
     match mode {
         DownloadMode::All | DownloadMode::VideoOnly => {
-            entry.mode == Some(mode)
-                && path_matches_download_mode(path, clip, mode, audio_suffix)
+            entry.mode == Some(mode) && path_matches_download_mode(path, clip, mode, audio_suffix)
         }
         DownloadMode::AudioOnly => {
             let mode_ok = match entry.mode {
@@ -6011,6 +6005,7 @@ fn is_retryable_download_error(err: &BiliError) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod p0_whitebox_tests {
     use super::*;
     use crate::model::{ClipInfo, DownloadMode, DownloadRequest, TaskStatus};
@@ -10010,17 +10005,11 @@ fn main() {
         let cfg = cfg_arc.read().await.clone();
         let qpath = cfg.queue_file_path();
         let req = sample_req(
-            sample_clip(
-                "BV1Persist1",
-                11,
-                "PersistPaused",
-                "http://127.0.0.1:9/x",
-            ),
+            sample_clip("BV1Persist1", 11, "PersistPaused", "http://127.0.0.1:9/x"),
             80,
             DownloadMode::All,
         );
-        let entry =
-            sample_persisted_entry(&cfg, "persist-task-1", &req, true, 512, 2048, 0.25);
+        let entry = sample_persisted_entry(&cfg, "persist-task-1", &req, true, 512, 2048, 0.25);
         let owners_key = entry.frozen.owners_key.clone();
         save_persisted_queue(&qpath, std::slice::from_ref(&entry)).unwrap();
 
@@ -10076,17 +10065,11 @@ fn main() {
         let cfg = cfg_arc.read().await.clone();
         let qpath = cfg.queue_file_path();
         let req = sample_req(
-            sample_clip(
-                "BV1Persist2",
-                22,
-                "PersistResume",
-                "http://127.0.0.1:1/x",
-            ),
+            sample_clip("BV1Persist2", 22, "PersistResume", "http://127.0.0.1:1/x"),
             80,
             DownloadMode::All,
         );
-        let entry =
-            sample_persisted_entry(&cfg, "persist-task-2", &req, false, 1234, 5678, 0.5);
+        let entry = sample_persisted_entry(&cfg, "persist-task-2", &req, false, 1234, 5678, 0.5);
         save_persisted_queue(&qpath, std::slice::from_ref(&entry)).unwrap();
 
         let resolved_url = url.clone();
@@ -10103,8 +10086,7 @@ fn main() {
             })),
             ..TestHooks::default()
         };
-        let (mgr, _) =
-            make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+        let (mgr, _) = make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
         assert_eq!(mgr.enable_persistence(qpath.clone()).await.unwrap(), 1);
         let restored = mgr.list_tasks().await;
         assert_eq!(restored.len(), 1);
@@ -10114,10 +10096,7 @@ fn main() {
         assert_eq!(restored[0].total_bytes, 5678);
 
         assert!(mgr.resume_or_retry_task("persist-task-2").await);
-        let done = wait_for_status(&mgr, "persist-task-2", |s| {
-            s == TaskStatus::Completed
-        })
-        .await;
+        let done = wait_for_status(&mgr, "persist-task-2", |s| s == TaskStatus::Completed).await;
         assert_eq!(done.status, TaskStatus::Completed);
         let entries = wait_persisted_entries_empty(&qpath).await;
         assert!(entries.is_empty());
@@ -10167,7 +10146,10 @@ fn main() {
         assert_eq!(mgr.list_tasks().await[0].status, TaskStatus::Paused);
 
         let done = mgr.download_and_wait(req.clone()).await.unwrap();
-        assert_eq!(done.id, "persist-cli-1", "CLI retry must resume the same task id");
+        assert_eq!(
+            done.id, "persist-cli-1",
+            "CLI retry must resume the same task id"
+        );
         assert_eq!(done.status, TaskStatus::Completed);
         assert_eq!(
             mgr.list_tasks().await.len(),
@@ -10328,10 +10310,9 @@ fn main() {
         drop(fut);
         drop(io_guard);
 
-        let cancelled =
-            tokio::time::timeout(Duration::from_millis(500), mgr.cancel_task(&task_id))
-                .await
-                .expect("cancel_task must complete within 500ms after dropped enqueue");
+        let cancelled = tokio::time::timeout(Duration::from_millis(500), mgr.cancel_task(&task_id))
+            .await
+            .expect("cancel_task must complete within 500ms after dropped enqueue");
         assert!(cancelled);
         let snap = mgr
             .list_tasks()
@@ -10472,8 +10453,7 @@ fn main() {
             })),
             ..TestHooks::default()
         };
-        let (mgr1, cfg_arc) =
-            make_manager_with_platform(&dir, 2, hooks1, platform.clone()).await;
+        let (mgr1, cfg_arc) = make_manager_with_platform(&dir, 2, hooks1, platform.clone()).await;
         {
             let mut c = cfg_arc.write().await;
             c.auto_number_when_exists = false;
@@ -10526,7 +10506,9 @@ fn main() {
         )
         .with_test_hooks(hooks2);
         assert_eq!(
-            mgr2.enable_persistence(restart_qpath.clone()).await.unwrap(),
+            mgr2.enable_persistence(restart_qpath.clone())
+                .await
+                .unwrap(),
             1
         );
         {
@@ -10571,7 +10553,8 @@ fn main() {
     async fn resume_after_crash_during_sidecars_redownloads_if_exported_file_was_deleted() {
         let dir = mk_temp_dir("checkpoint_sidecar_deleted");
         let payload = Arc::new(synth_bytes(24_576, 92));
-        let (srv, srv_handle) = spawn_simple_data_server(payload.clone(), Some("\"cp6d\""), 0).await;
+        let (srv, srv_handle) =
+            spawn_simple_data_server(payload.clone(), Some("\"cp6d\""), 0).await;
         let url = format!("{srv}/v.mp4");
         let cover_url = format!("{srv}/cover.jpg");
         let qpath = dir.join("queue.json");
@@ -10615,8 +10598,7 @@ fn main() {
             })),
             ..TestHooks::default()
         };
-        let (mgr1, cfg_arc) =
-            make_manager_with_platform(&dir, 2, hooks1, platform.clone()).await;
+        let (mgr1, cfg_arc) = make_manager_with_platform(&dir, 2, hooks1, platform.clone()).await;
         {
             let mut c = cfg_arc.write().await;
             c.auto_number_when_exists = false;
@@ -10676,7 +10658,9 @@ fn main() {
         )
         .with_test_hooks(hooks2);
         assert_eq!(
-            mgr2.enable_persistence(restart_qpath.clone()).await.unwrap(),
+            mgr2.enable_persistence(restart_qpath.clone())
+                .await
+                .unwrap(),
             1
         );
         {
@@ -10725,17 +10709,11 @@ fn main() {
         let cfg = cfg_arc.read().await.clone();
         let qpath = cfg.queue_file_path();
         let req = sample_req(
-            sample_clip(
-                "BV1Persist3",
-                33,
-                "PersistCancel",
-                "http://127.0.0.1:1/x",
-            ),
+            sample_clip("BV1Persist3", 33, "PersistCancel", "http://127.0.0.1:1/x"),
             80,
             DownloadMode::All,
         );
-        let entry =
-            sample_persisted_entry(&cfg, "persist-task-3", &req, true, 1024, 4096, 0.25);
+        let entry = sample_persisted_entry(&cfg, "persist-task-3", &req, true, 1024, 4096, 0.25);
         let digest = entry.frozen.request_digest.clone();
         save_persisted_queue(&qpath, std::slice::from_ref(&entry)).unwrap();
 
@@ -10768,7 +10746,10 @@ fn main() {
             .find(|t| t.id == "persist-task-3")
             .unwrap();
         assert_eq!(snap.status, TaskStatus::Cancelled);
-        assert!(!old_ws.exists(), "stale workspace directory must be deleted");
+        assert!(
+            !old_ws.exists(),
+            "stale workspace directory must be deleted"
+        );
         assert!(!part.exists(), "stale part file must be deleted");
         assert!(
             !request_dir.join(".pending_cleanup").exists(),
@@ -10811,7 +10792,11 @@ fn main() {
                     .starts_with("queue.json.corrupt.")
             })
             .collect();
-        assert_eq!(backups.len(), 1, "expected exactly one corrupt queue backup");
+        assert_eq!(
+            backups.len(),
+            1,
+            "expected exactly one corrupt queue backup"
+        );
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), corrupt);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -10988,12 +10973,8 @@ fn main() {
         // Restore live files, then verify a different cid with the same av_id/page never matches.
         add_uri(video_uri);
         add_uri(all_uri);
-        let same_av_other_cid = sample_clip(
-            "BV1ModeDedup",
-            999,
-            "ModeDedup",
-            "http://127.0.0.1:9/x.jpg",
-        );
+        let same_av_other_cid =
+            sample_clip("BV1ModeDedup", 999, "ModeDedup", "http://127.0.0.1:9/x.jpg");
         assert_eq!(
             mgr.find_existing_downloaded_file(&same_av_other_cid, 80, DownloadMode::All, &cfg)
                 .await,
@@ -11091,10 +11072,8 @@ fn main() {
         std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
         std::fs::write(&orphan, b"OLD-ORPHAN-DATA").unwrap();
 
-        let (cleanup_entered_tx, cleanup_entered_rx) =
-            tokio::sync::oneshot::channel::<()>();
-        let (cleanup_unblock_tx, cleanup_unblock_rx) =
-            tokio::sync::oneshot::channel::<()>();
+        let (cleanup_entered_tx, cleanup_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cleanup_unblock_tx, cleanup_unblock_rx) = tokio::sync::oneshot::channel::<()>();
         let mgr_clean = mgr.clone();
         let save_root_clean = save_root.clone();
         let cleanup_task = tokio::spawn(async move {
@@ -11151,13 +11130,10 @@ fn main() {
             .expect("enqueue must proceed after cleanup releases the lock")
             .expect("enqueue task must not panic");
 
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            entered_assembly_rx.wait_for(|&v| v),
-        )
-        .await
-        .expect("download must reach assembly")
-        .expect("watch sender alive");
+        tokio::time::timeout(Duration::from_secs(5), entered_assembly_rx.wait_for(|&v| v))
+            .await
+            .expect("download must reach assembly")
+            .expect("watch sender alive");
         let work_files = collect_workspace_files(&save_root.join(".bili-work"));
         assert!(
             has_workspace_file(&work_files, |p| {
@@ -11239,9 +11215,7 @@ fn main() {
         let mut saw_part = false;
         for _ in 0..400 {
             let files = collect_workspace_files(&work_root);
-            if has_workspace_file(&files, |p| {
-                p.extension().is_some_and(|e| e == "part")
-            }) {
+            if has_workspace_file(&files, |p| p.extension().is_some_and(|e| e == "part")) {
                 saw_part = true;
                 break;
             }
@@ -11266,9 +11240,7 @@ fn main() {
             "paused workspace must keep manifest.json"
         );
         assert!(
-            has_workspace_file(&before, |p| {
-                p.extension().is_some_and(|e| e == "part")
-            }),
+            has_workspace_file(&before, |p| { p.extension().is_some_and(|e| e == "part") }),
             "paused workspace must keep .part segments"
         );
 
@@ -11419,10 +11391,8 @@ fn main() {
         std::fs::write(stale_ws.join("manifest.json"), b"{}").unwrap();
         std::fs::write(stale_ws.join("seg-0000.part"), b"STALE-SEGMENT").unwrap();
 
-        let (cleanup_entered_tx, cleanup_entered_rx) =
-            tokio::sync::oneshot::channel::<()>();
-        let (cleanup_unblock_tx, cleanup_unblock_rx) =
-            tokio::sync::oneshot::channel::<()>();
+        let (cleanup_entered_tx, cleanup_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cleanup_unblock_tx, cleanup_unblock_rx) = tokio::sync::oneshot::channel::<()>();
         let mgr_clean = mgr.clone();
         let save_root_clean = save_root.clone();
         let cleanup_task = tokio::spawn(async move {
@@ -11442,9 +11412,8 @@ fn main() {
 
         let mgr_resume = mgr.clone();
         let resume_task_id = task_id.clone();
-        let resume_task = tokio::spawn(async move {
-            mgr_resume.resume_or_retry_task(&resume_task_id).await
-        });
+        let resume_task =
+            tokio::spawn(async move { mgr_resume.resume_or_retry_task(&resume_task_id).await });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             !resume_task.is_finished(),
@@ -11477,13 +11446,10 @@ fn main() {
             .expect("resume task must not panic");
         assert!(resumed, "resume_or_retry_task must succeed");
 
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            entered_assembly_rx.wait_for(|&v| v),
-        )
-        .await
-        .expect("retried download must reach assembly")
-        .expect("watch sender alive");
+        tokio::time::timeout(Duration::from_secs(5), entered_assembly_rx.wait_for(|&v| v))
+            .await
+            .expect("retried download must reach assembly")
+            .expect("watch sender alive");
         let work_files = collect_workspace_files(&save_root.join(".bili-work"));
         assert!(
             has_workspace_file(&work_files, |p| {
@@ -11602,8 +11568,8 @@ fn main() {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn enqueue_or_resume_paused_resumes_interrupted_batch_with_format_none_and_isolates_others()
-    {
+    async fn enqueue_or_resume_paused_resumes_interrupted_batch_with_format_none_and_isolates_others(
+    ) {
         let dir = mk_temp_dir("enqueue_or_resume_batch");
         let payload = Arc::new(synth_bytes(16_384, 77));
         let (srv, srv_handle) =
@@ -11616,45 +11582,21 @@ fn main() {
         let cfg = cfg_arc.read().await.clone();
         let qpath = cfg.queue_file_path();
         let mut req = sample_req(
-            sample_clip(
-                "BV1ResumeBatch",
-                21,
-                "ResumeBatch",
-                "http://127.0.0.1:1/x",
-            ),
+            sample_clip("BV1ResumeBatch", 21, "ResumeBatch", "http://127.0.0.1:1/x"),
             80,
             DownloadMode::All,
         );
         req.format = None;
         let mut req_other = sample_req(
-            sample_clip(
-                "BV1ResumeOther",
-                22,
-                "ResumeOther",
-                "http://127.0.0.1:1/y",
-            ),
+            sample_clip("BV1ResumeOther", 22, "ResumeOther", "http://127.0.0.1:1/y"),
             80,
             DownloadMode::All,
         );
         req_other.format = None;
-        let entry_a = sample_persisted_entry(
-            &cfg,
-            "interrupted-batch",
-            &req,
-            false,
-            1024,
-            4096,
-            0.25,
-        );
-        let entry_c = sample_persisted_entry(
-            &cfg,
-            "unrelated-paused",
-            &req_other,
-            true,
-            2048,
-            8192,
-            0.25,
-        );
+        let entry_a =
+            sample_persisted_entry(&cfg, "interrupted-batch", &req, false, 1024, 4096, 0.25);
+        let entry_c =
+            sample_persisted_entry(&cfg, "unrelated-paused", &req_other, true, 2048, 8192, 0.25);
         let c_owners_key = entry_c.frozen.owners_key.clone();
         save_persisted_queue(&qpath, &[entry_a, entry_c]).unwrap();
 
@@ -11693,10 +11635,7 @@ fn main() {
         assert_eq!(dup_paused.error.as_deref(), Some(DUPLICATE_TASK_MSG));
 
         let _ = gate_tx.send(true);
-        let done = wait_for_status(&mgr, "interrupted-batch", |s| {
-            s == TaskStatus::Completed
-        })
-        .await;
+        let done = wait_for_status(&mgr, "interrupted-batch", |s| s == TaskStatus::Completed).await;
         assert_eq!(done.id, "interrupted-batch");
         assert_eq!(done.status, TaskStatus::Completed);
 
@@ -11790,8 +11729,7 @@ fn main() {
             })),
             ..TestHooks::default()
         };
-        let (mgr1, cfg_arc) =
-            make_manager_with_platform(&dir, 2, hooks1, platform.clone()).await;
+        let (mgr1, cfg_arc) = make_manager_with_platform(&dir, 2, hooks1, platform.clone()).await;
         {
             let mut c = cfg_arc.write().await;
             c.auto_number_when_exists = false;
@@ -11799,12 +11737,7 @@ fn main() {
             c.max_fail_retry = 0;
         }
         assert_eq!(mgr1.enable_persistence(qpath.clone()).await.unwrap(), 0);
-        let clip = sample_clip(
-            "BV1TwoPhaseBefore",
-            701,
-            "TwoPhaseBefore",
-            &cover_url,
-        );
+        let clip = sample_clip("BV1TwoPhaseBefore", 701, "TwoPhaseBefore", &cover_url);
         let mut req = sample_req(clip, 80, DownloadMode::All);
         req.download_cover = true;
         let task = mgr1.enqueue(req.clone()).await;
@@ -11858,7 +11791,9 @@ fn main() {
         )
         .with_test_hooks(hooks2);
         assert_eq!(
-            mgr2.enable_persistence(restart_qpath.clone()).await.unwrap(),
+            mgr2.enable_persistence(restart_qpath.clone())
+                .await
+                .unwrap(),
             1
         );
         {
@@ -11940,8 +11875,7 @@ fn main() {
             })),
             ..TestHooks::default()
         };
-        let (mgr1, cfg_arc) =
-            make_manager_with_platform(&dir, 2, hooks1, platform.clone()).await;
+        let (mgr1, cfg_arc) = make_manager_with_platform(&dir, 2, hooks1, platform.clone()).await;
         {
             let mut c = cfg_arc.write().await;
             c.auto_number_when_exists = false;
@@ -12002,7 +11936,9 @@ fn main() {
         )
         .with_test_hooks(hooks2);
         assert_eq!(
-            mgr2.enable_persistence(restart_qpath.clone()).await.unwrap(),
+            mgr2.enable_persistence(restart_qpath.clone())
+                .await
+                .unwrap(),
             1
         );
 
@@ -12068,8 +12004,7 @@ fn main() {
             inject_queue_persist_error: Some("simulated queue persist failure".into()),
             ..TestHooks::default()
         };
-        let (mgr, cfg_arc) =
-            make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+        let (mgr, cfg_arc) = make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
         {
             let mut c = cfg_arc.write().await;
             c.auto_number_when_exists = false;
@@ -12164,15 +12099,8 @@ fn main() {
             80,
             DownloadMode::All,
         );
-        let mut entry = sample_persisted_entry(
-            &cfg,
-            "cancel-pending-task",
-            &req,
-            true,
-            512,
-            2048,
-            0.25,
-        );
+        let mut entry =
+            sample_persisted_entry(&cfg, "cancel-pending-task", &req, true, 512, 2048, 0.25);
         entry.published_main = Some(PublishedMainCheckpoint {
             output_path: prepared.output_path.clone(),
             content_uri: Some(pending_uri.clone()),
@@ -12243,8 +12171,7 @@ fn main() {
             resolve_override: Some(direct_resolve_for(url.clone())),
             ..TestHooks::default()
         };
-        let (mgr, cfg_arc) =
-            make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+        let (mgr, cfg_arc) = make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
         {
             let mut c = cfg_arc.write().await;
             c.auto_number_when_exists = true;
@@ -12353,8 +12280,7 @@ fn main() {
             resolve_override: Some(direct_resolve_for(url.clone())),
             ..TestHooks::default()
         };
-        let (mgr, cfg_arc) =
-            make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+        let (mgr, cfg_arc) = make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
         {
             let mut c = cfg_arc.write().await;
             c.auto_number_when_exists = true;
@@ -12449,10 +12375,7 @@ fn main() {
         for after_publish in [false, true] {
             let label = if after_publish { "after" } else { "before" };
             let dir = mk_temp_dir(&format!("two_phase_fault_restart_{label}"));
-            let payload = Arc::new(synth_bytes(
-                24_576,
-                if after_publish { 137 } else { 136 },
-            ));
+            let payload = Arc::new(synth_bytes(24_576, if after_publish { 137 } else { 136 }));
             let (srv, srv_handle) = spawn_simple_data_server(
                 payload.clone(),
                 Some(if after_publish {
@@ -12599,8 +12522,7 @@ fn main() {
             resolve_override: Some(direct_resolve_for(url.clone())),
             ..TestHooks::default()
         };
-        let (mgr, cfg_arc) =
-            make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+        let (mgr, cfg_arc) = make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
         {
             let mut c = cfg_arc.write().await;
             c.auto_number_when_exists = true;
@@ -12608,12 +12530,7 @@ fn main() {
             c.max_fail_retry = 0;
         }
         assert_eq!(mgr.enable_persistence(qpath.clone()).await.unwrap(), 0);
-        let clip = sample_clip(
-            "BV1ClearFinishedPending",
-            709,
-            "ClearFinishedPending",
-            &url,
-        );
+        let clip = sample_clip("BV1ClearFinishedPending", 709, "ClearFinishedPending", &url);
         let req = sample_req(clip, 80, DownloadMode::All);
         let _ = mgr
             .download_and_wait(req)
@@ -12662,10 +12579,7 @@ fn main() {
         for after_publish in [false, true] {
             let label = if after_publish { "after" } else { "before" };
             let dir = mk_temp_dir(&format!("requeue_export_fault_{label}"));
-            let payload = Arc::new(synth_bytes(
-                24_576,
-                if after_publish { 202 } else { 201 },
-            ));
+            let payload = Arc::new(synth_bytes(24_576, if after_publish { 202 } else { 201 }));
             let (srv, srv_handle) = spawn_simple_data_server(
                 payload.clone(),
                 Some(if after_publish {
@@ -12692,8 +12606,7 @@ fn main() {
                 resolve_override: Some(direct_resolve_for(url.clone())),
                 ..TestHooks::default()
             };
-            let (mgr, cfg_arc) =
-                make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+            let (mgr, cfg_arc) = make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
             {
                 let mut c = cfg_arc.write().await;
                 c.auto_number_when_exists = true;
@@ -12842,8 +12755,7 @@ fn main() {
             resolve_override: Some(direct_resolve_for(url.clone())),
             ..TestHooks::default()
         };
-        let (mgr, cfg_arc) =
-            make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+        let (mgr, cfg_arc) = make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
         {
             let mut c = cfg_arc.write().await;
             c.auto_number_when_exists = true;
@@ -12879,10 +12791,8 @@ fn main() {
         assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 1);
         assert_eq!(platform.state.main_publish_count.load(Ordering::SeqCst), 0);
 
-        let (enq_snap, retried) = tokio::join!(
-            mgr.enqueue(req.clone()),
-            mgr.resume_or_retry_task(&id)
-        );
+        let (enq_snap, retried) =
+            tokio::join!(mgr.enqueue(req.clone()), mgr.resume_or_retry_task(&id));
         if enq_snap.id == id {
             assert_eq!(enq_snap.status, TaskStatus::Queued);
             assert_eq!(enq_snap.stage_label, "等待继续导出");
@@ -12928,8 +12838,8 @@ fn main() {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn requeue_checkpoint_reuse_respects_dedup_off_clear_finished_and_distinct_quality_mode(
-    ) {
+    async fn requeue_checkpoint_reuse_respects_dedup_off_clear_finished_and_distinct_quality_mode()
+    {
         // Case A: repo dedup disabled; re-enqueue still reuses failed export checkpoint,
         // then a fresh enqueue after completion creates a new task normally.
         {
@@ -12949,8 +12859,7 @@ fn main() {
                 resolve_override: Some(direct_resolve_for(url.clone())),
                 ..TestHooks::default()
             };
-            let (mgr, cfg_arc) =
-                make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+            let (mgr, cfg_arc) = make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
             {
                 let mut c = cfg_arc.write().await;
                 c.auto_number_when_exists = true;
@@ -13018,8 +12927,7 @@ fn main() {
                 "A: completed task must not be reused as a failed checkpoint"
             );
             assert_eq!(third.status, TaskStatus::Queued);
-            let third_done =
-                wait_for_status(&mgr, &third.id, |s| s == TaskStatus::Completed).await;
+            let third_done = wait_for_status(&mgr, &third.id, |s| s == TaskStatus::Completed).await;
             assert_eq!(third_done.status, TaskStatus::Completed);
             assert_eq!(platform.state.prepare_count.load(Ordering::SeqCst), 2);
             assert_eq!(platform.state.main_publish_count.load(Ordering::SeqCst), 2);
@@ -13048,8 +12956,7 @@ fn main() {
                 resolve_override: Some(direct_resolve_for(url.clone())),
                 ..TestHooks::default()
             };
-            let (mgr, cfg_arc) =
-                make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+            let (mgr, cfg_arc) = make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
             {
                 let mut c = cfg_arc.write().await;
                 c.auto_number_when_exists = true;
@@ -13081,10 +12988,8 @@ fn main() {
                 other_qn_snap.id, failed_id,
                 "B: different qn must create a distinct task id"
             );
-            let other_qn_done = wait_for_status(&mgr, &other_qn_snap.id, |s| {
-                s == TaskStatus::Completed
-            })
-            .await;
+            let other_qn_done =
+                wait_for_status(&mgr, &other_qn_snap.id, |s| s == TaskStatus::Completed).await;
             assert_eq!(other_qn_done.status, TaskStatus::Completed);
 
             let video_only = sample_req(clip.clone(), 80, DownloadMode::VideoOnly);
@@ -13093,10 +12998,8 @@ fn main() {
                 video_only_snap.id, failed_id,
                 "B: different mode must create a distinct task id"
             );
-            let video_only_done = wait_for_status(&mgr, &video_only_snap.id, |s| {
-                s == TaskStatus::Completed
-            })
-            .await;
+            let video_only_done =
+                wait_for_status(&mgr, &video_only_snap.id, |s| s == TaskStatus::Completed).await;
             assert_eq!(video_only_done.status, TaskStatus::Completed);
 
             {
@@ -13107,10 +13010,7 @@ fn main() {
                     .get(&failed_id)
                     .expect("QN 80 All checkpoint must remain intact");
                 assert_eq!(old.snapshot.status, TaskStatus::Failed);
-                assert!(old
-                    .published_main
-                    .as_ref()
-                    .is_some_and(|cp| !cp.finalized));
+                assert!(old.published_main.as_ref().is_some_and(|cp| !cp.finalized));
                 assert_ne!(
                     q.entries
                         .get(&other_qn_snap.id)
@@ -13153,8 +13053,7 @@ fn main() {
                 resolve_override: Some(direct_resolve_for(url.clone())),
                 ..TestHooks::default()
             };
-            let (mgr, cfg_arc) =
-                make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+            let (mgr, cfg_arc) = make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
             {
                 let mut c = cfg_arc.write().await;
                 c.auto_number_when_exists = true;
@@ -13247,8 +13146,7 @@ fn main() {
                 resolve_override: Some(direct_resolve_for(url.clone())),
                 ..TestHooks::default()
             };
-            let (mgr, cfg_arc) =
-                make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
+            let (mgr, cfg_arc) = make_manager_with_platform(&dir, 2, hooks, platform.clone()).await;
             {
                 let mut c = cfg_arc.write().await;
                 c.auto_number_when_exists = true;
