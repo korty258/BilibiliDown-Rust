@@ -757,14 +757,43 @@ async fn p0_r2_02_busy_lock_never_overwrites_accepted_cancel_2x1000() {
             let rr = req_reached_tx.clone();
             let mut rel = release_rx.clone();
             tokio::spawn(async move {
+                const TOTAL_BYTES: usize = 65_536;
                 let _ = read_http_request(&mut sock).await;
                 let _ = rr.send(true);
-                let _ = rel.wait_for(|&v| v).await;
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDONE",
-                    )
-                    .await;
+                // Stream headers immediately and trickle 1 byte every 5s so reqwest's 30s
+                // read_timeout never expires if the 2x1000 stress loop takes >30s on slow CI.
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {TOTAL_BYTES}\r\nConnection: close\r\n\r\n"
+                );
+                if sock.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = sock.flush().await;
+                let mut sent = 0usize;
+                let mut released = false;
+                while sent < TOTAL_BYTES {
+                    let wait_release = async {
+                        let _ = rel.wait_for(|&v| v).await;
+                    };
+                    tokio::select! {
+                        () = wait_release => {
+                            released = true;
+                            break;
+                        }
+                        () = tokio::time::sleep(Duration::from_secs(5)) => {
+                            if sock.write_all(b"X").await.is_err() {
+                                break;
+                            }
+                            let _ = sock.flush().await;
+                            sent += 1;
+                        }
+                    }
+                }
+                if released && sent < TOTAL_BYTES {
+                    let remaining = vec![b'X'; TOTAL_BYTES - sent];
+                    let _ = sock.write_all(&remaining).await;
+                    let _ = sock.flush().await;
+                }
             });
         }
     });
