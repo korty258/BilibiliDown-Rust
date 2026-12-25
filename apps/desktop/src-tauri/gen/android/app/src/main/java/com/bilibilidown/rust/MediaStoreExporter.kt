@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.MediaStore
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileInputStream
 import java.io.OutputStream
 import java.util.UUID
@@ -172,10 +173,19 @@ class MediaStoreExporter(private val context: Context) {
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: SecurityException) {
             return null
+        } catch (_: IllegalArgumentException) {
+            return null
+        } catch (e: Exception) {
+            throw MediaBridgeException(
+                "EXPORT_VERIFY_FAILED",
+                "查询待发布文件失败: ${e.message ?: e.javaClass.simpleName}",
+                e
+            )
         }
         if (!rowFound) return null
+        var justPublished = false
         if (isPending != 0) {
             val publishValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -184,9 +194,15 @@ class MediaStoreExporter(private val context: Context) {
             if (updated <= 0) {
                 throw MediaBridgeException("EXPORT_FAILED", "发布导出文件失败")
             }
+            justPublished = true
         }
-        val (exists, verifiedSize) = mediaExists(trimmedUri)
-        if (!exists) return null
+        val verifiedSize = verifyPublishedReadable(uri)
+        if (verifiedSize == null) {
+            if (justPublished) {
+                throw MediaBridgeException("EXPORT_VERIFY_FAILED", "文件已发布但回查暂时失败")
+            }
+            return null
+        }
         val (actualName, actualSize) = readBackExport(
             uri,
             fallbackName,
@@ -198,6 +214,37 @@ class MediaStoreExporter(private val context: Context) {
             visiblePath = "$TARGET_SUBDIR/$actualName",
             sizeBytes = actualSize
         )
+    }
+
+    private fun verifyPublishedReadable(uri: Uri): Long? {
+        val descriptor = try {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")
+        } catch (_: FileNotFoundException) {
+            return null
+        } catch (e: Exception) {
+            throw MediaBridgeException(
+                "EXPORT_VERIFY_FAILED",
+                "校验导出文件失败: ${e.message ?: e.javaClass.simpleName}",
+                e
+            )
+        } ?: return null
+        return try {
+            descriptor.use { afd ->
+                val length = afd.length
+                val statSize = runCatching { afd.parcelFileDescriptor.statSize }.getOrDefault(-1L)
+                when {
+                    length > 0L -> length
+                    statSize > 0L -> statSize
+                    else -> null
+                }
+            }
+        } catch (e: Exception) {
+            throw MediaBridgeException(
+                "EXPORT_VERIFY_FAILED",
+                "校验导出文件失败: ${e.message ?: e.javaClass.simpleName}",
+                e
+            )
+        }
     }
 
     fun discardPendingExport(contentUri: String): Boolean {
