@@ -3,7 +3,7 @@ import { useMobileSession } from "./mobile/useMobileSession";
 import { MobileShell } from "./mobile/MobileShell";
 import { MobileParse } from "./mobile/MobileParse";
 import { MobileSettings } from "./mobile/MobileSettings";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { BatchView } from "./components/BatchView";
 import { HistoryView } from "./components/HistoryView";
@@ -36,8 +36,11 @@ export default function App() {
   const autoPromptedNotifRef = useRef(false);
   const [incomingShare, setIncomingShare] = useState<{ id: number; text: string } | null>(null);
   const shareSeqRef = useRef(0);
+  const liveProgressIdsRef = useRef<Set<string>>(new Set());
+  const themeSavingRef = useRef(false);
+  const lastForegroundRefreshRef = useRef(0);
 
-  const consumePendingShare = async () => {
+  const consumePendingShare = useCallback(async () => {
     if (!android) return;
     try {
       const text = (await api.takePendingShare())?.trim();
@@ -49,7 +52,29 @@ export default function App() {
     } catch {
       // ignore pending share polling errors
     }
-  };
+  }, []);
+
+  const mergeTaskList = useCallback((existing: DownloadTaskSnapshot[], incoming: DownloadTaskSnapshot[]) => {
+    if (liveProgressIdsRef.current.size === 0 && existing.length === 0) {
+      return incoming;
+    }
+    const existingById = new Map(existing.map((t) => [t.id, t]));
+    const seen = new Set<string>();
+    const merged: DownloadTaskSnapshot[] = incoming.map((item) => {
+      seen.add(item.id);
+      const prev = existingById.get(item.id);
+      if (prev && liveProgressIdsRef.current.has(item.id)) {
+        return prev;
+      }
+      return item;
+    });
+    for (const prev of existing) {
+      if (!seen.has(prev.id) && liveProgressIdsRef.current.has(prev.id)) {
+        merged.unshift(prev);
+      }
+    }
+    return merged;
+  }, []);
 
   // Apply light/dark/system theme and react live to OS color scheme changes
   useEffect(() => {
@@ -65,6 +90,11 @@ export default function App() {
   }, [themeMode]);
 
   useEffect(() => {
+    let disposed = false;
+    let unlistenProgress: (() => void) | undefined;
+    let unlistenCookie: (() => void) | undefined;
+    let unlistenShare: (() => void) | undefined;
+
     void (async () => {
       try {
         const [cfg, existingTasks, userInfo] = await Promise.all([
@@ -72,24 +102,27 @@ export default function App() {
           api.listTasks(),
           android ? null : api.getUserInfo().catch(() => null),
         ]);
+        if (disposed) return;
         setConfig(cfg);
         if (cfg.theme === "light" || cfg.theme === "dark" || cfg.theme === "system") {
           setThemeMode(cfg.theme);
         }
-        setTasks(existingTasks);
+        setTasks((prev) => mergeTaskList(prev, existingTasks));
         if (!android) setUser(userInfo);
       } catch (err) {
-        console.error("Failed to bootstrap app:", err);
+        if (!disposed) {
+          console.error("Failed to bootstrap app:", err);
+        }
       }
-      if (android) await consumePendingShare();
+      if (!disposed && android) {
+        await consumePendingShare();
+      }
     })();
-
-    let disposed = false;
-    let unlistenProgress: (() => void) | undefined;
-    let unlistenCookie: (() => void) | undefined;
 
     void api
       .onDownloadProgress((snap) => {
+        if (disposed) return;
+        liveProgressIdsRef.current.add(snap.id);
         setTasks((prev) => {
           const idx = prev.findIndex((t) => t.id === snap.id);
           if (idx === -1) return [snap, ...prev];
@@ -106,6 +139,7 @@ export default function App() {
 
     void api
       .onCookieRefreshed((refreshedUser) => {
+        if (disposed) return;
         setUser(refreshedUser);
       })
       .then((fn) => {
@@ -114,12 +148,24 @@ export default function App() {
       })
       .catch(() => {});
 
+    void api
+      .onPendingShareUpdated(() => {
+        if (disposed) return;
+        void consumePendingShare();
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenShare = fn;
+      })
+      .catch(() => {});
+
     return () => {
       disposed = true;
       if (unlistenProgress) unlistenProgress();
       if (unlistenCookie) unlistenCookie();
+      if (unlistenShare) unlistenShare();
     };
-  }, []);
+  }, [consumePendingShare, mergeTaskList]);
 
   useEffect(() => {
     if (!android) return;
@@ -133,10 +179,16 @@ export default function App() {
     if (!android) return;
     const refreshOnForeground = () => {
       if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastForegroundRefreshRef.current < 300) return;
+      lastForegroundRefreshRef.current = now;
       void consumePendingShare();
       void api
         .listTasks()
-        .then(setTasks)
+        .then((list) => {
+          liveProgressIdsRef.current.clear();
+          setTasks(list);
+        })
         .catch(() => {});
       void api.syncBackgroundService().catch(() => {});
       void api
@@ -150,7 +202,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", refreshOnForeground);
       window.removeEventListener("focus", refreshOnForeground);
     };
-  }, []);
+  }, [consumePendingShare]);
 
   const activeCount = tasks.filter((t) =>
     ["queued", "resolving", "downloading", "muxing"].includes(t.status)
@@ -158,30 +210,54 @@ export default function App() {
 
   useEffect(() => {
     if (tab !== "queue") return;
-    void api.listTasks().then(setTasks).catch(() => {});
+    const refresh = () => {
+      void api
+        .listTasks()
+        .then((list) => {
+          liveProgressIdsRef.current.clear();
+          setTasks(list);
+        })
+        .catch(() => {});
+    };
+    refresh();
     if (activeCount === 0) return;
-    const timer = window.setInterval(() => {
-      void api.listTasks().then(setTasks).catch(() => {});
-    }, 1500);
+    const timer = window.setInterval(refresh, 1500);
     return () => window.clearInterval(timer);
   }, [tab, activeCount]);
 
   const handleLogout = async () => {
-    await api.logout();
-    setUser(null);
+    try {
+      await api.logout();
+      setUser(null);
+    } catch (err) {
+      console.error("Failed to logout:", err);
+    }
   };
 
+  const handleLoginSuccess = useCallback((u: UserInfo) => {
+    setUser(u);
+    setShowLogin(false);
+  }, []);
+
+  const handleCloseLogin = useCallback(() => {
+    setShowLogin(false);
+  }, []);
+
   const cycleTheme = async () => {
+    if (themeSavingRef.current) return;
     const next: ThemeMode =
       themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system";
     setThemeMode(next);
     if (config) {
       const updated = { ...config, theme: next };
       setConfig(updated);
+      themeSavingRef.current = true;
       try {
         await api.saveConfig(updated);
       } catch {
         // ignore save error on quick toggle
+      } finally {
+        themeSavingRef.current = false;
       }
     }
   };
@@ -194,13 +270,7 @@ export default function App() {
         : "主题：深色模式";
 
   const loginDialog = showLogin && (
-    <LoginModal
-      onClose={() => setShowLogin(false)}
-      onSuccess={(u) => {
-        setUser(u);
-        setShowLogin(false);
-      }}
-    />
+    <LoginModal onClose={handleCloseLogin} onSuccess={handleLoginSuccess} />
   );
 
   if (android) {
@@ -250,7 +320,11 @@ export default function App() {
             <QueueView
               tasks={tasks}
               isAndroid
-              onRefresh={async () => setTasks(await api.listTasks())}
+              onRefresh={async () => {
+                const list = await api.listTasks();
+                liveProgressIdsRef.current.clear();
+                setTasks(list);
+              }}
               notificationStatus={notifStatus}
               showNotificationBanner={
                 !notifBannerDismissed &&
@@ -310,7 +384,7 @@ export default function App() {
           {showLogin && (
             <MobileLogin
               onClose={() => setShowLogin(false)}
-              onSuccess={profile => {
+              onSuccess={(profile) => {
                 session.signedIn(profile);
                 setShowLogin(false);
               }}
@@ -351,31 +425,38 @@ export default function App() {
 
         <nav className="nav-list">
           <button
+            data-testid="nav-parse"
             className={`nav-btn ${tab === "parse" ? "active" : ""}`}
             onClick={() => setTab("parse")}
           >
             <span>解析下载</span>
           </button>
           <button
+            data-testid="nav-queue"
             className={`nav-btn ${tab === "queue" ? "active" : ""}`}
             onClick={() => setTab("queue")}
           >
             <span>下载队列</span>
-            <span className="badge">{activeCount > 0 ? activeCount : tasks.length}</span>
+            <span className="badge" data-testid="nav-queue-badge">
+              {activeCount > 0 ? activeCount : tasks.length}
+            </span>
           </button>
           <button
+            data-testid="nav-history"
             className={`nav-btn ${tab === "history" ? "active" : ""}`}
             onClick={() => setTab("history")}
           >
             <span>下载历史</span>
           </button>
           <button
+            data-testid="nav-batch"
             className={`nav-btn ${tab === "batch" ? "active" : ""}`}
             onClick={() => setTab("batch")}
           >
             <span>批量任务</span>
           </button>
           <button
+            data-testid="nav-settings"
             className={`nav-btn ${tab === "settings" ? "active" : ""}`}
             onClick={() => setTab("settings")}
           >
@@ -383,11 +464,15 @@ export default function App() {
           </button>
         </nav>
 
-        <button className="btn btn-sm" onClick={() => void cycleTheme()}>
+        <button
+          data-testid="theme-toggle-btn"
+          className="btn btn-sm"
+          onClick={() => void cycleTheme()}
+        >
           {themeLabel}
         </button>
 
-        <div className="user-box">
+        <div className="user-box" data-testid="user-box">
           {user ? (
             <>
               <div className="user-row">
@@ -402,13 +487,19 @@ export default function App() {
                   <div className="avatar">{user.name.slice(0, 1)}</div>
                 )}
                 <div style={{ minWidth: 0 }}>
-                  <div className="user-name">{user.name}</div>
-                  <div className="user-meta">
+                  <div className="user-name" data-testid="user-name">
+                    {user.name}
+                  </div>
+                  <div className="user-meta" data-testid="user-meta">
                     UID {user.uid} {user.isVip ? `· ${user.vipLabel || "大会员"}` : ""}
                   </div>
                 </div>
               </div>
-              <button className="btn btn-sm btn-ghost" onClick={handleLogout}>
+              <button
+                data-testid="logout-btn"
+                className="btn btn-sm btn-ghost"
+                onClick={() => void handleLogout()}
+              >
                 退出登录
               </button>
             </>
@@ -416,6 +507,7 @@ export default function App() {
             <>
               <div className="user-meta">未登录（部分高画质 / 字幕需登录）</div>
               <button
+                data-testid="open-login-btn"
                 className="btn btn-primary btn-sm"
                 onClick={() => setShowLogin(true)}
               >
@@ -427,7 +519,7 @@ export default function App() {
       </aside>
 
       <main className="main-area">
-        {tab === "parse" && (
+        <div hidden={tab !== "parse"}>
           <ParseView
             defaultQn={config?.defaultQn ?? 80}
             defaultMode={config?.downloadMode ?? "all"}
@@ -435,11 +527,15 @@ export default function App() {
             onOpenLogin={() => setShowLogin(true)}
             onTasksEnqueued={() => setTab("queue")}
           />
-        )}
+        </div>
         {tab === "queue" && (
           <QueueView
             tasks={tasks}
-            onRefresh={async () => setTasks(await api.listTasks())}
+            onRefresh={async () => {
+              const list = await api.listTasks();
+              liveProgressIdsRef.current.clear();
+              setTasks(list);
+            }}
           />
         )}
         {tab === "history" && <HistoryView />}
@@ -453,6 +549,7 @@ export default function App() {
         {tab === "settings" && (
           <SettingsView
             config={config}
+            externalTheme={themeMode}
             onConfigSaved={(saved) => {
               setConfig(saved);
               setThemeMode(saved.theme);

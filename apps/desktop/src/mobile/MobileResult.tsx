@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { EXTRA_QUALITIES, inferRequirement } from "../quality";
 import { api } from "../api";
+import { normalizeImageUrl } from "../media";
+import { EXTRA_QUALITIES, inferRequirement } from "../quality";
 import type {
   ClipInfo,
   DownloadMode,
@@ -31,14 +32,6 @@ const SUBTITLE_QN = 800;
 
 function clipKey(clip: ClipInfo, index: number): string {
   return `${clip.avId}\u0000${clip.cid}\u0000${clip.page}\u0000${index}`;
-}
-
-function normalizeImageUrl(raw: string): string {
-  const value = raw.trim();
-  if (!value) return "";
-  if (value.startsWith("//")) return `https:${value}`;
-  if (/^http:\/\//i.test(value)) return value.replace(/^http:/i, "https:");
-  return value;
 }
 
 function formatDuration(sec: number): string {

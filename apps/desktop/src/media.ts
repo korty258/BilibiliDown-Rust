@@ -1,3 +1,11 @@
+export function normalizeImageUrl(raw?: string | null): string {
+  const value = (raw ?? "").trim();
+  if (!value) return "";
+  if (value.startsWith("//")) return `https:${value}`;
+  if (/^http:\/\//i.test(value)) return value.replace(/^http:/i, "https:");
+  return value;
+}
+
 export function inferMimeFromPath(path?: string | null): string | null {
   if (!path) return null;
   const clean = path.split(/[?#]/)[0].trim().toLowerCase();

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { EXTRA_QUALITIES, inferRequirement } from "../quality";
 import { api } from "../api";
+import { normalizeImageUrl } from "../media";
+import { parseTarget } from "../mobile/parseTarget";
+import { EXTRA_QUALITIES, inferRequirement } from "../quality";
 import type {
   ClipInfo,
   DownloadMode,
@@ -18,6 +20,9 @@ interface Props {
   onTasksEnqueued: () => void;
 }
 
+const DANMAKU_QN = 801;
+const SUBTITLE_QN = 800;
+
 export function ParseView({
   defaultQn,
   defaultMode,
@@ -28,8 +33,10 @@ export function ParseView({
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [videoInfo, setVideoInfo] = useState<VideoInfo | null>(null);
+  const [coverFailed, setCoverFailed] = useState(false);
   const [selectedCids, setSelectedCids] = useState<Set<number>>(new Set());
   const [qn, setQn] = useState<number>(defaultQn);
   const userChangedQn = useRef(false);
@@ -38,6 +45,27 @@ export function ParseView({
   const [downloadDanmaku, setDownloadDanmaku] = useState(false);
   const [downloadSubtitle, setDownloadSubtitle] = useState(false);
   const [downloadCover, setDownloadCover] = useState(false);
+
+  const revisionRef = useRef(0);
+  const submitLockRef = useRef(false);
+  const mountedRef = useRef(true);
+  const lastParsedQueryRef = useRef<string | null>(null);
+  const pageRef = useRef(1);
+  const hasVideoInfoRef = useRef(false);
+  const prevUidRef = useRef<number | null>(user?.uid ?? null);
+  const qnRef = useRef(qn);
+
+  pageRef.current = page;
+  hasVideoInfoRef.current = videoInfo !== null;
+  qnRef.current = qn;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      revisionRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (!userChangedQn.current) {
@@ -51,19 +79,68 @@ export function ParseView({
     }
   }, [defaultMode]);
 
-  const handleParse = async (targetPage = 1) => {
-    if (!query.trim()) return;
+  const coverUrl = normalizeImageUrl(videoInfo?.videoPreview);
+  useEffect(() => {
+    setCoverFailed(false);
+  }, [coverUrl]);
+
+  const handleParse = async (targetPage = 1, rawOverride?: string) => {
+    const raw = rawOverride ?? query;
+    const target = parseTarget(raw);
+    if (!target) return;
+
+    const seq = ++revisionRef.current;
+    if (rawOverride === undefined) {
+      setQuery(target);
+    }
     setLoading(true);
     setError(null);
     try {
-      const info = await api.parseInput(query.trim(), targetPage);
+      const info = await api.parseInput(target, targetPage);
+      if (!mountedRef.current || seq !== revisionRef.current) return;
+      lastParsedQueryRef.current = target;
       setVideoInfo(info);
       setPage(targetPage);
       setSelectedCids(new Set(info.clips.map((c) => c.cid)));
+
+      const available = info.clips[0]?.availableQualities;
+      if (available && available.length > 0) {
+        const curQn = qnRef.current;
+        if (
+          curQn !== DANMAKU_QN &&
+          curQn !== SUBTITLE_QN &&
+          !available.some((opt) => opt.qn === curQn)
+        ) {
+          setQn(available[0].qn);
+        }
+      }
     } catch (err) {
+      if (!mountedRef.current || seq !== revisionRef.current) return;
       setError(String(err));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === revisionRef.current) {
+        setLoading(false);
+      }
+    }
+  };
+
+  // Re-parse active videoInfo when login state (uid) changes to refresh quality permissions.
+  useEffect(() => {
+    const nextUid = user?.uid ?? null;
+    if (prevUidRef.current === nextUid) return;
+    prevUidRef.current = nextUid;
+    if (hasVideoInfoRef.current && lastParsedQueryRef.current) {
+      void handleParse(pageRef.current, lastParsedQueryRef.current);
+    }
+  }, [user?.uid]);
+
+  const handleQnChange = (nextQn: number) => {
+    userChangedQn.current = true;
+    setQn(nextQn);
+    if (nextQn === SUBTITLE_QN || nextQn === DANMAKU_QN) {
+      setDownloadDanmaku(false);
+      setDownloadSubtitle(false);
+      setDownloadCover(false);
     }
   };
 
@@ -86,17 +163,34 @@ export function ParseView({
   };
 
   const enqueueClips = async (clips: ClipInfo[]) => {
-    if (clips.length === 0) return;
+    if (clips.length === 0 || submitLockRef.current) return;
+    submitLockRef.current = true;
+    setSubmitting(true);
+    setError(null);
+    const isSpecial = qn === SUBTITLE_QN || qn === DANMAKU_QN;
     const requests: DownloadRequest[] = clips.map((clip) => ({
       clip,
       qn,
-      mode: qn === 800 || qn === 801 ? undefined : mode,
-      downloadDanmaku,
-      downloadSubtitle,
-      downloadCover,
+      mode: isSpecial ? undefined : mode,
+      downloadDanmaku: isSpecial ? false : downloadDanmaku,
+      downloadSubtitle: isSpecial ? false : downloadSubtitle,
+      downloadCover: isSpecial ? false : downloadCover,
     }));
-    await api.enqueueBatch(requests);
-    onTasksEnqueued();
+    try {
+      await api.enqueueBatch(requests);
+      if (mountedRef.current) {
+        onTasksEnqueued();
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(`加入下载队列失败: ${String(err)}`);
+      }
+    } finally {
+      submitLockRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
+    }
   };
 
   const qualityList: QualityOption[] =
@@ -104,6 +198,7 @@ export function ParseView({
       ? videoInfo.clips[0].availableQualities
       : EXTRA_QUALITIES;
 
+  const isSpecialQn = qn === SUBTITLE_QN || qn === DANMAKU_QN;
   const selectedOption = qualityList.find((o) => o.qn === qn);
   const highestAvailable = qualityList.find((o) => o.availableNow === true);
   const qualityWarning = getQualityPermissionWarning(
@@ -129,15 +224,19 @@ export function ParseView({
       <div className="card">
         <div className="search-bar">
           <input
+            data-testid="parse-input"
             className="input"
-            placeholder="粘贴 B 站链接、BV 号、番剧 ss/ep、收藏夹 ml 或 UP 主主页链接..."
+            placeholder="粘贴 B 站链接、分享文案、BV 号、番剧 ss/ep、收藏夹 ml 或 UP 主主页链接..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void handleParse(1);
+              if (e.key === "Enter" && !loading && !e.nativeEvent.isComposing) {
+                void handleParse(1);
+              }
             }}
           />
           <button
+            data-testid="parse-submit-btn"
             className="btn btn-primary"
             disabled={loading || !query.trim()}
             onClick={() => void handleParse(1)}
@@ -147,18 +246,35 @@ export function ParseView({
         </div>
       </div>
 
-      {error && <div className="alert alert-error">{error}</div>}
+      {error && (
+        <div data-testid="parse-error" className="alert alert-error">
+          {error}
+        </div>
+      )}
 
       {videoInfo ? (
-        <div className="card">
+        <div className="card" data-testid="parse-result-card">
           <div className="video-hero">
-            {videoInfo.videoPreview && (
+            {coverUrl && !coverFailed ? (
               <img
                 className="video-cover"
-                src={videoInfo.videoPreview}
+                src={coverUrl}
                 alt={videoInfo.videoName}
                 referrerPolicy="no-referrer"
+                onError={() => setCoverFailed(true)}
               />
+            ) : (
+              <div
+                className="video-cover"
+                style={{
+                  display: "grid",
+                  placeItems: "center",
+                  color: "var(--text-muted)",
+                  fontSize: 12,
+                }}
+              >
+                无封面
+              </div>
             )}
             <div style={{ flex: 1, minWidth: 0 }}>
               <h2 style={{ margin: "0 0 6px", fontSize: 18 }}>{videoInfo.videoName}</h2>
@@ -185,31 +301,30 @@ export function ParseView({
 
           <div className="toolbar">
             <div className="toolbar-group">
-              <button className="btn btn-sm" onClick={toggleAll}>
+              <button data-testid="parse-toggle-all-btn" className="btn btn-sm" onClick={toggleAll}>
                 {selectedCids.size === videoInfo.clips.length ? "取消全选" : "全选"}
               </button>
               <select
+                data-testid="parse-qn-select"
                 className="select"
                 style={{ width: "auto" }}
                 value={qn}
-                onChange={(e) => {
-                  userChangedQn.current = true;
-                  setQn(Number(e.target.value));
-                }}
+                onChange={(e) => handleQnChange(Number(e.target.value))}
               >
                 {qualityList.map((opt) => (
                   <option key={opt.qn} value={opt.qn}>
                     {formatQualityOptionLabel(opt, user)}
                   </option>
                 ))}
-                <option value={801}>仅弹幕 ASS (801)</option>
-                <option value={800}>仅 CC 字幕 SRT (800) · 需登录</option>
+                <option value={DANMAKU_QN}>仅弹幕 ASS (801)</option>
+                <option value={SUBTITLE_QN}>仅 CC 字幕 SRT (800) · 需登录</option>
               </select>
               <select
+                data-testid="parse-mode-select"
                 className="select"
                 style={{ width: "auto" }}
                 value={mode}
-                disabled={qn === 800 || qn === 801}
+                disabled={isSpecialQn}
                 title="选择下载音视频、仅视频流或仅音频流"
                 onChange={(e) => {
                   userChangedMode.current = true;
@@ -222,24 +337,30 @@ export function ParseView({
               </select>
               <label className="checkbox-label">
                 <input
+                  data-testid="parse-opt-danmaku"
                   type="checkbox"
                   checked={downloadDanmaku}
+                  disabled={isSpecialQn}
                   onChange={(e) => setDownloadDanmaku(e.target.checked)}
                 />
                 附带弹幕
               </label>
               <label className="checkbox-label">
                 <input
+                  data-testid="parse-opt-subtitle"
                   type="checkbox"
                   checked={downloadSubtitle}
+                  disabled={isSpecialQn}
                   onChange={(e) => setDownloadSubtitle(e.target.checked)}
                 />
                 附带字幕
               </label>
               <label className="checkbox-label">
                 <input
+                  data-testid="parse-opt-cover"
                   type="checkbox"
                   checked={downloadCover}
+                  disabled={isSpecialQn}
                   onChange={(e) => setDownloadCover(e.target.checked)}
                 />
                 附带封面
@@ -266,21 +387,22 @@ export function ParseView({
                 </button>
               )}
               <button
+                data-testid="parse-enqueue-selected-btn"
                 className="btn btn-primary btn-sm"
-                disabled={selectedCids.size === 0}
+                disabled={selectedCids.size === 0 || submitting}
                 onClick={() =>
                   void enqueueClips(
                     videoInfo.clips.filter((c) => selectedCids.has(c.cid))
                   )
                 }
               >
-                下载选中 ({selectedCids.size})
+                {submitting ? "提交中..." : `下载选中 (${selectedCids.size})`}
               </button>
             </div>
           </div>
 
           {qualityWarning && (
-            <div className="alert alert-warn">
+            <div data-testid="parse-quality-warning" className="alert alert-warn">
               <span>{qualityWarning}</span>
               {!user && (
                 <button className="btn btn-sm btn-primary" onClick={onOpenLogin}>
@@ -290,12 +412,13 @@ export function ParseView({
             </div>
           )}
 
-          <div className="clip-list">
+          <div className="clip-list" data-testid="parse-clip-list">
             {videoInfo.clips.map((clip) => {
               const checked = selectedCids.has(clip.cid);
               return (
                 <div
                   key={`${clip.avId}-${clip.cid}`}
+                  data-testid={`parse-clip-${clip.cid}`}
                   className={`clip-row ${checked ? "selected" : ""}`}
                 >
                   <input
@@ -312,7 +435,9 @@ export function ParseView({
                     </div>
                   </div>
                   <button
+                    data-testid={`parse-clip-download-${clip.cid}`}
                     className="btn btn-sm"
+                    disabled={submitting}
                     onClick={() => void enqueueClips([clip])}
                   >
                     下载
@@ -324,7 +449,7 @@ export function ParseView({
         </div>
       ) : (
         <div className="card empty-state">
-          在上方输入任意 B 站链接或 BV/AV/SS/EP/ML 编号开始解析。
+          在上方输入任意 B 站链接、分享文案或 BV/AV/SS/EP/ML 编号开始解析。
         </div>
       )}
     </div>
@@ -360,12 +485,12 @@ function getQualityPermissionWarning(
   downloadSubtitle: boolean
 ): string | null {
   const subtitleHint =
-    !user && (qn === 800 || downloadSubtitle)
+    !user && (qn === SUBTITLE_QN || downloadSubtitle)
       ? "CC 字幕接口通常需要登录 B 站账号，未登录可能无法获取字幕。"
       : null;
 
-  if (qn === 801) return null;
-  if (qn === 800 || mode === "audio_only") return subtitleHint;
+  if (qn === DANMAKU_QN) return null;
+  if (qn === SUBTITLE_QN || mode === "audio_only") return subtitleHint;
 
   const req = selectedOpt?.requirement ?? inferRequirement(qn);
   const label = selectedOpt ? `${selectedOpt.label} (${selectedOpt.qn})` : `QN ${qn}`;
@@ -375,7 +500,6 @@ function getQualityPermissionWarning(
 
   let videoHint: string | null = null;
 
-  // Authoritative server-side probe says this qn is locked right now
   if (selectedOpt?.availableNow === false) {
     if (req === "vip") {
       videoHint = !user

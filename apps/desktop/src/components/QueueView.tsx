@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api } from "../api";
 import { inferMimeFromPath } from "../media";
+import { formatBytes } from "../settingsUtils";
 import type { DownloadTaskSnapshot, NotificationStatus } from "../types";
 
 interface Props {
@@ -22,8 +23,11 @@ export function QueueView({
   onDismissNotificationBanner,
 }: Props) {
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
   const runAction = async (fn: () => Promise<unknown>, refresh = true) => {
+    if (busy) return;
+    setBusy(true);
     setError(null);
     try {
       await fn();
@@ -32,6 +36,8 @@ export function QueueView({
       }
     } catch (err) {
       setError(`操作失败: ${String(err)}`);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -100,15 +106,17 @@ export function QueueView({
         </div>
         <div className="toolbar-group">
           <button
+            data-testid="queue-pause-all-btn"
             className="btn btn-sm"
-            disabled={pausableCount === 0}
+            disabled={busy || pausableCount === 0}
             onClick={() => void handlePauseAll()}
           >
             {pausableCount > 0 ? `一键暂停 (${pausableCount})` : "一键暂停"}
           </button>
           <button
+            data-testid="queue-restart-all-btn"
             className="btn btn-sm btn-primary"
-            disabled={restartableCount === 0}
+            disabled={busy || restartableCount === 0}
             title="继续已暂停任务，并重新开始失败/已取消的任务"
             onClick={() => void handleRestartAll()}
           >
@@ -117,15 +125,17 @@ export function QueueView({
               : "一键重新开始"}
           </button>
           <button
+            data-testid="queue-cancel-all-btn"
             className="btn btn-sm btn-danger"
-            disabled={cancellableCount === 0}
+            disabled={busy || cancellableCount === 0}
             onClick={() => void handleCancelAll()}
           >
             {cancellableCount > 0 ? `一键取消 (${cancellableCount})` : "一键取消"}
           </button>
           <button
+            data-testid="queue-clear-finished-btn"
             className="btn btn-sm"
-            disabled={clearableCount === 0}
+            disabled={busy || clearableCount === 0}
             onClick={() => void handleClear()}
           >
             清理已完成/已停止
@@ -133,13 +143,21 @@ export function QueueView({
         </div>
       </div>
 
-      {error && <div className="alert alert-error">{error}</div>}
+      {error && (
+        <div data-testid="queue-error" className="alert alert-error">
+          {error}
+        </div>
+      )}
 
       {tasks.length === 0 ? (
-        <div className="card empty-state">当前没有下载任务。</div>
+        <div data-testid="queue-empty" className="card empty-state">
+          当前没有下载任务。
+        </div>
       ) : (
         tasks.map((task) => {
-          const pct = Math.round(task.progress * 100);
+          const pct = Number.isFinite(task.progress)
+            ? Math.min(100, Math.max(0, Math.round(task.progress * 100)))
+            : 0;
           const isRunning = ["queued", "resolving", "downloading"].includes(
             task.status
           );
@@ -154,7 +172,12 @@ export function QueueView({
             task.status === "completed" || task.status === "skipped";
 
           return (
-            <div key={task.id} className="task-item">
+            <div
+              key={task.id}
+              data-testid="queue-task-item"
+              data-task-status={task.status}
+              className="task-item"
+            >
               <div className="task-top">
                 <div className="task-title">
                   {task.title}{" "}
@@ -174,12 +197,17 @@ export function QueueView({
                   </span>
                 </div>
                 <div className="task-actions">
-                  <span className={`status-pill status-${task.status}`}>
+                  <span
+                    data-testid="queue-task-status"
+                    className={`status-pill status-${task.status}`}
+                  >
                     {task.stageLabel}
                   </span>
                   {canPause && (
                     <button
+                      data-testid="queue-task-pause-btn"
                       className="btn btn-sm"
+                      disabled={busy}
                       onClick={() => void handlePause(task.id)}
                     >
                       暂停
@@ -187,7 +215,9 @@ export function QueueView({
                   )}
                   {canResume && (
                     <button
+                      data-testid="queue-task-resume-btn"
                       className="btn btn-sm btn-primary"
+                      disabled={busy}
                       onClick={() => void handleResumeOrRetry(task.id)}
                     >
                       继续
@@ -195,7 +225,9 @@ export function QueueView({
                   )}
                   {canRetry && (
                     <button
+                      data-testid="queue-task-retry-btn"
                       className="btn btn-sm btn-primary"
+                      disabled={busy}
                       onClick={() => void handleResumeOrRetry(task.id)}
                     >
                       重试
@@ -203,7 +235,9 @@ export function QueueView({
                   )}
                   {(isRunning || task.status === "muxing" || canResume) && (
                     <button
+                      data-testid="queue-task-cancel-btn"
                       className="btn btn-sm btn-danger"
+                      disabled={busy}
                       onClick={() => void handleCancel(task.id)}
                     >
                       取消
@@ -212,6 +246,7 @@ export function QueueView({
                   {isFinished && isAndroid && contentUri && (
                     <button
                       className="btn btn-sm btn-primary"
+                      disabled={busy}
                       onClick={() =>
                         void handleOpenMedia(contentUri, task.outputPath)
                       }
@@ -220,13 +255,14 @@ export function QueueView({
                     </button>
                   )}
                   {isFinished && !isAndroid && task.outputPath && (
-                      <button
-                        className="btn btn-sm m-desktop-only"
-                        onClick={() => void handleOpenFolder(task.outputPath!)}
-                      >
-                        打开目录
-                      </button>
-                    )}
+                    <button
+                      className="btn btn-sm m-desktop-only"
+                      disabled={busy}
+                      onClick={() => void handleOpenFolder(task.outputPath!)}
+                    >
+                      打开目录
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -240,14 +276,10 @@ export function QueueView({
               <div className="task-meta">
                 {task.outputPath ? (
                   <span className="task-meta-path">
-                    {isAndroid
-                      ? `已保存：${task.outputPath}`
-                      : task.outputPath}
+                    {isAndroid ? `已保存：${task.outputPath}` : task.outputPath}
                   </span>
                 ) : task.error ? (
-                  <span className="task-meta-error">
-                    错误: {task.error}
-                  </span>
+                  <span className="task-meta-error">错误: {task.error}</span>
                 ) : (
                   <span>
                     {formatBytes(task.downloadedBytes)} /{" "}
@@ -255,9 +287,7 @@ export function QueueView({
                   </span>
                 )}
                 {task.outputPath && task.error && (
-                  <span className="task-meta-error">
-                    错误: {task.error}
-                  </span>
+                  <span className="task-meta-error">错误: {task.error}</span>
                 )}
                 <span className="task-meta-stats">
                   {task.speedBytesPerSec > 0
@@ -274,16 +304,4 @@ export function QueueView({
       )}
     </div>
   );
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB"];
-  let val = bytes;
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx++;
-  }
-  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
 }

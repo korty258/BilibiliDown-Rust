@@ -136,4 +136,7 @@ export const api = {
 
   onCookieRefreshed: (cb: (user: UserInfo) => void): Promise<UnlistenFn> =>
     listen<UserInfo>("cookie-refreshed", (event) => cb(event.payload)),
+
+  onPendingShareUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen<unknown>("pending-share-updated", () => cb()),
 };

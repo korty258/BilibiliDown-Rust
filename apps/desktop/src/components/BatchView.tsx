@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { EXTRA_QUALITIES } from "../quality";
 import type { BatchRunReport, DownloadMode } from "../types";
 
 interface Props {
@@ -90,12 +91,14 @@ export function BatchView({ defaultQn, defaultMode, onGoQueue }: Props) {
               setQn(Number(e.target.value));
             }}
           >
-            <option value={120}>超清 4K (120)</option>
-            <option value={116}>1080P60 (116)</option>
-            <option value={112}>1080P+ (112)</option>
-            <option value={80}>1080P (80)</option>
-            <option value={64}>720P (64)</option>
-            <option value={32}>480P (32)</option>
+            {EXTRA_QUALITIES.map((opt) => (
+              <option key={opt.qn} value={opt.qn}>
+                {opt.label} ({opt.qn})
+              </option>
+            ))}
+            {!EXTRA_QUALITIES.some((opt) => opt.qn === qn) && (
+              <option value={qn}>QN {qn}</option>
+            )}
           </select>
           <select
             className="select"
@@ -112,6 +115,7 @@ export function BatchView({ defaultQn, defaultMode, onGoQueue }: Props) {
             <option value="audio_only">仅音频</option>
           </select>
           <button
+            data-testid="batch-save-btn"
             className="btn"
             disabled={saving || loading}
             onClick={() => void handleSave()}
@@ -119,6 +123,7 @@ export function BatchView({ defaultQn, defaultMode, onGoQueue }: Props) {
             {saving ? "保存中..." : "保存规则"}
           </button>
           <button
+            data-testid="batch-run-btn"
             className="btn btn-primary"
             disabled={loading || !content.trim()}
             onClick={() => void handleRun()}
@@ -129,16 +134,16 @@ export function BatchView({ defaultQn, defaultMode, onGoQueue }: Props) {
       </div>
 
       {notice && (
-        <div className="alert alert-ok" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div data-testid="batch-notice" className="alert alert-ok" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <span>{notice}</span>
           {report && report.tasksEnqueued > 0 && (
-            <button className="btn btn-sm btn-primary" onClick={onGoQueue}>
+            <button data-testid="batch-go-queue-btn" className="btn btn-sm btn-primary" onClick={onGoQueue}>
               查看下载队列
             </button>
           )}
         </div>
       )}
-      {error && <div className="alert alert-error">{error}</div>}
+      {error && <div data-testid="batch-error" className="alert alert-error">{error}</div>}
 
       <div className="card">
         <div className="guide-box" style={{ marginBottom: 12 }}>
@@ -157,6 +162,7 @@ export function BatchView({ defaultQn, defaultMode, onGoQueue }: Props) {
         </div>
 
         <textarea
+          data-testid="batch-textarea"
           className="textarea"
           rows={12}
           style={{ fontFamily: "Consolas, monospace", fontSize: 13, lineHeight: 1.5 }}

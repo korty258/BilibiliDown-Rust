@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { classifyMobileSessionError } from "../loginUtils";
 import type { UserInfo } from "../types";
 
 export function useMobileSession(enabled: boolean, setUser: (user: UserInfo | null) => void) {
@@ -32,13 +33,10 @@ export function useMobileSession(enabled: boolean, setUser: (user: UserInfo | nu
       setMessage(manual ? (profile ? "登录状态已更新" : "本机没有已保存的登录信息") : "");
     } catch (err) {
       if (id !== revision.current) return;
-      const reason = String(err);
-      const expired = reason === "SESSION_EXPIRED";
-      if (expired || reason === "SESSION_STORAGE") setUser(null);
-      setCanClear(!expired);
-      setMessage(expired ? "登录已过期，请重新登录。" :
-        reason === "SESSION_STORAGE" ? "无法读取加密凭据，请重试或清除本机登录信息。" :
-        "暂时无法验证登录状态，请检查网络后重试。");
+      const state = classifyMobileSessionError(err);
+      if (state.clearUser) setUser(null);
+      setCanClear(state.canClear);
+      setMessage(state.message);
     } finally {
       if (id === revision.current) {
         setBusy(false);
