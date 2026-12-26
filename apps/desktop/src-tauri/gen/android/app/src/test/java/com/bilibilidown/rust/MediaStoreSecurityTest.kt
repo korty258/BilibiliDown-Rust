@@ -1,6 +1,8 @@
 package com.bilibilidown.rust
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -33,5 +35,47 @@ class MediaStoreSecurityTest {
         assertFalse(MediaStoreExporter.isAllowedOpenMimeType("application/vnd.android.package-archive"))
         assertFalse(MediaStoreExporter.isAllowedOpenMimeType("application/octet-stream"))
         assertFalse(MediaStoreExporter.isAllowedOpenMimeType("video/mp4\r\nX-Inject: 1"))
+    }
+
+    @Test
+    fun resolveOpenMimeTypeRejectsDisallowedResolverMimeWithoutFallback() {
+        assertNull(
+            MediaStoreExporter.resolveOpenMimeType(
+                resolverMime = "application/vnd.android.package-archive",
+                callerMime = "video/mp4",
+                fallbackExt = "mp4"
+            )
+        )
+        assertNull(
+            MediaStoreExporter.resolveOpenMimeType(
+                resolverMime = "text/html",
+                callerMime = "text/plain",
+                fallbackExt = "srt"
+            )
+        )
+        assertEquals(
+            "text/plain",
+            MediaStoreExporter.resolveOpenMimeType(
+                resolverMime = "application/octet-stream",
+                callerMime = null,
+                fallbackExt = "srt"
+            )
+        )
+        assertEquals(
+            "video/mp4",
+            MediaStoreExporter.resolveOpenMimeType(
+                resolverMime = "application/octet-stream",
+                callerMime = "video/mp4",
+                fallbackExt = "mp4"
+            )
+        )
+        assertEquals(
+            "audio/flac",
+            MediaStoreExporter.resolveOpenMimeType(
+                resolverMime = "audio/flac",
+                callerMime = "video/mp4",
+                fallbackExt = "mp4"
+            )
+        )
     }
 }

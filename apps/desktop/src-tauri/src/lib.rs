@@ -73,6 +73,7 @@ struct AppState {
     close_to_tray: AtomicBool,
     #[cfg(desktop)]
     minimize_to_tray: AtomicBool,
+    config_save_lock: tokio::sync::Mutex<()>,
     engine: BiliEngine,
 }
 
@@ -98,7 +99,13 @@ async fn enqueue_download(
     state: State<'_, AppState>,
     request: DownloadRequest,
 ) -> Result<DownloadTaskSnapshot, String> {
-    Ok(state.engine.enqueue_download(request).await)
+    let snapshot = state.engine.enqueue_download(request).await;
+    #[cfg(target_os = "android")]
+    {
+        let tasks = state.engine.list_tasks().await;
+        state.media.sync_from_tasks(&tasks, true).await;
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -109,6 +116,11 @@ async fn enqueue_batch(
     let mut out = Vec::with_capacity(requests.len());
     for req in requests {
         out.push(state.engine.enqueue_download(req).await);
+    }
+    #[cfg(target_os = "android")]
+    if !out.is_empty() {
+        let tasks = state.engine.list_tasks().await;
+        state.media.sync_from_tasks(&tasks, true).await;
     }
     Ok(out)
 }
@@ -125,7 +137,13 @@ async fn pause_task(state: State<'_, AppState>, task_id: String) -> Result<bool,
 
 #[tauri::command]
 async fn resume_or_retry_task(state: State<'_, AppState>, task_id: String) -> Result<bool, String> {
-    Ok(state.engine.resume_or_retry_task(&task_id).await)
+    let resumed = state.engine.resume_or_retry_task(&task_id).await;
+    #[cfg(target_os = "android")]
+    if resumed {
+        let tasks = state.engine.list_tasks().await;
+        state.media.sync_from_tasks(&tasks, true).await;
+    }
+    Ok(resumed)
 }
 
 #[tauri::command]
@@ -140,7 +158,13 @@ async fn pause_all_tasks(state: State<'_, AppState>) -> Result<usize, String> {
 
 #[tauri::command]
 async fn resume_or_retry_all_tasks(state: State<'_, AppState>) -> Result<usize, String> {
-    Ok(state.engine.resume_or_retry_all_tasks().await)
+    let count = state.engine.resume_or_retry_all_tasks().await;
+    #[cfg(target_os = "android")]
+    if count > 0 {
+        let tasks = state.engine.list_tasks().await;
+        state.media.sync_from_tasks(&tasks, true).await;
+    }
+    Ok(count)
 }
 
 #[tauri::command]
@@ -159,7 +183,6 @@ async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
     Ok(state.engine.get_config().await)
 }
 
-#[cfg(any(desktop, test))]
 fn normalize_lexically(path: &std::path::Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -178,6 +201,17 @@ fn normalize_lexically(path: &std::path::Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(any(target_os = "android", test))]
+fn is_android_save_path_valid(current_save_path: &str, downloads_dir: &std::path::Path) -> bool {
+    let trimmed = current_save_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized_current = normalize_lexically(std::path::Path::new(trimmed));
+    let normalized_downloads = normalize_lexically(downloads_dir);
+    normalized_current.starts_with(&normalized_downloads)
 }
 
 #[cfg(any(desktop, test))]
@@ -247,23 +281,26 @@ fn sanitize_config_for_save(
         if is_filesystem_root_path(Path::new(save_path)) {
             return Err("不允许将下载目录设置为文件系统根目录".to_string());
         }
+        config.save_path = save_path.to_string();
     }
     Ok(config)
 }
 
 #[tauri::command]
 async fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, String> {
+    let _guard = state.config_save_lock.lock().await;
     let current = state.engine.get_config().await;
     let config = sanitize_config_for_save(config, &current)?;
     let updated = state.engine.update_config(config).await.map_err(err_str)?;
     #[cfg(desktop)]
     {
+        let latest = state.engine.get_config().await;
         state
             .close_to_tray
-            .store(updated.close_to_tray, Ordering::Release);
+            .store(latest.close_to_tray, Ordering::Release);
         state
             .minimize_to_tray
-            .store(updated.minimize_to_tray, Ordering::Release);
+            .store(latest.minimize_to_tray, Ordering::Release);
     }
     Ok(updated)
 }
@@ -523,7 +560,16 @@ fn clean_cache_dir(dir: &std::path::Path, result: &mut CacheCleanResult) {
         };
         let path = entry.path();
         if file_type.is_symlink() {
-            let _ = std::fs::remove_file(&path);
+            #[cfg(target_os = "windows")]
+            {
+                if std::fs::remove_file(&path).is_err() {
+                    let _ = std::fs::remove_dir(&path);
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = std::fs::remove_file(&path);
+            }
             continue;
         }
         if file_type.is_dir() {
@@ -799,6 +845,14 @@ fn is_path_in_open_whitelist(
 
 #[cfg(target_os = "windows")]
 fn windows_open_in_folder(cleaned_path: &str, is_dir: bool) -> Result<(), String> {
+    let path_owned = cleaned_path.to_string();
+    std::thread::spawn(move || windows_open_in_folder_sta(&path_owned, is_dir))
+        .join()
+        .map_err(|_| "打开文件夹线程异常终止".to_string())?
+}
+
+#[cfg(target_os = "windows")]
+fn windows_open_in_folder_sta(cleaned_path: &str, is_dir: bool) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -835,10 +889,44 @@ fn windows_open_in_folder(cleaned_path: &str, is_dir: bool) -> Result<(), String
         ) -> isize;
     }
 
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct PidlGuard(*mut core::ffi::c_void);
+    impl Drop for PidlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ILFree(self.0) };
+            }
+        }
+    }
+
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
     const S_OK: i32 = 0;
     const S_FALSE: i32 = 1;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
     const SW_SHOWNORMAL: i32 = 1;
+
+    let init_hr = unsafe {
+        CoInitializeEx(
+            ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    if init_hr < 0 && init_hr != RPC_E_CHANGED_MODE {
+        return Err(format!(
+            "初始化 COM 失败 (HRESULT=0x{:08X})",
+            init_hr as u32
+        ));
+    }
+    let _com = ComGuard(init_hr == S_OK || init_hr == S_FALSE);
 
     let wide_path: Vec<u16> = OsStr::new(cleaned_path)
         .encode_wide()
@@ -866,33 +954,25 @@ fn windows_open_in_folder(cleaned_path: &str, is_dir: bool) -> Result<(), String
         return Ok(());
     }
 
-    unsafe {
-        let init_hr = CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED);
-        let should_uninit = init_hr == S_OK || init_hr == S_FALSE;
-        let mut pidl: *mut core::ffi::c_void = ptr::null_mut();
-        let parse_hr = SHParseDisplayName(
+    let mut pidl: *mut core::ffi::c_void = ptr::null_mut();
+    let parse_hr = unsafe {
+        SHParseDisplayName(
             wide_path.as_ptr(),
             ptr::null_mut(),
             &mut pidl,
             0,
             ptr::null_mut(),
-        );
-        let result = if parse_hr < 0 || pidl.is_null() {
-            Err(format!("解析路径失败 (HRESULT=0x{:08X})", parse_hr as u32))
-        } else {
-            let select_hr = SHOpenFolderAndSelectItems(pidl, 0, ptr::null(), 0);
-            ILFree(pidl);
-            if select_hr < 0 {
-                Err(format!("定位文件失败 (HRESULT=0x{:08X})", select_hr as u32))
-            } else {
-                Ok(())
-            }
-        };
-        if should_uninit {
-            CoUninitialize();
-        }
-        result
+        )
+    };
+    let _pidl_guard = PidlGuard(pidl);
+    if parse_hr < 0 || _pidl_guard.0.is_null() {
+        return Err(format!("解析路径失败 (HRESULT=0x{:08X})", parse_hr as u32));
     }
+    let select_hr = unsafe { SHOpenFolderAndSelectItems(_pidl_guard.0, 0, ptr::null(), 0) };
+    if select_hr < 0 {
+        return Err(format!("定位文件失败 (HRESULT=0x{:08X})", select_hr as u32));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1227,16 +1307,11 @@ pub fn run() {
             // private downloads directory and keep `ffmpeg_path` at a harmless value.
             #[cfg(target_os = "android")]
             if let Some(ref downloads_dir) = default_save_dir {
-                let private_data_dir = app
-                    .path()
-                    .app_data_dir()
-                    .unwrap_or_else(|_| std::env::temp_dir().join("bilibilidown-rust-config"));
                 let mut cfg = tauri::async_runtime::block_on(engine.get_config());
-                let current_save_path = cfg.save_path.trim();
-                let save_path_in_private = !current_save_path.is_empty()
-                    && PathBuf::from(current_save_path).starts_with(&private_data_dir);
+                let save_path_in_downloads =
+                    is_android_save_path_valid(&cfg.save_path, downloads_dir);
                 let ffmpeg_harmless = matches!(cfg.ffmpeg_path.trim(), "" | "ffmpeg");
-                if !save_path_in_private || !ffmpeg_harmless {
+                if !save_path_in_downloads || !ffmpeg_harmless {
                     cfg.save_path = downloads_dir.to_string_lossy().to_string();
                     if !ffmpeg_harmless {
                         cfg.ffmpeg_path = "ffmpeg".to_string();
@@ -1273,7 +1348,7 @@ pub fn run() {
                             }
                             #[cfg(target_os = "android")]
                             {
-                                progress_media.sync_from_tasks(&all_tasks, false).await;
+                                progress_media.sync_after_lag(&all_tasks).await;
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -1371,6 +1446,7 @@ pub fn run() {
                 close_to_tray: AtomicBool::new(initial_close_to_tray),
                 #[cfg(desktop)]
                 minimize_to_tray: AtomicBool::new(initial_minimize_to_tray),
+                config_save_lock: tokio::sync::Mutex::new(()),
             });
             Ok(())
         });
@@ -1567,6 +1643,22 @@ mod storage_cache_tests {
         let sanitized = sanitize_config_for_save(incoming, &current).unwrap();
         assert_eq!(sanitized.config_dir, "/safe/config");
 
+        #[cfg(desktop)]
+        {
+            let padded = AppConfig {
+                save_path: if cfg!(target_os = "windows") {
+                    r"  C:\Users\demo\Downloads  ".into()
+                } else {
+                    "  /tmp/downloads  ".into()
+                },
+                ..AppConfig::default()
+            };
+            let trimmed = sanitize_config_for_save(padded, &current).unwrap();
+            assert_eq!(trimmed.save_path, trimmed.save_path.trim());
+            assert!(!trimmed.save_path.starts_with(' '));
+            assert!(!trimmed.save_path.ends_with(' '));
+        }
+
         let root_incoming = AppConfig {
             save_path: if cfg!(target_os = "windows") {
                 r"C:\".into()
@@ -1650,6 +1742,40 @@ mod storage_cache_tests {
             &canon_denied,
             &save_root,
             &exact
+        ));
+    }
+
+    #[test]
+    fn android_save_path_validation_requires_downloads_dir() {
+        use super::is_android_save_path_valid;
+        use std::path::Path;
+
+        let downloads = Path::new("/data/user/0/com.bilibilidown.rust/downloads");
+        assert!(is_android_save_path_valid(
+            "/data/user/0/com.bilibilidown.rust/downloads",
+            downloads
+        ));
+        assert!(is_android_save_path_valid(
+            "/data/user/0/com.bilibilidown.rust/downloads/sub",
+            downloads
+        ));
+        assert!(!is_android_save_path_valid("", downloads));
+        assert!(!is_android_save_path_valid("   ", downloads));
+        assert!(!is_android_save_path_valid(
+            "/data/user/0/com.bilibilidown.rust",
+            downloads
+        ));
+        assert!(!is_android_save_path_valid(
+            "/data/user/0/com.bilibilidown.rust/no_backup",
+            downloads
+        ));
+        assert!(!is_android_save_path_valid(
+            "/data/user/0/com.bilibilidown.rust/downloads2",
+            downloads
+        ));
+        assert!(!is_android_save_path_valid(
+            "/data/user/0/com.bilibilidown.rust/downloads/../no_backup",
+            downloads
         ));
     }
 }

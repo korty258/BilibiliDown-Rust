@@ -26,7 +26,9 @@ data class ExportResult(
 /**
  * Android 12+ MediaStore.Downloads export and content:// verification helper.
  */
-class MediaStoreExporter(private val context: Context) {
+class MediaStoreExporter(context: Context) {
+    private val context: Context = context.applicationContext ?: context
+
     companion object {
         const val TARGET_SUBDIR = "Download/BilibiliDown"
         private const val TARGET_SUBDIR_WITH_SLASH = "Download/BilibiliDown/"
@@ -54,6 +56,30 @@ class MediaStoreExporter(private val context: Context) {
             return sub.all { it.isLetterOrDigit() || it == '.' || it == '+' || it == '-' }
         }
 
+        internal fun resolveOpenMimeType(
+            resolverMime: String?,
+            callerMime: String?,
+            fallbackExt: String
+        ): String? {
+            val normalizedResolver = resolverMime?.trim()?.takeIf { it.isNotEmpty() }
+            if (normalizedResolver != null) {
+                if (isAllowedOpenMimeType(normalizedResolver)) {
+                    return normalizedResolver
+                }
+                if (!normalizedResolver.equals("application/octet-stream", ignoreCase = true)) {
+                    return null
+                }
+                if (fallbackExt.lowercase() in setOf("srt", "ass", "vtt")) {
+                    return "text/plain"
+                }
+            }
+            if (callerMime != null && isAllowedOpenMimeType(callerMime)) {
+                return callerMime.trim()
+            }
+            val inferred = MediaFileNaming.inferMimeType(fallbackExt)
+            return if (isAllowedOpenMimeType(inferred)) inferred else null
+        }
+
         private val ALLOWED_MEDIA_MIME_PREFIXES = setOf("video", "audio", "image")
         private val ALLOWED_SUBTITLE_MIMES = setOf(
             "text/plain",
@@ -62,6 +88,14 @@ class MediaStoreExporter(private val context: Context) {
             "text/x-ass",
             "application/x-subrip"
         )
+    }
+
+    private fun parseAllowedMediaStoreUri(contentUri: String): Uri? {
+        val trimmed = contentUri.trim()
+        if (trimmed.isEmpty()) return null
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
+        if (!isAllowedMediaStoreUriParts(uri.scheme, uri.authority)) return null
+        return uri
     }
 
     fun prepareExportToDownloads(
@@ -195,8 +229,7 @@ class MediaStoreExporter(private val context: Context) {
 
     fun finalizePreparedExport(contentUri: String): ExportResult? {
         val trimmedUri = contentUri.trim()
-        if (!trimmedUri.startsWith("content://")) return null
-        val uri = runCatching { Uri.parse(trimmedUri) }.getOrNull() ?: return null
+        val uri = parseAllowedMediaStoreUri(trimmedUri) ?: return null
         val resolver = context.contentResolver
         var rowFound = false
         var isPending = 0
@@ -300,9 +333,7 @@ class MediaStoreExporter(private val context: Context) {
     }
 
     fun discardPendingExport(contentUri: String): Boolean {
-        val trimmedUri = contentUri.trim()
-        if (!trimmedUri.startsWith("content://")) return false
-        val uri = runCatching { Uri.parse(trimmedUri) }.getOrNull() ?: return false
+        val uri = parseAllowedMediaStoreUri(contentUri) ?: return false
         val resolver = context.contentResolver
         var rowFound = false
         var isPending = 0
@@ -367,9 +398,7 @@ class MediaStoreExporter(private val context: Context) {
      * file is actually readable so externally deleted ghost entries are reported as missing.
      */
     fun mediaExists(contentUri: String): Pair<Boolean, Long> {
-        val trimmedUri = contentUri.trim()
-        if (!trimmedUri.startsWith("content://")) return false to 0L
-        val uri = runCatching { Uri.parse(trimmedUri) }.getOrNull() ?: return false to 0L
+        val uri = parseAllowedMediaStoreUri(contentUri) ?: return false to 0L
         val resolver = context.contentResolver
         return try {
             val projection = arrayOf(
@@ -432,20 +461,8 @@ class MediaStoreExporter(private val context: Context) {
             ?.substringAfterLast('.', "")
             ?.takeIf { it.isNotEmpty() }
             ?: trimmedUri.substringAfterLast('.', "")
-        val resolvedMime = when {
-            resolverMime != null && isAllowedOpenMimeType(resolverMime) -> resolverMime
-            resolverMime.equals("application/octet-stream", ignoreCase = true) &&
-                fallbackExt.lowercase() in setOf("srt", "ass", "vtt") -> "text/plain"
-            mimeType != null && isAllowedOpenMimeType(mimeType) -> mimeType.trim()
-            else -> {
-                val inferred = MediaFileNaming.inferMimeType(fallbackExt)
-                if (isAllowedOpenMimeType(inferred)) {
-                    inferred
-                } else {
-                    throw MediaBridgeException("OPEN_FAILED", "不支持打开该文件类型")
-                }
-            }
-        }
+        val resolvedMime = resolveOpenMimeType(resolverMime, mimeType, fallbackExt)
+            ?: throw MediaBridgeException("OPEN_FAILED", "不支持打开该文件类型")
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, resolvedMime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

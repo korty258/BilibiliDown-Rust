@@ -7,6 +7,7 @@ import org.junit.Test
 import java.security.GeneralSecurityException
 import java.security.InvalidKeyException
 import java.security.KeyStoreException
+import java.security.ProviderException
 import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
@@ -89,6 +90,25 @@ class SessionVaultFormatTest {
         assertTrue(SessionVault.isRecoverableKeyException(UnrecoverableKeyException("lost")))
         assertTrue(SessionVault.isRecoverableKeyException(InvalidKeyException("invalid")))
         assertTrue(SessionVault.isRecoverableKeyException(KeyStoreException("corrupt")))
+        assertTrue(SessionVault.isRecoverableKeyException(ProviderException("keystore error")))
+        assertTrue(
+            SessionVault.isRecoverableKeyException(
+                RuntimeException("wrapped", ProviderException("tee failure"))
+            )
+        )
+        assertTrue(SessionVault.shouldResetOnLoadError(ProviderException("tee failure")))
+        assertTrue(
+            SessionVault.shouldResetOnLoadError(
+                IllegalStateException("outer", ProviderException("inner"))
+            )
+        )
         assertFalse(SessionVault.isRecoverableKeyException(IllegalArgumentException("other")))
+        assertFalse(SessionVault.shouldResetOnLoadError(IllegalArgumentException("other")))
+
+        // Cyclic cause chain must terminate cleanly.
+        val a = RuntimeException("a")
+        val b = RuntimeException("b", a)
+        a.initCause(b)
+        assertFalse(SessionVault.isRecoverableKeyException(a))
     }
 }

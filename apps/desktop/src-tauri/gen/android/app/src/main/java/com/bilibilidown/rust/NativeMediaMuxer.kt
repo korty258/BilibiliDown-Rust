@@ -14,6 +14,8 @@ import kotlin.math.abs
 private const val INITIAL_BUFFER_SIZE = 4 * 1024 * 1024
 private const val MAX_BUFFER_SIZE = 16 * 1024 * 1024
 private const val DEFAULT_FRAME_INTERVAL_US = 33_333L
+internal const val SEGMENT_PTS_PRESCAN_SAMPLES = 16
+internal val COMPAT_CSD_KEYS = listOf("csd-0", "csd-1", "csd-2")
 
 private enum class TrackKind(val prefix: String, val label: String) {
     VIDEO("video/", "视频"),
@@ -156,7 +158,68 @@ internal fun areCsdBytesCompatible(expected: ByteArray?, actual: ByteArray?): Bo
     return expected.contentEquals(actual)
 }
 
+internal fun findIncompatibleCsdKey(
+    expected: Map<String, ByteArray?>,
+    actual: Map<String, ByteArray?>
+): String? {
+    for (csdKey in COMPAT_CSD_KEYS) {
+        if (!areCsdBytesCompatible(expected[csdKey], actual[csdKey])) {
+            return csdKey
+        }
+    }
+    return null
+}
+
 internal fun computeSegmentNormalizeOffsetUs(minFirstPtsUs: Long): Long = -minFirstPtsUs
+
+internal fun computeMinPtsFromSamples(
+    samplePtsUs: Iterable<Long>,
+    maxSamples: Int = SEGMENT_PTS_PRESCAN_SAMPLES
+): Long? {
+    var minPtsUs: Long? = null
+    var count = 0
+    for (ptsUs in samplePtsUs) {
+        if (count >= maxSamples) break
+        minPtsUs = if (minPtsUs == null) ptsUs else minOf(minPtsUs, ptsUs)
+        count++
+    }
+    return minPtsUs
+}
+
+private fun probeTrackMinPtsUs(
+    input: File,
+    kind: TrackKind,
+    maxSamples: Int = SEGMENT_PTS_PRESCAN_SAMPLES,
+    cancel: AtomicBoolean
+): Long? {
+    val extractor = MediaExtractor()
+    try {
+        extractor.setDataSource(input.absolutePath)
+        val selected = findTrack(extractor, kind)
+        extractor.selectTrack(selected.index)
+        var minPtsUs: Long? = null
+        var count = 0
+        while (count < maxSamples) {
+            if (cancel.get()) throw cancelled()
+            if (extractor.sampleSize < 0) break
+            val ptsUs = extractor.sampleTime
+            val flags = extractor.sampleFlags
+            if (count > 0 && kind == TrackKind.VIDEO && (flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                break
+            }
+            minPtsUs = if (minPtsUs == null) ptsUs else minOf(minPtsUs, ptsUs)
+            count++
+            if (!extractor.advance()) break
+        }
+        return minPtsUs
+    } catch (e: MediaBridgeException) {
+        throw e
+    } catch (_: Exception) {
+        return null
+    } finally {
+        runCatching { extractor.release() }
+    }
+}
 
 private fun validateFormatCompatibility(
     expected: MediaFormat,
@@ -186,12 +249,11 @@ private fun validateFormatCompatibility(
             throw MediaBridgeException("UNSUPPORTED_FORMAT", "分段音频声道数不一致")
         }
     }
-    for (csdKey in listOf("csd-0", "csd-1")) {
-        val expectedCsd = readCsdBytes(expected, csdKey)
-        val actualCsd = readCsdBytes(actual, csdKey)
-        if (!areCsdBytesCompatible(expectedCsd, actualCsd)) {
-            throw MediaBridgeException("UNSUPPORTED_FORMAT", "分段编解码配置 ($csdKey) 不一致")
-        }
+    val expectedCsd = COMPAT_CSD_KEYS.associateWith { readCsdBytes(expected, it) }
+    val actualCsd = COMPAT_CSD_KEYS.associateWith { readCsdBytes(actual, it) }
+    val incompatibleKey = findIncompatibleCsdKey(expectedCsd, actualCsd)
+    if (incompatibleKey != null) {
+        throw MediaBridgeException("UNSUPPORTED_FORMAT", "分段编解码配置 ($incompatibleKey) 不一致")
     }
 }
 
@@ -494,6 +556,7 @@ private fun writeInterleaved(
         val source = next ?: break
         val rawPtsUs = source.ptsUs
         var presentationTimeUs = rawPtsUs + normalizeOffsetUs + baseOffsetUs
+        if (presentationTimeUs < baseOffsetUs) presentationTimeUs = baseOffsetUs
         if (presentationTimeUs < 0L) presentationTimeUs = 0L
         if (source.kind == TrackKind.AUDIO) {
             if (cursor.lastAudioPtsUs != Long.MIN_VALUE && presentationTimeUs < cursor.lastAudioPtsUs) {
@@ -654,8 +717,15 @@ object NativeMediaMuxer {
                             "分段 $segmentNumber 不包含可读取的媒体样本"
                         )
                     }
-                    val minFirstPtsUs = segmentSources.minOf { it.ptsUs }
-                    val normalizeOffsetUs = computeSegmentNormalizeOffsetUs(minFirstPtsUs)
+                    val minSegmentPtsUs = segmentSources.minOf { source ->
+                        val scanned = probeTrackMinPtsUs(
+                            input = segment,
+                            kind = source.kind,
+                            cancel = cancel
+                        )
+                        if (scanned != null) minOf(source.ptsUs, scanned) else source.ptsUs
+                    }
+                    val normalizeOffsetUs = computeSegmentNormalizeOffsetUs(minSegmentPtsUs)
                     val stats = InterleaveStats()
                     val deltaKind = if (layout.any { it.kind == TrackKind.VIDEO }) {
                         TrackKind.VIDEO

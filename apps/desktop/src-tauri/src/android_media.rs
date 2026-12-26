@@ -387,7 +387,12 @@ impl AndroidMediaPlatform {
                     )
                     .await
                 {
-                    Ok(resp) if resp.cancelled => break,
+                    Ok(resp) if resp.cancelled => {
+                        if resp.seq > since_seq {
+                            since_seq = resp.seq;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
                     Ok(resp) => {
                         if resp.seq > since_seq {
                             since_seq = resp.seq;
@@ -459,60 +464,35 @@ impl AndroidMediaPlatform {
         snapshot: &DownloadTaskSnapshot,
         all_tasks: &[DownloadTaskSnapshot],
     ) {
-        let event_payload = {
+        let events = {
             let mut notified = self.notified_terminals.lock().await;
-            let current_ids: HashSet<&str> = all_tasks.iter().map(|t| t.id.as_str()).collect();
-            notified.retain(|id, _| current_ids.contains(id.as_str()));
-
-            if is_active_status(snapshot.status) {
-                notified.remove(&snapshot.id);
-                None
-            } else if snapshot.status == TaskStatus::Completed
-                && notified.get(&snapshot.id) != Some(&TaskStatus::Completed)
-            {
-                notified.insert(snapshot.id.clone(), TaskStatus::Completed);
-                Some(PostDownloadEventArgs {
-                    event_id: snapshot.id.clone(),
-                    title: "下载完成".to_string(),
-                    text: format!(
-                        "{} · 已保存到 {}",
-                        snapshot.title,
-                        snapshot
-                            .output_path
-                            .as_deref()
-                            .unwrap_or("Download/BilibiliDown")
-                    ),
-                    is_error: false,
-                    content_uri: snapshot.content_uri.clone(),
-                })
-            } else if snapshot.status == TaskStatus::Failed
-                && notified.get(&snapshot.id) != Some(&TaskStatus::Failed)
-            {
-                notified.insert(snapshot.id.clone(), TaskStatus::Failed);
-                Some(PostDownloadEventArgs {
-                    event_id: snapshot.id.clone(),
-                    title: "下载失败".to_string(),
-                    text: format!(
-                        "{} · {}",
-                        snapshot.title,
-                        snapshot.error.as_deref().unwrap_or("请打开应用查看详情")
-                    ),
-                    is_error: true,
-                    content_uri: None,
-                })
-            } else {
-                None
-            }
+            collect_terminal_events(&mut notified, &[snapshot], all_tasks)
         };
+        self.post_terminal_events(events).await;
+        self.sync_from_tasks(all_tasks, false).await;
+    }
 
-        if let Some(payload) = event_payload {
+    /// Idempotent resync after broadcast `RecvError::Lagged`: replays any missed
+    /// `Completed`/`Failed` terminal notifications that were not yet recorded in
+    /// `notified_terminals`, then synchronizes the foreground service.
+    pub async fn sync_after_lag(&self, all_tasks: &[DownloadTaskSnapshot]) {
+        let events = {
+            let mut notified = self.notified_terminals.lock().await;
+            let refs: Vec<&DownloadTaskSnapshot> = all_tasks.iter().collect();
+            collect_terminal_events(&mut notified, &refs, all_tasks)
+        };
+        self.post_terminal_events(events).await;
+        self.sync_from_tasks(all_tasks, false).await;
+    }
+
+    async fn post_terminal_events(&self, events: Vec<PostDownloadEventArgs>) {
+        for payload in events {
             let is_error = payload.is_error;
             if let Err(err) = self.post_download_event(payload).await {
                 let kind = if is_error { "failed" } else { "completed" };
                 eprintln!("[android-media] postDownloadEvent({kind}) failed: {err}");
             }
         }
-        self.sync_from_tasks(all_tasks, false).await;
     }
 
     /// Synchronize the foreground service and progress notification with the
@@ -737,6 +717,56 @@ async fn push_sync_notification(
             None
         }
     }
+}
+
+fn collect_terminal_events(
+    notified: &mut HashMap<String, TaskStatus>,
+    snapshots: &[&DownloadTaskSnapshot],
+    all_tasks: &[DownloadTaskSnapshot],
+) -> Vec<PostDownloadEventArgs> {
+    let current_ids: HashSet<&str> = all_tasks.iter().map(|t| t.id.as_str()).collect();
+    notified.retain(|id, _| current_ids.contains(id.as_str()));
+
+    let mut events = Vec::new();
+    for snapshot in snapshots {
+        if is_active_status(snapshot.status) {
+            notified.remove(&snapshot.id);
+        } else if snapshot.status == TaskStatus::Completed
+            && notified.get(&snapshot.id) != Some(&TaskStatus::Completed)
+        {
+            notified.insert(snapshot.id.clone(), TaskStatus::Completed);
+            events.push(PostDownloadEventArgs {
+                event_id: snapshot.id.clone(),
+                title: "下载完成".to_string(),
+                text: format!(
+                    "{} · 已保存到 {}",
+                    snapshot.title,
+                    snapshot
+                        .output_path
+                        .as_deref()
+                        .unwrap_or("Download/BilibiliDown")
+                ),
+                is_error: false,
+                content_uri: snapshot.content_uri.clone(),
+            });
+        } else if snapshot.status == TaskStatus::Failed
+            && notified.get(&snapshot.id) != Some(&TaskStatus::Failed)
+        {
+            notified.insert(snapshot.id.clone(), TaskStatus::Failed);
+            events.push(PostDownloadEventArgs {
+                event_id: snapshot.id.clone(),
+                title: "下载失败".to_string(),
+                text: format!(
+                    "{} · {}",
+                    snapshot.title,
+                    snapshot.error.as_deref().unwrap_or("请打开应用查看详情")
+                ),
+                is_error: true,
+                content_uri: None,
+            });
+        }
+    }
+    events
 }
 
 fn is_active_status(status: TaskStatus) -> bool {

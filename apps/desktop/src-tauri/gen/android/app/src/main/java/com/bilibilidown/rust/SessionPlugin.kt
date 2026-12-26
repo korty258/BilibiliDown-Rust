@@ -1,6 +1,7 @@
 package com.bilibilidown.rust
 
 import android.app.Activity
+import android.content.Context
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -13,11 +14,13 @@ import java.util.concurrent.RejectedExecutionException
 
 @TauriPlugin
 class SessionPlugin(activity: Activity) : Plugin(activity) {
-    private val io: ExecutorService = Executors.newSingleThreadExecutor()
-    private val vault = SessionVault(activity)
+    private val appContext: Context = activity.applicationContext ?: activity
+    private val vault = SessionVault(appContext)
 
-    override fun onDestroy(activity: androidx.appcompat.app.AppCompatActivity) {
-        io.shutdown()
+    companion object {
+        // Process-scoped executor: Tauri's PluginManager is a singleton, so Activity
+        // recreation must not shut down the shared session I/O pool.
+        private val io: ExecutorService = Executors.newSingleThreadExecutor()
     }
 
     @Command

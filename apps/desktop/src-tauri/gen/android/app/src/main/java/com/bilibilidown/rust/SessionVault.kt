@@ -14,8 +14,11 @@ import java.security.GeneralSecurityException
 import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.KeyStoreException
+import java.security.ProviderException
 import java.security.UnrecoverableEntryException
 import java.security.UnrecoverableKeyException
+import java.util.Collections
+import java.util.IdentityHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -51,9 +54,10 @@ class SessionVault(context: Context, name: String = "session") {
             val parsed = parse(bytes)
             val plaintext = decryptWithKey(parsed, existingKey(), keyAlias)
             SessionLoadResult(String(plaintext, Charsets.UTF_8))
-        } catch (e: GeneralSecurityException) {
-            // Corrupt ciphertext, mismatched AAD, missing/invalidated key: clean up so the app
-            // falls back cleanly to a logged-out state instead of locking permanently.
+        } catch (e: Exception) {
+            if (!shouldResetOnLoadError(e)) throw e
+            // Corrupt ciphertext, mismatched AAD, missing/invalidated key, or TEE/Keystore
+            // ProviderException: clean up so the app falls back cleanly to a logged-out state.
             cleanupCorruptVault()
             SessionLoadResult(
                 value = null,
@@ -103,7 +107,7 @@ class SessionVault(context: Context, name: String = "session") {
     private fun encryptWithSelfHealing(plaintext: ByteArray): ByteArray {
         return try {
             encryptWithKey(plaintext, getOrCreateKey(), keyAlias)
-        } catch (e: GeneralSecurityException) {
+        } catch (e: Exception) {
             if (!isRecoverableKeyException(e)) throw e
             deleteKeyAliasQuietly()
             encryptWithKey(plaintext, generateFreshKey(), keyAlias)
@@ -131,7 +135,7 @@ class SessionVault(context: Context, name: String = "session") {
             return try {
                 (ks.getEntry(keyAlias, null) as? KeyStore.SecretKeyEntry)?.secretKey
                     ?: throw UnrecoverableKeyException("Session key entry is invalid")
-            } catch (e: GeneralSecurityException) {
+            } catch (e: Exception) {
                 if (!isRecoverableKeyException(e)) throw e
                 runCatching { ks.deleteEntry(keyAlias) }
                 generateFreshKey()
@@ -170,12 +174,29 @@ class SessionVault(context: Context, name: String = "session") {
         const val VERSION_V2: Byte = 2
         val MAGIC = "SVLT".toByteArray(Charsets.US_ASCII)
 
-        fun isRecoverableKeyException(error: Throwable): Boolean =
-            error is UnrecoverableKeyException ||
-                error is UnrecoverableEntryException ||
-                error is KeyPermanentlyInvalidatedException ||
-                error is InvalidKeyException ||
-                error is KeyStoreException
+        internal fun shouldResetOnLoadError(error: Throwable): Boolean =
+            error is GeneralSecurityException || isRecoverableKeyException(error)
+
+        fun isRecoverableKeyException(error: Throwable): Boolean {
+            val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+            var current: Throwable? = error
+            var depth = 0
+            while (current != null && depth < 16 && visited.add(current)) {
+                if (
+                    current is UnrecoverableKeyException ||
+                    current is UnrecoverableEntryException ||
+                    current is KeyPermanentlyInvalidatedException ||
+                    current is InvalidKeyException ||
+                    current is KeyStoreException ||
+                    current is ProviderException
+                ) {
+                    return true
+                }
+                current = current.cause
+                depth++
+            }
+            return false
+        }
 
         fun buildAad(version: Byte, keyAlias: String): ByteArray =
             ByteArrayOutputStream().also { buffer ->

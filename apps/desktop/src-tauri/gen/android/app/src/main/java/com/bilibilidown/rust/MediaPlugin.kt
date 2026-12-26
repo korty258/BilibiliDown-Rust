@@ -126,30 +126,18 @@ private fun openMediaResult(ok: Boolean, code: String, message: String): JSObjec
         )
     ]
 )
-class MediaPlugin(private val activity: Activity) : Plugin(activity) {
-    private val workPool: ExecutorService = Executors.newFixedThreadPool(4)
-    private val lightPool: ExecutorService = Executors.newFixedThreadPool(2)
-    private val jobs = ConcurrentHashMap<String, AtomicBoolean>()
-    private val preCancelledJobs = HashMap<String, Long>()
-    private val jobLock = Any()
-    private val exporter = MediaStoreExporter(activity)
+class MediaPlugin(activity: Activity) : Plugin(activity) {
+    private val appContext: Context = activity.applicationContext ?: activity
+    private val exporter = MediaStoreExporter(appContext)
 
     init {
         activeInstance = WeakReference(this)
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
-        synchronized(jobLock) {
-            jobs.values.forEach { it.set(true) }
-            jobs.clear()
-            preCancelledJobs.clear()
-        }
-        cancelPendingShareWaiters()
-        if (activeInstance?.get() === this) {
-            activeInstance = null
-        }
-        lightPool.shutdownNow()
-        workPool.shutdownNow()
+        // PluginManager and its executors are process-scoped singletons in Tauri 2 Android.
+        // Do not shut down pools, cancel background download jobs, or terminate pending-share
+        // waiters when an Activity instance is destroyed during rotation or recreation.
     }
 
     @Command
@@ -185,11 +173,27 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     companion object {
+        private val workPool: ExecutorService = Executors.newFixedThreadPool(4)
+        private val lightPool: ExecutorService = Executors.newFixedThreadPool(2)
+        private val jobs = ConcurrentHashMap<String, AtomicBoolean>()
+        private val preCancelledJobs = HashMap<String, Long>()
+        private val jobLock = Any()
+
         @Volatile
         private var activeInstance: WeakReference<MediaPlugin>? = null
         private val pendingShareSeq = AtomicLong(0L)
         private val pendingShareLock = Any()
         private val pendingShareWaiters = ArrayList<Invoke>()
+
+        internal fun buildAllowedRoots(
+            dataDir: File?,
+            filesDir: File?,
+            cacheDir: File?
+        ): List<File> = listOfNotNull(
+            dataDir?.let { File(it, "downloads") },
+            filesDir?.let { File(it, "downloads") },
+            cacheDir
+        ).distinct()
 
         fun notifyPendingShareUpdated() {
             val nextSeq: Long
@@ -212,25 +216,6 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
             }
             runCatching {
                 activeInstance?.get()?.trigger("pending-share-updated", JSObject())
-            }
-        }
-
-        private fun cancelPendingShareWaiters() {
-            val waiters: List<Invoke>
-            synchronized(pendingShareLock) {
-                waiters = if (pendingShareWaiters.isEmpty()) {
-                    emptyList()
-                } else {
-                    ArrayList(pendingShareWaiters).also { pendingShareWaiters.clear() }
-                }
-            }
-            for (waiter in waiters) {
-                runCatching {
-                    waiter.resolve(JSObject().apply {
-                        put("seq", pendingShareSeq.get())
-                        put("cancelled", true)
-                    })
-                }
             }
         }
     }
@@ -507,13 +492,19 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
         val respond: (JSObject) -> Unit = { result ->
             runCatching { invoke.resolve(result) }
         }
+        val liveActivity = MainActivity.currentActivity()
+        if (liveActivity == null) {
+            respond(openMediaResult(false, "OPEN_FAILED", "当前界面不可用"))
+            return
+        }
         try {
-            activity.runOnUiThread {
+            liveActivity.runOnUiThread {
+                val target = MainActivity.currentActivity()
                 try {
-                    if (activity.isFinishing || activity.isDestroyed) {
+                    if (target == null || target.isFinishing || target.isDestroyed) {
                         respond(openMediaResult(false, "OPEN_FAILED", "当前界面不可用"))
                     } else {
-                        exporter.openMedia(activity, request.contentUri, request.mimeType)
+                        exporter.openMedia(target, request.contentUri, request.mimeType)
                         respond(openMediaResult(true, "", ""))
                     }
                 } catch (e: MediaBridgeException) {
@@ -556,13 +547,13 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
             return invoke.reject("Invalid arguments: ${e.message ?: "parse failed"}")
         }
         val result = runCatching {
-            DownloadForegroundService.startOrUpdate(activity, state, userInitiated)
+            DownloadForegroundService.startOrUpdate(appContext, state, userInitiated)
         }.getOrElse { e ->
             FgsSyncResult(
                 ok = false,
                 foregroundActive = DownloadForegroundService.running.get(),
                 notificationEnabled = runCatching {
-                    DownloadNotificationHelper.hasNotificationPermission(activity)
+                    DownloadNotificationHelper.hasNotificationPermission(appContext)
                 }.getOrDefault(false),
                 code = "INTERNAL_ERROR",
                 message = e.message ?: e.javaClass.simpleName
@@ -593,7 +584,7 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
         }
         val result = runCatching {
             DownloadNotificationHelper.postEventNotification(
-                activity,
+                appContext,
                 args.eventId,
                 args.title,
                 args.text,
@@ -610,7 +601,7 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
     fun getNotificationStatus(invoke: Invoke) {
         if (invoke.isContextual) return invoke.reject("Native access only")
         val granted = runCatching {
-            DownloadNotificationHelper.hasNotificationPermission(activity)
+            DownloadNotificationHelper.hasNotificationPermission(appContext)
         }.getOrDefault(false)
         invoke.resolve(JSObject().apply {
             put("granted", granted)
@@ -633,12 +624,22 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
             return invoke.reject("Invalid arguments: ${e.message ?: "parse failed"}")
         }
         if (runCatching {
-                DownloadNotificationHelper.hasNotificationPermission(activity)
+                DownloadNotificationHelper.hasNotificationPermission(appContext)
             }.getOrDefault(false)
         ) {
             resolveNotificationPermission(
                 invoke,
                 granted = true,
+                prompted = false,
+                openedSettings = false
+            )
+            return
+        }
+        val liveActivity = MainActivity.currentActivity()
+        if (liveActivity == null) {
+            resolveNotificationPermission(
+                invoke,
+                granted = false,
                 prompted = false,
                 openedSettings = false
             )
@@ -651,7 +652,7 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 launch.run()
             } else {
-                activity.runOnUiThread(launch)
+                liveActivity.runOnUiThread(launch)
             }
         } catch (_: Exception) {
             resolveNotificationPermission(
@@ -670,7 +671,7 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
                 .openSettingsIfDenied
         }.getOrDefault(false)
         val granted = runCatching {
-            DownloadNotificationHelper.hasNotificationPermission(activity)
+            DownloadNotificationHelper.hasNotificationPermission(appContext)
         }.getOrDefault(false)
         if (granted) {
             notificationPrefs().edit()
@@ -687,13 +688,15 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
         val permission = Manifest.permission.POST_NOTIFICATIONS
         val runtimeGranted =
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                ContextCompat.checkSelfPermission(activity, permission) ==
+                ContextCompat.checkSelfPermission(appContext, permission) ==
                 PackageManager.PERMISSION_GRANTED
+        val liveActivity = MainActivity.currentActivity()
         val rationale =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                liveActivity != null &&
                 runCatching {
                     ActivityCompat.shouldShowRequestPermissionRationale(
-                        activity,
+                        liveActivity,
                         permission
                     )
                 }.getOrDefault(false)
@@ -716,7 +719,7 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
         openSettingsIfDenied: Boolean
     ) {
         if (runCatching {
-                DownloadNotificationHelper.hasNotificationPermission(activity)
+                DownloadNotificationHelper.hasNotificationPermission(appContext)
             }.getOrDefault(false)
         ) {
             resolveNotificationPermission(
@@ -743,9 +746,24 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
         }
         val permission = Manifest.permission.POST_NOTIFICATIONS
         val runtimeGranted =
-            ContextCompat.checkSelfPermission(activity, permission) ==
+            ContextCompat.checkSelfPermission(appContext, permission) ==
                 PackageManager.PERMISSION_GRANTED
         if (runtimeGranted) {
+            val openedSettings = if (openSettingsIfDenied) {
+                openNotificationSettingsOnUiThread()
+            } else {
+                false
+            }
+            resolveNotificationPermission(
+                invoke,
+                granted = false,
+                prompted = false,
+                openedSettings = openedSettings
+            )
+            return
+        }
+        val liveActivity = MainActivity.currentActivity()
+        if (liveActivity == null || liveActivity.isFinishing || liveActivity.isDestroyed) {
             val openedSettings = if (openSettingsIfDenied) {
                 openNotificationSettingsOnUiThread()
             } else {
@@ -766,27 +784,13 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
         )
         val rationale = runCatching {
             ActivityCompat.shouldShowRequestPermissionRationale(
-                activity,
+                liveActivity,
                 permission
             )
         }.getOrDefault(false)
         val canPrompt = !requestedBefore || rationale
         if (openSettingsIfDenied && !canPrompt) {
             val openedSettings = openNotificationSettingsOnUiThread()
-            resolveNotificationPermission(
-                invoke,
-                granted = false,
-                prompted = false,
-                openedSettings = openedSettings
-            )
-            return
-        }
-        if (activity.isFinishing || activity.isDestroyed) {
-            val openedSettings = if (openSettingsIfDenied) {
-                openNotificationSettingsOnUiThread()
-            } else {
-                false
-            }
             resolveNotificationPermission(
                 invoke,
                 granted = false,
@@ -809,15 +813,15 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
             )
             return
         }
-        prefs.edit()
-            .putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true)
-            .apply()
         try {
             requestPermissionForAlias(
                 NOTIFICATION_PERMISSION_ALIAS,
                 invoke,
                 "notificationPermissionCallback"
             )
+            prefs.edit()
+                .putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true)
+                .apply()
         } catch (_: Exception) {
             val openedSettings = if (openSettingsIfDenied) {
                 openNotificationSettingsOnUiThread()
@@ -849,20 +853,24 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun notificationPrefs() =
-        activity.getSharedPreferences(NOTIFICATION_PERMISSION_PREFS, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(NOTIFICATION_PERMISSION_PREFS, Context.MODE_PRIVATE)
 
     private fun openNotificationSettingsOnUiThread(): Boolean {
+        val liveActivity = MainActivity.currentActivity() ?: return false
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            return DownloadNotificationHelper.openNotificationSettings(activity)
+            return DownloadNotificationHelper.openNotificationSettings(liveActivity)
         }
         val result = AtomicBoolean(false)
         val latch = CountDownLatch(1)
         try {
-            activity.runOnUiThread {
+            liveActivity.runOnUiThread {
+                val target = MainActivity.currentActivity()
                 try {
-                    result.set(
-                        DownloadNotificationHelper.openNotificationSettings(activity)
-                    )
+                    if (target != null) {
+                        result.set(
+                            DownloadNotificationHelper.openNotificationSettings(target)
+                        )
+                    }
                 } finally {
                     latch.countDown()
                 }
@@ -884,9 +892,10 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
         return file
     }
 
-    private fun allowedRoots(): List<File> = listOfNotNull(
-        File(activity.filesDir, "downloads"),
-        activity.cacheDir
+    private fun allowedRoots(): List<File> = buildAllowedRoots(
+        dataDir = appContext.dataDir,
+        filesDir = appContext.filesDir,
+        cacheDir = appContext.cacheDir
     )
 
     private fun prunePreCancelledLocked(nowMs: Long = System.currentTimeMillis()) {

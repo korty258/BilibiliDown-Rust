@@ -26,6 +26,12 @@ data class FgsSyncResult(
 )
 
 class DownloadForegroundService : Service() {
+    internal enum class FgsCommandDecision {
+        SUPERSEDED,
+        STOP,
+        START_OR_UPDATE
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -127,7 +133,26 @@ class DownloadForegroundService : Service() {
         private val stopRequested = AtomicBoolean(false)
         private val timedOut = AtomicBoolean(false)
         private val commandSeq = AtomicLong(0L)
-        private val mainHandler = Handler(Looper.getMainLooper())
+        private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+
+        internal fun isCommandCurrent(seq: Long, latestSeq: Long): Boolean = seq == latestSeq
+
+        internal fun resolveStartOrUpdateDecision(
+            seq: Long,
+            latestSeq: Long,
+            activeCount: Int
+        ): FgsCommandDecision {
+            if (!isCommandCurrent(seq, latestSeq)) return FgsCommandDecision.SUPERSEDED
+            if (activeCount <= 0) return FgsCommandDecision.STOP
+            return FgsCommandDecision.START_OR_UPDATE
+        }
+
+        internal fun resolveStopDecision(seq: Long, latestSeq: Long): FgsCommandDecision =
+            if (isCommandCurrent(seq, latestSeq)) {
+                FgsCommandDecision.STOP
+            } else {
+                FgsCommandDecision.SUPERSEDED
+            }
 
         /**
          * Reset the Android 15+ FGS timeout circuit breaker when the user brings the app back
@@ -145,9 +170,6 @@ class DownloadForegroundService : Service() {
             userInitiated: Boolean = false
         ): FgsSyncResult {
             val appContext = context.applicationContext ?: context
-            if (state.activeCount <= 0) {
-                stopRequested.set(true)
-            }
             val seq = commandSeq.incrementAndGet()
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 return startOrUpdateOnMain(appContext, state, userInitiated, seq)
@@ -188,12 +210,11 @@ class DownloadForegroundService : Service() {
 
         fun stop(context: Context) {
             val appContext = context.applicationContext ?: context
-            stopRequested.set(true)
-            commandSeq.incrementAndGet()
+            val seq = commandSeq.incrementAndGet()
             if (Looper.myLooper() == Looper.getMainLooper()) {
-                stopOnMain(appContext)
+                stopOnMain(appContext, seq)
             } else {
-                mainHandler.post { stopOnMain(appContext) }
+                mainHandler.post { stopOnMain(appContext, seq) }
             }
         }
 
@@ -207,23 +228,27 @@ class DownloadForegroundService : Service() {
             val notificationEnabled =
                 DownloadNotificationHelper.hasNotificationPermission(context)
 
-            if (state.activeCount <= 0) {
-                stopOnMain(context)
-                return FgsSyncResult(
-                    ok = true,
-                    foregroundActive = false,
-                    notificationEnabled = notificationEnabled
-                )
-            }
+            when (resolveStartOrUpdateDecision(seq, commandSeq.get(), state.activeCount)) {
+                FgsCommandDecision.SUPERSEDED -> {
+                    return FgsSyncResult(
+                        ok = true,
+                        foregroundActive = running.get(),
+                        notificationEnabled = notificationEnabled,
+                        code = "SUPERSEDED",
+                        message = "已被更新的状态覆盖"
+                    )
+                }
 
-            if (seq != commandSeq.get()) {
-                return FgsSyncResult(
-                    ok = true,
-                    foregroundActive = running.get(),
-                    notificationEnabled = notificationEnabled,
-                    code = "SUPERSEDED",
-                    message = "已被更新的状态覆盖"
-                )
+                FgsCommandDecision.STOP -> {
+                    stopOnMain(context, seq)
+                    return FgsSyncResult(
+                        ok = true,
+                        foregroundActive = false,
+                        notificationEnabled = notificationEnabled
+                    )
+                }
+
+                FgsCommandDecision.START_OR_UPDATE -> Unit
             }
 
             if (timedOut.get()) {
@@ -287,7 +312,10 @@ class DownloadForegroundService : Service() {
             }
         }
 
-        private fun stopOnMain(context: Context) {
+        private fun stopOnMain(context: Context, seq: Long) {
+            if (resolveStopDecision(seq, commandSeq.get()) == FgsCommandDecision.SUPERSEDED) {
+                return
+            }
             stopRequested.set(true)
             val wasRunning = running.getAndSet(false)
             val wasPendingStart = startPending.getAndSet(false)

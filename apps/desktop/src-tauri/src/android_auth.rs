@@ -139,12 +139,10 @@ impl AndroidAuth {
     }
 
     pub async fn logout(&self, engine: &BiliEngine) -> Result<()> {
-        {
-            let mut state = self.account.lock().await;
-            state.pending_qr = None;
-            state.loaded = true;
-            state.generation = state.generation.wrapping_add(1);
-        }
+        let mut state = self.account.lock().await;
+        state.pending_qr = None;
+        state.loaded = true;
+        state.generation = state.generation.wrapping_add(1);
         // Local logout also works offline and never revokes a browser's imported session.
         self.clear(engine).await
     }
@@ -212,10 +210,11 @@ impl AndroidAuth {
         let user = candidate.get_user_info().await.map_err(|_| NETWORK)?;
         if user.is_some() {
             let mut state = self.account.lock().await;
-            if state.generation == expected_gen {
-                self.commit(engine, &candidate).await?;
-                state.loaded = true;
+            if state.generation != expected_gen {
+                return Ok(None);
             }
+            self.commit(engine, &candidate).await?;
+            state.loaded = true;
         }
         Ok(user)
     }
@@ -294,9 +293,10 @@ impl AndroidAuth {
         if candidate.refresh_token().await.as_ref() != Some(&token)
             || candidate.raw_cookie_header_user_only().await != header
         {
-            let state = self.account.lock().await;
+            let mut state = self.account.lock().await;
             if state.generation == expected_gen {
                 self.commit(engine, &candidate).await?;
+                state.generation = state.generation.wrapping_add(1);
             }
         }
         outcome.map_err(|_| NETWORK.into())
@@ -307,7 +307,7 @@ impl AndroidAuth {
     }
 
     pub async fn profile(&self, engine: &BiliEngine) -> Result<Option<UserInfo>> {
-        let (startup, recovered_notice, expected_gen) = {
+        let (startup, recovered_notice) = {
             let mut state = self.account.lock().await;
             let startup = !state.loaded;
             let recovered_notice = if startup {
@@ -317,7 +317,7 @@ impl AndroidAuth {
             } else {
                 None
             };
-            (startup, recovered_notice, state.generation)
+            (startup, recovered_notice)
         };
         if let Some(notice) = recovered_notice {
             return Err(format!("{SESSION_RESET}: {notice}"));
@@ -332,24 +332,43 @@ impl AndroidAuth {
                 _ => (),
             }
         }
-        // Always enforce allow_insecure_tls = false when verifying profile on Android.
-        let profile_client = Self::candidate_from_current(engine).await?;
+        // Snapshot generation and credentials together after any renew() rotation so
+        // the expired check below only clears the exact session generation verified here.
+        let (expected_gen, profile_client) = {
+            let _state = self.account.lock().await;
+            let client = Self::candidate_from_current(engine).await?;
+            (_state.generation, client)
+        };
+        if !profile_client.has_login_cookie().await {
+            return Ok(None);
+        }
         match profile_client.get_user_info().await.map_err(|_| NETWORK)? {
             Some(user) => Ok(Some(user)),
             None => {
-                let should_clear = {
+                let expired = {
                     let mut state = self.account.lock().await;
                     if state.generation == expected_gen {
                         state.generation = state.generation.wrapping_add(1);
+                        self.clear(engine).await?;
                         true
                     } else {
                         false
                     }
                 };
-                if should_clear {
-                    self.clear(engine).await?;
+                if expired {
+                    Err("SESSION_EXPIRED".into())
+                } else {
+                    // Another login/logout/refresh raced with verification; re-check latest state
+                    // instead of clearing the new session or falsely reporting SESSION_EXPIRED.
+                    let latest_client = Self::candidate_from_current(engine).await?;
+                    if !latest_client.has_login_cookie().await {
+                        return Ok(None);
+                    }
+                    latest_client
+                        .get_user_info()
+                        .await
+                        .map_err(|_| NETWORK.into())
                 }
-                Err("SESSION_EXPIRED".into())
             }
         }
     }
