@@ -312,20 +312,22 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-
-      - uses: android-actions/setup-android@v3
 
       - name: Install Android NDK, Platform & Build-Tools
         shell: bash
         run: |
           set -euo pipefail
+          SDKMANAGER=$(ls -1d "${ANDROID_HOME}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER=$(command -v sdkmanager)
+          fi
           NDK_VERSION="27.2.12479018"
-          { yes || true; } | sdkmanager --licenses >/dev/null
-          sdkmanager --install "ndk;${NDK_VERSION}" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
+          { yes || true; } | "$SDKMANAGER" --licenses >/dev/null
+          "$SDKMANAGER" --install "ndk;${NDK_VERSION}" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
           NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VERSION}"
           echo "NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"

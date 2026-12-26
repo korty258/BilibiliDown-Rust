@@ -3268,12 +3268,13 @@ impl DownloadManager {
             ACCEPT_ENCODING,
             reqwest::header::HeaderValue::from_static("identity"),
         );
+        // Rely on `media_http()`'s connect_timeout + per-read idle read_timeout(30s)
+        // instead of a hard total timeout so active slow transfers do not fail mid-stream.
         let resp = self
             .client
             .media_http()
             .get(url)
             .headers(headers)
-            .timeout(Duration::from_secs(30))
             .send()
             .await?;
         validate_media_http_status(resp.status(), false)?;
