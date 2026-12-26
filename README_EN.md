@@ -73,7 +73,7 @@ Structured as a clean **Cargo Workspace**, it decouples the pure async core engi
 
 ## Download & Installation
 
-> **Platform support for v1.0.0-pre.1**
+> **Platform support for v1.0.0-rc.1**
 >
 > Core functionality has been verified on Windows 11 (NTFS) and **Android 12+ (API 31+)**. **macOS and Linux are unverified on native hardware.** Try a small download first to check pause, resume, and audio/video merging.
 

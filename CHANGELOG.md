@@ -11,6 +11,26 @@ _暂无未发布变更。_
 
 ---
 
+## [v1.0.0-rc.1] - 2026-12-26
+
+> [!IMPORTANT]
+> 本版本是 **BilibiliDown Rust 1.0.0** 的首个候选发布版（RC1），经过三轮全仓安全/并发深度审计，并在 **Windows 11 VM（21/21 全量 + 真网金丝雀）** 与 **Android API 37 AVD（8/8 全量 + 15/15 插桩测试 + 16 KB 对齐签名校验）** 双端模拟实机环境通过验收。
+
+### Security / 安全加固
+- **路径与协议安全边界**：严格白名单过滤远端字幕 `lan`、音频后缀与输出 `stem`/扩展名，阻断路径穿越；`b23.tv` 改为严格主机提取，登录 Cookie 仅发往 `https://*.bilibili.com`；Webhook 接入独立严格 TLS 客户端与自定义 DNS IP 校验，防范云元数据与 DNS 重绑定 SSRF，并增加响应体 64 KiB 上限与 URL/代理凭证错误脱敏。
+- **端侧与 Android 权限收紧**：`save_config` 全平台锁定 `config_dir`（Android 同步锁私有下载目录与 TLS）；`open_in_folder` 引入路径白名单、拒绝 UNC/设备路径并改用 Windows STA `SHOpenFolderAndSelectItems`；`ShareIntentBridge` 移除 `coerceToText` 消除外部 `content://` 同步读流风险并清理未用 `FileProvider`；`open_media_file` 严格校验 `MediaStore.AUTHORITY` 与 MIME 白名单；`MediaPlugin.allowedRoots()` 精确限定下载与缓存目录，彻底隔离 `no_backup/session.vault`。
+- **凭据持久化与自愈**：Unix 私密原子写以 `0o600` 原子创建、`AppConfig` 启用私密保存；`set_cookies` 改为先隔离校验再磁盘优先持久化，引入 `session_epoch` 消除登录/登出/刷新竞态；Android `SessionVault` 升级 v2 GCM AAD 绑定（兼容 v1），捕获 Keystore `ProviderException` 实现损坏自愈回落未登录态。
+
+### Fixed / 问题修复
+- **下载引擎与跨文件系统提交**：修复单流/4 MiB 分块/多线程分片重试 `set_len` 游标偏移与 Windows `AccessDenied` 问题；修复 `Committing` 阶段错误误结算为 `Paused` 与 Akamai 403 探测清断点问题；`download_direct_urls` 改用计数守卫防队列饥饿；无覆盖提交在 exFAT/FAT32/NAS 等不支持硬链接的环境自动回退平台原生原子无覆盖重命名（Windows 长路径 `MoveFileExW` / Linux & Android `SYS_RENAMEAT2` / macOS `renamex_np`）；弹幕解压统一拦截 Deflate/Zlib/Gzip 64 MiB 炸弹并转义 ASS 控制符；修复小写 `bv1...` 解析与番剧正则优先级冲突。
+- **Android 生命周期、前台服务与原生混流**：解耦 `MediaPlugin`/`SessionPlugin` 为进程级单例资源，修复 Activity 销毁重建打断后台下载或令插件失效的问题；`DownloadForegroundService` 通过主线程 `commandSeq` 串行化消除竞态并加入 Android 15+ `onTimeout` 熔断与前台新任务恢复；`MediaStoreExporter` 加锁并启用 `setIncludePending` 防并发重名冲突；`NativeMediaMuxer` 预扫 GOP 真实最小 PTS 修复 B 帧拼接重叠并校验 `csd-0`/`csd-1`/`csd-2`。
+- **桌面/移动前端与 CLI**：修复后台下载期间桌面端扫码登录轮询被饿死的问题；新增全局 `AppErrorBoundary`，修复 `ParseView` / `SettingsView` / `HistoryView` / `BatchView` / `QueueView` 并发竞态、数字输入编辑与桌面头像 HTTPS 归一化；`bili-cli` 新增 `--cookie-stdin`/`--cookie-file`、`Ctrl+C` 优雅暂停收敛与严格非零退出码。
+
+### Changed / 工程与发布流水线
+- **单写者原子发布与完整 CI 门禁**：`release.yml` 升级为三端 `upload-artifact` + 唯一 `finalize-release` 校验 9 类产物并生成 `SHA256SUMS.txt` 一次性发布，补齐 Android `arm64-v8a` 与 `universal` APK 自动构建校验；`ci.yml` 补齐前端 lint/test 与 Android 编译/JVM 单测门禁；新增脱敏后的双端自动化 E2E 回归套件（`e2e/`）。
+
+---
+
 ## [v1.0.0-pre.1] - 2026-12-25
 
 > [!IMPORTANT]
@@ -126,7 +146,8 @@ _暂无未发布变更。_
 - **历史、批量与推送**：支持结构化下载历史管理、兼容原版 `app.config` / `repo.config` / `batchDownload.config`，以及钉钉/飞书/企微/Discord/通用 JSON Webhook 推送。
 - **桌面体验与自动化发布**：支持跟随系统（默认）/ 浅色 / 深色主题、系统托盘、原生目录/文件选择器、Windows 安装包内置 `ffmpeg.exe`，以及三端 GitHub Actions CI & Release 流水线。
 
-[Unreleased]: https://github.com/korty258/BilibiliDown-Rust/compare/v1.0.0-pre.1...HEAD
+[Unreleased]: https://github.com/korty258/BilibiliDown-Rust/compare/v1.0.0-rc.1...HEAD
+[v1.0.0-rc.1]: https://github.com/korty258/BilibiliDown-Rust/compare/v1.0.0-pre.1...v1.0.0-rc.1
 [v1.0.0-pre.1]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.4.1...v1.0.0-pre.1
 [v0.4.1]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.4.0...v0.4.1
 [v0.4.0]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.3.0...v0.4.0
