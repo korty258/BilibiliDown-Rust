@@ -11,6 +11,21 @@ _暂无未发布变更。_
 
 ---
 
+## [v1.0.0] - 2026-12-26
+
+> [!IMPORTANT]
+> **BilibiliDown-Rust v1.0.0 正式版发布！** 完整覆盖 **Windows / macOS / Linux** 桌面端、CLI 与 **Android 12+（API 31+）** 移动端。本版在 `v1.0.0-rc.1` 基础上修复了便携模式/深目录 Windows FFmpeg 混流长路径、桌面端队列状态胶囊换行及 Linux AppImage 打包过滤问题，并上线全新双语实机图文 README。
+
+### Fixed / 问题修复
+- **Windows FFmpeg 深目录与相对路径混流修复**：在 `bili-core` 调用 FFmpeg 执行 `mux` / `remux` / `concat` 前统一解析并规范化输入、拼接列表与输出路径；当绝对路径达到 240+ UTF-16 字符（接近 Win32 `MAX_PATH` 260 字符上限，如便携模式 `./download` 或深层下载目录下的 `.bili-work/v1/...` 工作区路径）时自动切换 `\\?\` / `\\?\UNC\` 扩展长路径，彻底消除内置 `ffmpeg.exe` 报错 `No such file or directory`。
+- **桌面端下载队列长标题排版修复**：为 `.task-title` 补充 `flex: 1 1 auto; min-width: 0;`，并为 `.task-actions` 与 `.status-pill` 补充 `flex-shrink: 0` / `white-space: nowrap`，避免长视频标题将右侧状态胶囊挤压成竖向折行。
+- **Linux Release AppImage 产物过滤**：收紧 `release.yml` Linux 桌面产物收集路径，仅采集 `bundle/appimage` 顶层应用本体并排除 `linuxdeploy-*.AppImage` 工具缓存文件。
+
+### Changed / 文档与展示
+- **双语 README 与实机预览焕新**：新增桌面端（浅色解析、深色主题、并发队列、下载历史）与 Android 端（解析首页、多 P 解析、账号设置）共 7 张实机截图，补全 `SHA256SUMS.txt` 校验指南、双端验收现状与 `v1.0.0` 全特性说明。
+
+---
+
 ## [v1.0.0-rc.1] - 2026-12-26
 
 > [!IMPORTANT]
@@ -146,7 +161,8 @@ _暂无未发布变更。_
 - **历史、批量与推送**：支持结构化下载历史管理、兼容原版 `app.config` / `repo.config` / `batchDownload.config`，以及钉钉/飞书/企微/Discord/通用 JSON Webhook 推送。
 - **桌面体验与自动化发布**：支持跟随系统（默认）/ 浅色 / 深色主题、系统托盘、原生目录/文件选择器、Windows 安装包内置 `ffmpeg.exe`，以及三端 GitHub Actions CI & Release 流水线。
 
-[Unreleased]: https://github.com/korty258/BilibiliDown-Rust/compare/v1.0.0-rc.1...HEAD
+[Unreleased]: https://github.com/korty258/BilibiliDown-Rust/compare/v1.0.0...HEAD
+[v1.0.0]: https://github.com/korty258/BilibiliDown-Rust/compare/v1.0.0-rc.1...v1.0.0
 [v1.0.0-rc.1]: https://github.com/korty258/BilibiliDown-Rust/compare/v1.0.0-pre.1...v1.0.0-rc.1
 [v1.0.0-pre.1]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.4.1...v1.0.0-pre.1
 [v0.4.1]: https://github.com/korty258/BilibiliDown-Rust/compare/v0.4.0...v0.4.1
