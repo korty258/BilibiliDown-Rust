@@ -134,13 +134,33 @@ function findFilesRecursive(dir, predicate) {
   return out;
 }
 
+function findWorkDirResidues(workDir) {
+  const out = [];
+  if (!fs.existsSync(workDir)) return out;
+  for (const entry of fs.readdirSync(workDir, { withFileTypes: true })) {
+    const full = path.join(workDir, entry.name);
+    if (entry.isDirectory() && entry.name === "v1") {
+      // Empty `.bili-work/v1` container dir is expected after clean task removal;
+      // any leftover task workspace directory or file inside it is a real residue.
+      for (const child of fs.readdirSync(full, { withFileTypes: true })) {
+        out.push(path.join(full, child.name));
+      }
+    } else {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
 function findTempResidues(dir) {
   const out = [];
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (entry.name === ".bili-work" || /^\.bili-.*\.tmp/i.test(entry.name)) {
+      if (entry.name === ".bili-work") {
+        out.push(...findWorkDirResidues(full));
+      } else if (/^\.bili-.*\.tmp/i.test(entry.name)) {
         out.push(full);
       } else {
         out.push(...findTempResidues(full));
@@ -939,16 +959,32 @@ async function main() {
       await page.getByTestId("settings-save-btn").click();
       await page.getByTestId("settings-notice").waitFor({ state: "visible", timeout: 10_000 });
 
-      // Webhook business error (HTTP 200 with errcode=310000) must surface error
-      await page.getByTestId("settings-webhook-input").fill("https://oapi.dingtalk.com/robot/send?fail=1");
+      // Strict webhook TLS: self-signed HTTPS MITM proxy must be rejected even when allowInsecureTls=true
+      await page.getByTestId("settings-webhook-input").fill("https://oapi.dingtalk.com/robot/send?ok=1");
       await page.getByTestId("settings-webhook-test-btn").click();
       await waitFor(
-        async () => (await page.getByTestId("settings-error").count()) > 0,
+        async () => {
+          if ((await page.getByTestId("settings-error").count()) === 0) return false;
+          const txt = await page.getByTestId("settings-error").textContent();
+          return Boolean(txt && /Webhook|certificate|tls|error sending request/i.test(txt));
+        },
+        { timeoutMs: 15_000, intervalMs: 300, label: "webhook strict TLS rejection alert" }
+      );
+
+      // Webhook business error (HTTP 200 with errcode=310000 via HTTP proxy) must surface error
+      await page.getByTestId("settings-webhook-input").fill("http://oapi.dingtalk.com/robot/send?fail=1");
+      await page.getByTestId("settings-webhook-test-btn").click();
+      await waitFor(
+        async () => {
+          if ((await page.getByTestId("settings-error").count()) === 0) return false;
+          const txt = await page.getByTestId("settings-error").textContent();
+          return Boolean(txt && (txt.includes("310000") || txt.includes("keywords not matched")));
+        },
         { timeoutMs: 15_000, intervalMs: 300, label: "webhook business error alert" }
       );
 
-      // Webhook success
-      await page.getByTestId("settings-webhook-input").fill("https://oapi.dingtalk.com/robot/send?ok=1");
+      // Webhook success (via HTTP proxy)
+      await page.getByTestId("settings-webhook-input").fill("http://oapi.dingtalk.com/robot/send?ok=1");
       await page.getByTestId("settings-webhook-test-btn").click();
       await waitFor(
         async () => {
