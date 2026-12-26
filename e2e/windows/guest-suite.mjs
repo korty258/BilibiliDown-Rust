@@ -140,10 +140,22 @@ function findWorkDirResidues(workDir) {
   for (const entry of fs.readdirSync(workDir, { withFileTypes: true })) {
     const full = path.join(workDir, entry.name);
     if (entry.isDirectory() && entry.name === "v1") {
-      // Empty `.bili-work/v1` container dir is expected after clean task removal;
-      // any leftover task workspace directory or file inside it is a real residue.
-      for (const child of fs.readdirSync(full, { withFileTypes: true })) {
-        out.push(path.join(full, child.name));
+      for (const reqEntry of fs.readdirSync(full, { withFileTypes: true })) {
+        const reqPath = path.join(full, reqEntry.name);
+        if (reqEntry.isDirectory() && /^[0-9a-f]{64}$/i.test(reqEntry.name)) {
+          // By design (WorkspaceLease cross-process lock invariant), `<request_digest>/owner.lock`
+          // is a 0-byte lock file that is never unlinked on task completion/cancel;
+          // any leftover `<workspace_uuid>` dir, `.pending_cleanup`, `.part`, or non-empty file is a residue.
+          for (const item of fs.readdirSync(reqPath, { withFileTypes: true })) {
+            const itemPath = path.join(reqPath, item.name);
+            if (!item.isDirectory() && item.name === "owner.lock" && fs.statSync(itemPath).size === 0) {
+              continue;
+            }
+            out.push(itemPath);
+          }
+        } else {
+          out.push(reqPath);
+        }
       }
     } else {
       out.push(full);
