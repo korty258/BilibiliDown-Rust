@@ -231,7 +231,8 @@ jobs:
               fi
               ;;
             ubuntu-22.04)
-              find "$BUNDLE_DIR" -type f \( -name "*.AppImage" -o -name "*.deb" \) -exec cp {} "$OUT_DIR/" \;
+              find "$BUNDLE_DIR/appimage" -maxdepth 1 -type f -name "*.AppImage" ! -name "linuxdeploy*" -exec cp {} "$OUT_DIR/" \;
+              find "$BUNDLE_DIR/deb" -maxdepth 1 -type f -name "*.deb" -exec cp {} "$OUT_DIR/" \;
               if ! find "$OUT_DIR" -maxdepth 1 -type f -name "*.AppImage" | grep -q .; then
                 echo "::error::Expected Linux AppImage (*.AppImage) not found."
                 find "$BUNDLE_DIR" -maxdepth 4 || true
