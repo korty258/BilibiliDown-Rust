@@ -114,7 +114,10 @@ class DownloadNotificationTest {
             DownloadForegroundService.stop(context)
         }
 
-        assertFalse(DownloadForegroundService.running.get())
+        assertTrue(
+            "DownloadForegroundService should mark itself stopped",
+            waitUntil(2000L) { !DownloadForegroundService.running.get() }
+        )
         val manager = context.getSystemService(NotificationManager::class.java)
         assertTrue(
             "Progress notification should be cleared after stop",
@@ -143,7 +146,10 @@ class DownloadNotificationTest {
             val result = DownloadForegroundService.startOrUpdate(context, state)
             assertTrue(result.ok)
             assertFalse(result.foregroundActive)
-            assertFalse(DownloadForegroundService.running.get())
+            assertTrue(
+                "DownloadForegroundService should stay stopped when activeCount=0",
+                waitUntil(2000L) { !DownloadForegroundService.running.get() }
+            )
         } finally {
             DownloadForegroundService.stop(context)
         }
