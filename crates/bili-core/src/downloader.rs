@@ -73,6 +73,13 @@ fn subtract_atomic_saturating(counter: &AtomicU64, delta: u64) {
     }
 }
 
+async fn rollback_file(file: &mut tokio::fs::File, offset: u64) -> Result<()> {
+    file.set_len(offset).await?;
+    file.seek(SeekFrom::Start(offset)).await?;
+    file.sync_all().await?;
+    Ok(())
+}
+
 async fn read_response_bytes_limited(
     resp: reqwest::Response,
     max_bytes: usize,
@@ -153,6 +160,7 @@ pub struct DownloadManager {
     queue: Arc<RwLock<QueueState>>,
     save_root_locks:
         Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::RwLock<()>>>>>,
+    active_direct_downloads: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
     persistence: Arc<tokio::sync::RwLock<Option<Arc<QueuePersistence>>>>,
     events_tx: broadcast::Sender<DownloadTaskSnapshot>,
     #[cfg(test)]
@@ -211,6 +219,9 @@ impl DownloadManager {
             limiter: DynamicConcurrency::new(max_concurrent),
             queue: Arc::new(RwLock::new(QueueState::new())),
             save_root_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            active_direct_downloads: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             persistence: Arc::new(tokio::sync::RwLock::new(None)),
             events_tx,
             #[cfg(test)]
@@ -621,7 +632,15 @@ impl DownloadManager {
                     && (entry.phase != TaskPhase::Settled
                         || entry.snapshot.status == TaskStatus::Paused)
             });
-            if has_blocking_entry {
+            let has_active_direct = self
+                .active_direct_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&target_root_id)
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            if has_blocking_entry || has_active_direct {
                 return Err(BiliError::Other(
                     "当前有进行中或已暂停的下载任务，请先完成或取消后再清理缓存".into(),
                 ));
@@ -653,8 +672,38 @@ impl DownloadManager {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
         tokio::fs::create_dir_all(&save_root).await?;
-        // Hold shared save_root_lock for the entire transfer + commit so cache cleanup cannot race.
-        let _root_guard = self.save_root_lock(&save_root).read_owned().await;
+        // Briefly acquire shared save_root_lock to register an active direct download count,
+        // then release immediately so concurrent enqueue/resume calls are never starved.
+        struct DirectDownloadGuard {
+            active: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+            root_id: String,
+        }
+        impl Drop for DirectDownloadGuard {
+            fn drop(&mut self) {
+                let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(count) = map.get_mut(&self.root_id) {
+                    if *count <= 1 {
+                        map.remove(&self.root_id);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+        }
+        let root_id = canonical_root_id(&save_root);
+        let _direct_guard = {
+            let root_lock = self.save_root_lock(&save_root);
+            let _read_guard = root_lock.read().await;
+            let mut active = self
+                .active_direct_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *active.entry(root_id.clone()).or_insert(0) += 1;
+            DirectDownloadGuard {
+                active: self.active_direct_downloads.clone(),
+                root_id,
+            }
+        };
         let exact_name = dst
             .file_name()
             .and_then(|s| s.to_str())
@@ -3157,20 +3206,28 @@ impl DownloadManager {
         let bytes = read_response_bytes_limited(resp, MAX_DANMAKU_COMPRESSED_BYTES, "弹幕").await?;
 
         let xml = tokio::task::spawn_blocking(move || -> Result<String> {
-            fn try_decode_limited<R: Read>(mut reader: R) -> Option<String> {
+            fn try_decode_limited<R: Read>(mut reader: R) -> Result<Option<String>> {
                 let mut buf = Vec::new();
-                if (&mut reader)
+                match (&mut reader)
                     .take(MAX_DANMAKU_BYTES + 1)
                     .read_to_end(&mut buf)
-                    .is_err()
-                    || buf.is_empty()
                 {
-                    return None;
+                    Ok(_) => {
+                        if buf.len() as u64 > MAX_DANMAKU_BYTES {
+                            return Err(BiliError::Other("弹幕解压后超过 64 MiB 安全上限".into()));
+                        }
+                        if buf.is_empty() {
+                            return Ok(None);
+                        }
+                        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+                    }
+                    Err(_) => {
+                        if buf.len() as u64 > MAX_DANMAKU_BYTES {
+                            return Err(BiliError::Other("弹幕解压后超过 64 MiB 安全上限".into()));
+                        }
+                        Ok(None)
+                    }
                 }
-                if buf.len() as u64 > MAX_DANMAKU_BYTES {
-                    return None;
-                }
-                Some(String::from_utf8_lossy(&buf).into_owned())
             }
 
             if bytes.starts_with(b"<?xml") || bytes.starts_with(b"<i") {
@@ -3180,22 +3237,14 @@ impl DownloadManager {
                 return Ok(String::from_utf8_lossy(&bytes).into_owned());
             }
 
-            if let Some(decoded) = try_decode_limited(DeflateDecoder::new(&bytes[..])) {
+            if let Some(decoded) = try_decode_limited(DeflateDecoder::new(&bytes[..]))? {
                 return Ok(decoded);
             }
-            if let Some(decoded) = try_decode_limited(flate2::read::ZlibDecoder::new(&bytes[..])) {
+            if let Some(decoded) = try_decode_limited(flate2::read::ZlibDecoder::new(&bytes[..]))? {
                 return Ok(decoded);
             }
-            if let Some(decoded) = try_decode_limited(flate2::read::GzDecoder::new(&bytes[..])) {
+            if let Some(decoded) = try_decode_limited(flate2::read::GzDecoder::new(&bytes[..]))? {
                 return Ok(decoded);
-            }
-            // Reject decompression bombs rather than passing raw garbage through.
-            let mut probe = Vec::new();
-            let _ = DeflateDecoder::new(&bytes[..])
-                .take(MAX_DANMAKU_BYTES + 1)
-                .read_to_end(&mut probe);
-            if probe.len() as u64 > MAX_DANMAKU_BYTES {
-                return Err(BiliError::Other("弹幕解压后超过 64 MiB 安全上限".into()));
             }
             Ok(String::from_utf8_lossy(&bytes).into_owned())
         })
@@ -3450,12 +3499,21 @@ impl DownloadManager {
                     )
                     .await;
             }
-            let ws_id = match ctx.lease.current_workspace_id() {
-                Some(id) => id,
-                None => ctx.lease.create_fresh_workspace()?.0,
-            };
-            let tdir = ctx.lease.workspace_dir(&ws_id).join(&transfer_digest);
-            reset_transfer_dir(&tdir)?;
+            let lease_for_ws = ctx.lease.clone();
+            let transfer_digest_owned = transfer_digest.clone();
+            let tdir = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+                let ws_id = match lease_for_ws.current_workspace_id() {
+                    Some(id) => id,
+                    None => lease_for_ws.create_fresh_workspace()?.0,
+                };
+                let tdir = lease_for_ws
+                    .workspace_dir(&ws_id)
+                    .join(&transfer_digest_owned);
+                reset_transfer_dir(&tdir)?;
+                Ok(tdir)
+            })
+            .await
+            .map_err(|e| BiliError::Other(format!("重置临时目录任务异常: {e}")))??;
             return self
                 .execute_bounded_chunked_transfer(
                     ctx,
@@ -3497,12 +3555,22 @@ impl DownloadManager {
             .await?
         } else {
             // No reliable range/length -> always use a fresh workspace (never reuse unverified checkpoints!)
-            let ws_id = match ctx.lease.current_workspace_id() {
-                Some(id) => id,
-                None => ctx.lease.create_fresh_workspace()?.0,
-            };
-            let tdir = ctx.lease.workspace_dir(&ws_id).join(&transfer_digest);
-            reset_transfer_dir(&tdir)?;
+            let lease_for_ws = ctx.lease.clone();
+            let transfer_digest_owned = transfer_digest.clone();
+            let (ws_id, tdir) =
+                tokio::task::spawn_blocking(move || -> Result<(String, PathBuf)> {
+                    let ws_id = match lease_for_ws.current_workspace_id() {
+                        Some(id) => id,
+                        None => lease_for_ws.create_fresh_workspace()?.0,
+                    };
+                    let tdir = lease_for_ws
+                        .workspace_dir(&ws_id)
+                        .join(&transfer_digest_owned);
+                    reset_transfer_dir(&tdir)?;
+                    Ok((ws_id, tdir))
+                })
+                .await
+                .map_err(|e| BiliError::Other(format!("重置临时目录任务异常: {e}")))??;
             (
                 ws_id,
                 tdir,
@@ -3559,60 +3627,67 @@ impl DownloadManager {
         identity: &MediaIdentity,
         trusted_sha256: Option<&str>,
     ) -> Result<Option<(String, PathBuf, TransferManifest)>> {
-        let candidate_ws: Vec<(String, PathBuf)> = match lease.current_workspace_id() {
-            Some(id) => vec![(id.clone(), lease.workspace_dir(&id))],
-            None => lease.list_candidate_workspaces(),
-        };
+        let lease_for_scan = lease.clone();
+        let td = transfer_digest.to_string();
+        let id_owned = identity.clone();
+        let sha_owned = trusted_sha256.map(ToString::to_string);
+        let found =
+            tokio::task::spawn_blocking(move || -> Option<(String, PathBuf, TransferManifest)> {
+                let candidate_ws: Vec<(String, PathBuf)> =
+                    match lease_for_scan.current_workspace_id() {
+                        Some(id) => vec![(id.clone(), lease_for_scan.workspace_dir(&id))],
+                        None => lease_for_scan.list_candidate_workspaces(),
+                    };
 
-        for (ws_id, ws_path) in candidate_ws {
-            let tdir = ws_path.join(transfer_digest);
-            if !tdir.is_dir() {
-                continue;
-            }
-            let Some(mut m) = TransferManifest::load(&tdir) else {
-                continue;
-            };
-            if !m.validate_structure(&lease.request_digest, &ws_id, transfer_digest) {
-                continue;
-            }
-            if m.transport_mode != "chunked_4m" || m.segments.is_empty() || m.identity != *identity
-            {
-                continue;
-            }
-            if let Some(expected_sha) = trusted_sha256 {
-                if let Some(m_sha) = m.source.content_sha256.as_deref() {
-                    if !m_sha.eq_ignore_ascii_case(expected_sha) {
+                for (ws_id, ws_path) in candidate_ws {
+                    let tdir = ws_path.join(&td);
+                    if !tdir.is_dir() {
                         continue;
                     }
-                }
-            }
-            if m.source.total_bytes == 0 {
-                continue;
-            }
-            let tdir_verify = tdir.clone();
-            let mut segs_snapshot = m.segments.clone();
-            let verified_segs = tokio::task::spawn_blocking(move || {
-                let empty_hash = empty_sha256_hex();
-                for seg in &mut segs_snapshot {
-                    let p = seg_file_path(&tdir_verify, seg.index);
-                    if !verify_segment_prefix_blocking(
-                        &p,
-                        seg.expected_len,
-                        seg.verified_len,
-                        &seg.verified_sha256,
-                    ) {
-                        let _ = std::fs::File::create(&p);
-                        seg.verified_len = 0;
-                        seg.verified_sha256 = empty_hash.clone();
+                    let Some(mut m) = TransferManifest::load(&tdir) else {
+                        continue;
+                    };
+                    if !m.validate_structure(&lease_for_scan.request_digest, &ws_id, &td) {
+                        continue;
                     }
+                    if m.transport_mode != "chunked_4m"
+                        || m.segments.is_empty()
+                        || m.identity != id_owned
+                    {
+                        continue;
+                    }
+                    if let Some(expected_sha) = sha_owned.as_deref() {
+                        match m.source.content_sha256.as_deref() {
+                            Some(m_sha) if m_sha.eq_ignore_ascii_case(expected_sha) => {}
+                            _ => continue,
+                        }
+                    }
+                    if m.source.total_bytes == 0 {
+                        continue;
+                    }
+                    let empty_hash = empty_sha256_hex();
+                    for seg in &mut m.segments {
+                        let p = seg_file_path(&tdir, seg.index);
+                        if !verify_segment_prefix_blocking(
+                            &p,
+                            seg.expected_len,
+                            seg.verified_len,
+                            &seg.verified_sha256,
+                        ) {
+                            let _ = std::fs::File::create(&p);
+                            seg.verified_len = 0;
+                            seg.verified_sha256 = empty_hash.clone();
+                        }
+                    }
+                    m.state = ManifestState::Active;
+                    return Some((ws_id, tdir, m));
                 }
-                segs_snapshot
+                None
             })
             .await
             .map_err(|e| BiliError::Other(format!("校验断点异常: {e}")))?;
 
-            m.segments = verified_segs;
-            m.state = ManifestState::Active;
+        if let Some((ws_id, tdir, m)) = found {
             lease.set_workspace_id(Some(ws_id.clone()));
             self.save_manifest_checked_async(&tdir, &m).await?;
             return Ok(Some((ws_id, tdir, m)));
@@ -3629,54 +3704,61 @@ impl DownloadManager {
         transport_mode: &str,
         ranges: &[(u64, u64)],
     ) -> Result<Option<(String, PathBuf, TransferManifest)>> {
-        let candidate_ws: Vec<(String, PathBuf)> = match lease.current_workspace_id() {
-            Some(id) => vec![(id.clone(), lease.workspace_dir(&id))],
-            None => lease.list_candidate_workspaces(),
-        };
+        let lease_for_scan = lease.clone();
+        let td = transfer_digest.to_string();
+        let id_owned = identity.clone();
+        let src_owned = source.clone();
+        let mode_owned = transport_mode.to_string();
+        let ranges_owned = ranges.to_vec();
+        let found =
+            tokio::task::spawn_blocking(move || -> Option<(String, PathBuf, TransferManifest)> {
+                let candidate_ws: Vec<(String, PathBuf)> =
+                    match lease_for_scan.current_workspace_id() {
+                        Some(id) => vec![(id.clone(), lease_for_scan.workspace_dir(&id))],
+                        None => lease_for_scan.list_candidate_workspaces(),
+                    };
 
-        for (ws_id, ws_path) in candidate_ws {
-            let tdir = ws_path.join(transfer_digest);
-            if !tdir.is_dir() {
-                continue;
-            }
-            let Some(mut m) = TransferManifest::load(&tdir) else {
-                continue;
-            };
-            if !m.validate_structure(&lease.request_digest, &ws_id, transfer_digest) {
-                continue;
-            }
-            if m.can_resume_with(identity, source, transport_mode, ranges)
-                .is_err()
-            {
-                continue;
-            }
-
-            let tdir_verify = tdir.clone();
-            let mut segs_snapshot = m.segments.clone();
-            let verified_segs = tokio::task::spawn_blocking(move || {
-                let empty_hash = empty_sha256_hex();
-                for seg in &mut segs_snapshot {
-                    let p = seg_file_path(&tdir_verify, seg.index);
-                    if !verify_segment_prefix_blocking(
-                        &p,
-                        seg.expected_len,
-                        seg.verified_len,
-                        &seg.verified_sha256,
-                    ) {
-                        let _ = std::fs::File::create(&p);
-                        seg.verified_len = 0;
-                        seg.verified_sha256 = empty_hash.clone();
+                for (ws_id, ws_path) in candidate_ws {
+                    let tdir = ws_path.join(&td);
+                    if !tdir.is_dir() {
+                        continue;
                     }
+                    let Some(mut m) = TransferManifest::load(&tdir) else {
+                        continue;
+                    };
+                    if !m.validate_structure(&lease_for_scan.request_digest, &ws_id, &td) {
+                        continue;
+                    }
+                    if m.can_resume_with(&id_owned, &src_owned, &mode_owned, &ranges_owned)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let empty_hash = empty_sha256_hex();
+                    for seg in &mut m.segments {
+                        let p = seg_file_path(&tdir, seg.index);
+                        if !verify_segment_prefix_blocking(
+                            &p,
+                            seg.expected_len,
+                            seg.verified_len,
+                            &seg.verified_sha256,
+                        ) {
+                            let _ = std::fs::File::create(&p);
+                            seg.verified_len = 0;
+                            seg.verified_sha256 = empty_hash.clone();
+                        }
+                    }
+                    m.state = ManifestState::Active;
+                    return Some((ws_id, tdir, m));
                 }
-                segs_snapshot
+                None
             })
             .await
             .map_err(|e| BiliError::Other(format!("校验断点异常: {e}")))?;
 
-            m.segments = verified_segs;
-            m.state = ManifestState::Active;
+        if let Some((ws_id, tdir, m)) = found {
             lease.set_workspace_id(Some(ws_id.clone()));
-            self.save_manifest_checked(&tdir, &m)?;
+            self.save_manifest_checked_async(&tdir, &m).await?;
             return Ok(Some((ws_id, tdir, m)));
         }
         Ok(None)
@@ -3691,80 +3773,97 @@ impl DownloadManager {
         transport_mode: &str,
         ranges: &[(u64, u64)],
     ) -> Result<(String, PathBuf, TransferManifest)> {
-        // 1. If this lease already holds an active workspace_id (e.g., resumed from pause or second DASH track),
-        //    inspect ONLY that workspace's matching transfer directory.
-        let candidate_ws: Vec<(String, PathBuf)> = match lease.current_workspace_id() {
-            Some(id) => vec![(id.clone(), lease.workspace_dir(&id))],
-            None => lease.list_candidate_workspaces(),
-        };
+        // 1. Scan compatible existing workspaces and verify segment prefix SHA-256 off the Tokio worker thread.
+        let lease_for_scan = lease.clone();
+        let td = transfer_digest.to_string();
+        let id_owned = identity.clone();
+        let src_owned = source.clone();
+        let mode_owned = transport_mode.to_string();
+        let ranges_owned = ranges.to_vec();
+        let found =
+            tokio::task::spawn_blocking(move || -> Option<(String, PathBuf, TransferManifest)> {
+                let candidate_ws: Vec<(String, PathBuf)> =
+                    match lease_for_scan.current_workspace_id() {
+                        Some(id) => vec![(id.clone(), lease_for_scan.workspace_dir(&id))],
+                        None => lease_for_scan.list_candidate_workspaces(),
+                    };
 
-        for (ws_id, ws_path) in candidate_ws {
-            let tdir = ws_path.join(transfer_digest);
-            if !tdir.is_dir() {
-                continue;
-            }
-            let Some(mut m) = TransferManifest::load(&tdir) else {
-                tracing::info!(
-                    "Ignoring transfer dir without readable manifest: {}",
-                    tdir.display()
-                );
-                continue;
-            };
-            if !m.validate_structure(&lease.request_digest, &ws_id, transfer_digest) {
-                tracing::info!("Ignoring invalid/corrupt manifest in {}", tdir.display());
-                continue;
-            }
-            if let Err(reason) = m.can_resume_with(identity, source, transport_mode, ranges) {
-                tracing::info!(
-                    "Invalidating checkpoint in {} ({reason}); starting fresh",
-                    tdir.display()
-                );
-                continue;
-            }
-
-            // Verify every segment's confirmed prefix SHA-256 off the Tokio worker thread!
-            let tdir_verify = tdir.clone();
-            let mut segs_snapshot = m.segments.clone();
-            let verified_segs = tokio::task::spawn_blocking(move || {
-                let empty_hash = empty_sha256_hex();
-                for seg in &mut segs_snapshot {
-                    let p = seg_file_path(&tdir_verify, seg.index);
-                    if !verify_segment_prefix_blocking(
-                        &p,
-                        seg.expected_len,
-                        seg.verified_len,
-                        &seg.verified_sha256,
-                    ) {
-                        tracing::warn!(
-                            "Segment {} failed verification in {}; resetting segment",
-                            seg.index,
-                            tdir_verify.display()
-                        );
-                        let _ = std::fs::File::create(&p);
-                        seg.verified_len = 0;
-                        seg.verified_sha256 = empty_hash.clone();
+                for (ws_id, ws_path) in candidate_ws {
+                    let tdir = ws_path.join(&td);
+                    if !tdir.is_dir() {
+                        continue;
                     }
+                    let Some(mut m) = TransferManifest::load(&tdir) else {
+                        tracing::info!(
+                            "Ignoring transfer dir without readable manifest: {}",
+                            tdir.display()
+                        );
+                        continue;
+                    };
+                    if !m.validate_structure(&lease_for_scan.request_digest, &ws_id, &td) {
+                        tracing::info!("Ignoring invalid/corrupt manifest in {}", tdir.display());
+                        continue;
+                    }
+                    if let Err(reason) =
+                        m.can_resume_with(&id_owned, &src_owned, &mode_owned, &ranges_owned)
+                    {
+                        tracing::info!(
+                            "Invalidating checkpoint in {} ({reason}); starting fresh",
+                            tdir.display()
+                        );
+                        continue;
+                    }
+
+                    let empty_hash = empty_sha256_hex();
+                    for seg in &mut m.segments {
+                        let p = seg_file_path(&tdir, seg.index);
+                        if !verify_segment_prefix_blocking(
+                            &p,
+                            seg.expected_len,
+                            seg.verified_len,
+                            &seg.verified_sha256,
+                        ) {
+                            tracing::warn!(
+                                "Segment {} failed verification in {}; resetting segment",
+                                seg.index,
+                                tdir.display()
+                            );
+                            let _ = std::fs::File::create(&p);
+                            seg.verified_len = 0;
+                            seg.verified_sha256 = empty_hash.clone();
+                        }
+                    }
+                    m.state = ManifestState::Active;
+                    return Some((ws_id, tdir, m));
                 }
-                segs_snapshot
+                None
             })
             .await
             .map_err(|e| BiliError::Other(format!("校验断点异常: {e}")))?;
 
-            m.segments = verified_segs;
-            m.state = ManifestState::Active;
+        if let Some((ws_id, tdir, m)) = found {
             lease.set_workspace_id(Some(ws_id.clone()));
-            self.save_manifest_checked(&tdir, &m)?;
+            self.save_manifest_checked_async(&tdir, &m).await?;
             return Ok((ws_id, tdir, m));
         }
 
         // No compatible verified workspace found -> use current workspace_id (if already created for another track)
         // or allocate a brand-new workspace UUID (preserving any unknown/incompatible old directories intact!).
-        let ws_id = match lease.current_workspace_id() {
-            Some(id) => id,
-            None => lease.create_fresh_workspace()?.0,
-        };
-        let tdir = lease.workspace_dir(&ws_id).join(transfer_digest);
-        reset_transfer_dir(&tdir)?;
+        let lease_for_ws = lease.clone();
+        let transfer_digest_owned = transfer_digest.to_string();
+        let (ws_id, tdir) = tokio::task::spawn_blocking(move || -> Result<(String, PathBuf)> {
+            let ws_id = match lease_for_ws.current_workspace_id() {
+                Some(id) => id,
+                None => lease_for_ws.create_fresh_workspace()?.0,
+            };
+            let tdir = lease_for_ws
+                .workspace_dir(&ws_id)
+                .join(&transfer_digest_owned);
+            reset_transfer_dir(&tdir)?;
+            Ok((ws_id, tdir))
+        })
+        .await
+        .map_err(|e| BiliError::Other(format!("重置临时目录任务异常: {e}")))??;
         let manifest = TransferManifest::new(
             lease.request_digest.clone(),
             ws_id.clone(),
@@ -3774,7 +3873,7 @@ impl DownloadManager {
             transport_mode.to_string(),
             ranges,
         );
-        self.save_manifest_checked(&tdir, &manifest)?;
+        self.save_manifest_checked_async(&tdir, &manifest).await?;
         Ok((ws_id, tdir, manifest))
     }
 
@@ -4475,10 +4574,12 @@ impl DownloadManager {
 
             if file_opt.is_none() {
                 file_opt = Some(if start_offset > 0 && has_manifest {
-                    tokio::fs::OpenOptions::new()
-                        .append(true)
+                    let mut f = tokio::fs::OpenOptions::new()
+                        .write(true)
                         .open(&seg_path)
-                        .await?
+                        .await?;
+                    f.seek(SeekFrom::Start(start_offset)).await?;
+                    f
                 } else {
                     tokio::fs::File::create(&seg_path).await?
                 });
@@ -4500,28 +4601,63 @@ impl DownloadManager {
                             manifest.segments[0].verified_len = cursor;
                             manifest.segments[0].verified_sha256 = hex::encode(hasher.finalize());
                             manifest.state = ManifestState::Paused;
-                            self.save_manifest_checked(transfer_dir, manifest)?;
+                            self.save_manifest_checked_async(transfer_dir, manifest)
+                                .await?;
                         }
                         return Err(BiliError::Paused);
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        if !matches!(e, BiliError::Cancelled) {
+                            let rb_res = rollback_file(file, checkpoint_cursor).await;
+                            if has_manifest {
+                                manifest.segments[0].verified_len = checkpoint_cursor;
+                                manifest.segments[0].verified_sha256 =
+                                    hex::encode(checkpoint_hasher.finalize());
+                                manifest.state = ManifestState::Paused;
+                                let _ = self
+                                    .save_manifest_checked_async(transfer_dir, manifest)
+                                    .await;
+                            }
+                            rb_res?;
+                        }
+                        return Err(e);
+                    }
                 };
                 let Some(chunk) = next_chunk else {
                     break;
                 };
-                let bytes = chunk?;
+                let bytes = match chunk {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let rb_res = rollback_file(file, checkpoint_cursor).await;
+                        if has_manifest {
+                            manifest.segments[0].verified_len = checkpoint_cursor;
+                            manifest.segments[0].verified_sha256 =
+                                hex::encode(checkpoint_hasher.finalize());
+                            manifest.state = ManifestState::Paused;
+                            let _ = self
+                                .save_manifest_checked_async(transfer_dir, manifest)
+                                .await;
+                        }
+                        rb_res?;
+                        return Err(e.into());
+                    }
+                };
                 let n = bytes.len() as u64;
                 if let Some(exp) = expected_resp_len {
                     if received_this_resp + n > exp {
                         // A03: Roll back unverified bytes from this violating response!
                         file.set_len(checkpoint_cursor).await?;
+                        file.seek(SeekFrom::Start(checkpoint_cursor)).await?;
                         file.sync_all().await?;
                         if has_manifest {
                             manifest.segments[0].verified_len = checkpoint_cursor;
                             manifest.segments[0].verified_sha256 =
                                 hex::encode(checkpoint_hasher.finalize());
                             manifest.state = ManifestState::Paused;
-                            let _ = self.save_manifest_checked(transfer_dir, manifest);
+                            let _ = self
+                                .save_manifest_checked_async(transfer_dir, manifest)
+                                .await;
                         }
                         return Err(BiliError::Other(format!(
                             "Response body exceeded declared length ({} > {exp})",
@@ -4529,7 +4665,10 @@ impl DownloadManager {
                         )));
                     }
                 }
-                file.write_all(&bytes).await?;
+                if let Err(io_err) = file.write_all(&bytes).await {
+                    let _ = rollback_file(file, checkpoint_cursor).await;
+                    return Err(io_err.into());
+                }
                 hasher.update(&bytes);
                 received_this_resp += n;
                 cursor += n;
@@ -4566,13 +4705,16 @@ impl DownloadManager {
             if let Some(exp) = expected_resp_len {
                 if received_this_resp != exp {
                     file.set_len(checkpoint_cursor).await?;
+                    file.seek(SeekFrom::Start(checkpoint_cursor)).await?;
                     file.sync_all().await?;
                     if has_manifest {
                         manifest.segments[0].verified_len = checkpoint_cursor;
                         manifest.segments[0].verified_sha256 =
                             hex::encode(checkpoint_hasher.finalize());
                         manifest.state = ManifestState::Paused;
-                        let _ = self.save_manifest_checked(transfer_dir, manifest);
+                        let _ = self
+                            .save_manifest_checked_async(transfer_dir, manifest)
+                            .await;
                     }
                     return Err(BiliError::Other(format!(
                         "Incomplete response body: received {received_this_resp} of {exp} bytes"
@@ -4677,7 +4819,10 @@ impl DownloadManager {
                 Some(m.clone())
             }
             _ => {
-                reset_transfer_dir(transfer_dir)?;
+                let tdir_reset = transfer_dir.to_path_buf();
+                tokio::task::spawn_blocking(move || reset_transfer_dir(&tdir_reset))
+                    .await
+                    .map_err(|e| BiliError::Other(format!("重置临时目录任务异常: {e}")))??;
                 if total_bytes > 0 {
                     let ws_id = ctx.lease.current_workspace_id().unwrap_or_default();
                     let td = identity.transfer_digest(&ctx.lease.request_digest);
@@ -4690,7 +4835,7 @@ impl DownloadManager {
                         "chunked_4m".into(),
                         &[(0, total_bytes - 1)],
                     );
-                    self.save_manifest_checked(transfer_dir, &m)?;
+                    self.save_manifest_checked_async(transfer_dir, &m).await?;
                     Some(m)
                 } else {
                     None
@@ -4715,10 +4860,12 @@ impl DownloadManager {
         };
 
         let mut file = if offset > 0 {
-            tokio::fs::OpenOptions::new()
-                .append(true)
+            let mut f = tokio::fs::OpenOptions::new()
+                .write(true)
                 .open(&seg_path)
-                .await?
+                .await?;
+            f.seek(SeekFrom::Start(offset)).await?;
+            f
         } else {
             tokio::fs::File::create(&seg_path).await?
         };
@@ -4735,17 +4882,6 @@ impl DownloadManager {
         })
         .await;
 
-        let seal_pause =
-            |mgr: &Self, m_opt: &mut Option<TransferManifest>, off: u64, h: Sha256| -> Result<()> {
-                if let Some(m) = m_opt.as_mut() {
-                    m.segments[0].verified_len = off;
-                    m.segments[0].verified_sha256 = hex::encode(h.finalize());
-                    m.state = ManifestState::Paused;
-                    mgr.save_manifest_checked(transfer_dir, m)?;
-                }
-                Ok(())
-            };
-
         loop {
             if ctx.signal.is_cancelled() {
                 return Err(BiliError::Cancelled);
@@ -4753,7 +4889,12 @@ impl DownloadManager {
             if ctx.signal.is_paused() {
                 file.flush().await?;
                 file.sync_all().await?;
-                seal_pause(self, &mut manifest_opt, offset, hasher)?;
+                if let Some(m) = manifest_opt.as_mut() {
+                    m.segments[0].verified_len = offset;
+                    m.segments[0].verified_sha256 = hex::encode(hasher.finalize());
+                    m.state = ManifestState::Paused;
+                    self.save_manifest_checked_async(transfer_dir, m).await?;
+                }
                 return Err(BiliError::Paused);
             }
 
@@ -4790,7 +4931,12 @@ impl DownloadManager {
                 Err(BiliError::Paused) => {
                     file.flush().await?;
                     file.sync_all().await?;
-                    seal_pause(self, &mut manifest_opt, offset, hasher)?;
+                    if let Some(m) = manifest_opt.as_mut() {
+                        m.segments[0].verified_len = offset;
+                        m.segments[0].verified_sha256 = hex::encode(hasher.finalize());
+                        m.state = ManifestState::Paused;
+                        self.save_manifest_checked_async(transfer_dir, m).await?;
+                    }
                     return Err(BiliError::Paused);
                 }
                 Err(e) => return Err(e),
@@ -4897,12 +5043,12 @@ impl DownloadManager {
                         "chunked_4m".into(),
                         &[(0, t - 1)],
                     );
-                    self.save_manifest_checked(transfer_dir, &m)?;
+                    self.save_manifest_checked_async(transfer_dir, &m).await?;
                     manifest_opt = Some(m);
                 } else if bound_new_etag {
                     if let Some(m) = manifest_opt.as_mut() {
                         m.source.strong_etag = expected_etag.clone();
-                        self.save_manifest_checked(transfer_dir, m)?;
+                        self.save_manifest_checked_async(transfer_dir, m).await?;
                     }
                 }
 
@@ -4929,13 +5075,19 @@ impl DownloadManager {
                     Err(BiliError::Paused) => {
                         file.flush().await?;
                         file.sync_all().await?;
-                        seal_pause(self, &mut manifest_opt, offset, hasher)?;
+                        if let Some(m) = manifest_opt.as_mut() {
+                            m.segments[0].verified_len = offset;
+                            m.segments[0].verified_sha256 = hex::encode(hasher.finalize());
+                            m.state = ManifestState::Paused;
+                            self.save_manifest_checked_async(transfer_dir, m).await?;
+                        }
                         return Err(BiliError::Paused);
                     }
+                    Err(BiliError::Cancelled) => {
+                        return Err(BiliError::Cancelled);
+                    }
                     Err(e) => {
-                        let _ = file.set_len(checkpoint_offset).await;
-                        let _ = file.seek(SeekFrom::Start(checkpoint_offset)).await;
-                        let _ = file.sync_all().await;
+                        let rb_res = rollback_file(&mut file, checkpoint_offset).await;
                         if let Some(m) = manifest_opt.as_mut() {
                             m.segments[0].verified_len = checkpoint_offset;
                             m.segments[0].verified_sha256 =
@@ -4943,6 +5095,7 @@ impl DownloadManager {
                             m.state = ManifestState::Paused;
                             let _ = self.save_manifest_checked_async(transfer_dir, m).await;
                         }
+                        rb_res?;
                         return Err(e);
                     }
                 }
@@ -5013,27 +5166,32 @@ impl DownloadManager {
                     Err(BiliError::Paused) => {
                         file.flush().await?;
                         file.sync_all().await?;
-                        seal_pause(self, &mut manifest_opt, offset, hasher)?;
+                        if let Some(m) = manifest_opt.as_mut() {
+                            m.segments[0].verified_len = offset;
+                            m.segments[0].verified_sha256 = hex::encode(hasher.finalize());
+                            m.state = ManifestState::Paused;
+                            self.save_manifest_checked_async(transfer_dir, m).await?;
+                        }
                         return Err(BiliError::Paused);
                     }
+                    Err(BiliError::Cancelled) => {
+                        return Err(BiliError::Cancelled);
+                    }
                     Err(e) => {
-                        let _ = file.set_len(0).await;
-                        let _ = file.seek(SeekFrom::Start(0)).await;
-                        let _ = file.sync_all().await;
+                        let rb_res = rollback_file(&mut file, 0).await;
                         if let Some(m) = manifest_opt.as_mut() {
                             m.segments[0].verified_len = 0;
                             m.segments[0].verified_sha256 = empty_sha256_hex();
                             m.state = ManifestState::Paused;
                             let _ = self.save_manifest_checked_async(transfer_dir, m).await;
                         }
+                        rb_res?;
                         return Err(e);
                     }
                 }
                 if let Some(exp) = cl {
                     if offset != exp {
-                        let _ = file.set_len(0).await;
-                        let _ = file.seek(SeekFrom::Start(0)).await;
-                        let _ = file.sync_all().await;
+                        rollback_file(&mut file, 0).await?;
                         return Err(BiliError::Other(format!(
                             "Incomplete 200 OK body in chunked fallback: {offset}/{exp}"
                         )));
@@ -5069,7 +5227,7 @@ impl DownloadManager {
             m.segments[0].verified_len = offset;
             m.segments[0].verified_sha256 = final_hash;
             m.state = ManifestState::Assembled;
-            self.save_manifest_checked(transfer_dir, &m)?;
+            self.save_manifest_checked_async(transfer_dir, &m).await?;
         }
 
         self.update_progress_if_running(&ctx.task_id, ctx.generation, ctx.signal, |t| {
@@ -6117,6 +6275,7 @@ async fn download_segment_worker(
                     && file.seek(SeekFrom::Start(checkpoint_len)).await.is_ok()
                     && file.sync_all().await.is_ok();
                 if !rollback_ok {
+                    subtract_atomic_saturating(shared_downloaded, checkpoint_len);
                     checkpoint_len = 0;
                     checkpoint_hasher = Sha256::new();
                     cursor = seg_start;
@@ -6136,6 +6295,7 @@ async fn download_segment_worker(
                     let rollback_ok = file.set_len(checkpoint_len).await.is_ok()
                         && file.seek(SeekFrom::Start(checkpoint_len)).await.is_ok();
                     if !rollback_ok {
+                        subtract_atomic_saturating(shared_downloaded, checkpoint_len);
                         checkpoint_len = 0;
                         checkpoint_hasher = Sha256::new();
                         cursor = seg_start;
@@ -6165,6 +6325,7 @@ async fn download_segment_worker(
                     let rollback_ok = file.set_len(checkpoint_len).await.is_ok()
                         && file.seek(SeekFrom::Start(checkpoint_len)).await.is_ok();
                     if !rollback_ok {
+                        subtract_atomic_saturating(shared_downloaded, checkpoint_len);
                         checkpoint_len = 0;
                         checkpoint_hasher = Sha256::new();
                         cursor = seg_start;
@@ -6196,12 +6357,20 @@ async fn download_segment_worker(
                 && file.seek(SeekFrom::Start(checkpoint_len)).await.is_ok()
                 && file.sync_all().await.is_ok();
             if !rollback_ok {
+                subtract_atomic_saturating(shared_downloaded, checkpoint_len);
                 checkpoint_len = 0;
                 checkpoint_hasher = Sha256::new();
                 cursor = seg_start;
                 let _ = file.set_len(0).await;
                 let _ = file.seek(SeekFrom::Start(0)).await;
                 let _ = file.sync_all().await;
+                protocol_invalidated = true;
+                last_err = sub_err.or_else(|| {
+                    Some(BiliError::Other(
+                        "Segment rollback failed after protocol or I/O error".into(),
+                    ))
+                });
+                break;
             }
             protocol_invalidated = true;
 
@@ -13611,5 +13780,119 @@ fn main() {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[tokio::test]
+    async fn p1_fetch_danmaku_xml_rejects_zlib_and_gzip_bombs() {
+        use flate2::write::{GzEncoder, ZlibEncoder};
+        use flate2::Compression;
+        use std::io::Write;
+        use tokio::io::AsyncWriteExt;
+
+        let dir = mk_temp_dir("dm_bombs");
+        let (mgr, _cfg) = make_manager(&dir, 1, TestHooks::default()).await;
+
+        // Compress 65 MiB of zeroes (> 64 MiB MAX_DANMAKU_BYTES) into tiny payloads.
+        let zeros = vec![0u8; 64 * 1024];
+        let total_chunks = 1040; // ~65 MiB
+        let mut z_enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let mut g_enc = GzEncoder::new(Vec::new(), Compression::fast());
+        for _ in 0..total_chunks {
+            z_enc.write_all(&zeros).unwrap();
+            g_enc.write_all(&zeros).unwrap();
+        }
+        let z_bytes = z_enc.finish().unwrap();
+        let g_bytes = g_enc.finish().unwrap();
+        assert!(z_bytes.len() < MAX_DANMAKU_COMPRESSED_BYTES);
+        assert!(g_bytes.len() < MAX_DANMAKU_COMPRESSED_BYTES);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for body in [z_bytes, g_bytes] {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/dm.so");
+        let err_z = mgr.fetch_danmaku_xml(&url).await.unwrap_err().to_string();
+        assert!(
+            err_z.contains("64 MiB"),
+            "expected zlib bomb rejection, got: {err_z}"
+        );
+        let err_g = mgr.fetch_danmaku_xml(&url).await.unwrap_err().to_string();
+        assert!(
+            err_g.contains("64 MiB"),
+            "expected gzip bomb rejection, got: {err_g}"
+        );
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p2_chunked_manifest_without_sha_rejected_when_trusted_sha_set() {
+        let dir = mk_temp_dir("chunked_sha_reject");
+        let (mgr, _cfg) = make_manager(&dir, 1, TestHooks::default()).await;
+        let save_root = dir.join("out");
+        std::fs::create_dir_all(&save_root).unwrap();
+        let lease = WorkspaceLease::acquire(save_root, "req_sha_test".into(), None)
+            .await
+            .unwrap();
+        let (ws_id, _) = lease.create_fresh_workspace().unwrap();
+        let identity = MediaIdentity {
+            av_id: "BV1ShaTest".into(),
+            cid: 1,
+            page: 1,
+            real_qn: 80,
+            mode: DownloadMode::All,
+            stream_kind: "video".into(),
+            track_id: None,
+            codec: None,
+            segment_index: 0,
+            total_segments: 1,
+        };
+        let td = identity.transfer_digest(&lease.request_digest);
+        let tdir = lease.workspace_dir(&ws_id).join(&td);
+        std::fs::create_dir_all(&tdir).unwrap();
+        let source = SourceEvidence {
+            source_id_digest: "src1".into(),
+            strong_etag: Some("\"e1\"".into()),
+            total_bytes: 1024,
+            content_sha256: None,
+        };
+        let m = TransferManifest::new(
+            lease.request_digest.clone(),
+            ws_id.clone(),
+            td.clone(),
+            identity.clone(),
+            source,
+            "chunked_4m".into(),
+            &[(0, 1023)],
+        );
+        m.save_atomic(&tdir).unwrap();
+
+        let found = mgr
+            .find_compatible_chunked_manifest_by_identity(
+                &lease,
+                &td,
+                &identity,
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            found.is_none(),
+            "manifest without content_sha256 must be rejected when trusted_sha256 is set"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

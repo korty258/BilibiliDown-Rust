@@ -208,22 +208,19 @@ pub async fn resolve_media_with_policy(
 /// Extract an explicit `/video/BV...` or `/video/av...` identifier from a URL path.
 fn extract_explicit_video_bv(input: &str) -> Result<Option<String>> {
     static RE: OnceLock<Regex> = OnceLock::new();
+    let path_part = match reqwest::Url::parse(input) {
+        Ok(u) => u.path().to_string(),
+        Err(_) => input.split(['?', '#']).next().unwrap_or(input).to_string(),
+    };
     let Some(caps) = RE
-        .get_or_init(|| {
-            Regex::new(r"(?i)/video/(BV1[0-9A-Za-z]{9}|av[0-9]+)(?:$|[/ ?#&])").unwrap()
-        })
-        .captures(input)
+        .get_or_init(|| Regex::new(r"(?i)/video/(BV1[0-9A-Za-z]{9}|av[0-9]+)(?:$|[/ ])").unwrap())
+        .captures(&path_part)
     else {
         return Ok(None);
     };
     let raw = &caps[1];
-    if raw.starts_with("BV") || raw.starts_with("bv") {
-        // Normalize exact BV casing from the matched slice
-        if raw.starts_with("BV1") {
-            Ok(Some(raw.to_string()))
-        } else {
-            video::extract_bv_or_av(raw)
-        }
+    if raw.len() == 12 && raw[..3].eq_ignore_ascii_case("BV1") {
+        Ok(Some(format!("BV1{}", &raw[3..])))
     } else {
         video::extract_bv_or_av(raw)
     }
@@ -244,9 +241,9 @@ pub(crate) fn extract_b23_url(input: &str) -> Option<String> {
                 continue;
             }
         }
-        let cleaned = m
-            .as_str()
-            .trim_end_matches([',', '.', '。', '，', '!', '！', ';', '；', '、']);
+        let cleaned = m.as_str().trim_end_matches([
+            ',', '.', '。', '，', '!', '！', ';', '；', '、', ']', '\'', '"', '）', '】', '》',
+        ]);
         let Ok(url) = reqwest::Url::parse(cleaned) else {
             continue;
         };
@@ -272,9 +269,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_video_bv_preserves_casing_and_ignores_query_hijack() {
+        assert_eq!(
+            extract_explicit_video_bv("https://www.bilibili.com/video/bv1xx411c7mD?p=1").unwrap(),
+            Some("BV1xx411c7mD".to_string())
+        );
+        assert_eq!(
+            extract_explicit_video_bv("https://www.bilibili.com/video/BV1AbCdEfGhI").unwrap(),
+            Some("BV1AbCdEfGhI".to_string())
+        );
+        assert_eq!(
+            extract_explicit_video_bv(
+                "https://www.bilibili.com/bangumi/play/ep12345?from=/video/BV1xx411c7mD"
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_explicit_video_bv(
+                "https://www.bilibili.com/cheese/play/ss123#/video/BV1xx411c7mD"
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn recognizes_b23_short_links() {
         assert_eq!(
             extract_b23_url("https://b23.tv/abc123").as_deref(),
+            Some("https://b23.tv/abc123")
+        );
+        assert_eq!(
+            extract_b23_url("看这个【标题】https://b23.tv/abc123】）'\"》]").as_deref(),
             Some("https://b23.tv/abc123")
         );
         assert_eq!(

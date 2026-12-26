@@ -64,6 +64,7 @@ pub async fn generate_qr_login(client: &BiliClient) -> Result<QrLoginSession> {
 
 /// Poll Bilibili Web QR code status and automatically persist cookies + refresh_token upon success.
 pub async fn poll_qr_login(client: &BiliClient, qrcode_key: &str) -> Result<QrPollStatus> {
+    let start_epoch = client.session_epoch();
     let url = format!(
         "https://passport.bilibili.com/x/passport-login/web/qrcode/poll?source=main-web&qrcode_key={}",
         urlencoding::encode(qrcode_key)
@@ -71,7 +72,19 @@ pub async fn poll_qr_login(client: &BiliClient, qrcode_key: &str) -> Result<QrPo
     let headers = client
         .build_api_headers_for_url(&url, "https://passport.bilibili.com/login")
         .await;
-    let resp = client.http().get(&url).headers(headers).send().await?;
+    let resp = client
+        .http()
+        .get(&url)
+        .headers(headers)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| {
+            BiliError::Auth(format!(
+                "QR poll request failed: {}",
+                crate::client::sanitize_error_text(&e.to_string())
+            ))
+        })?;
 
     let set_cookies: Vec<String> = resp
         .headers()
@@ -80,7 +93,12 @@ pub async fn poll_qr_login(client: &BiliClient, qrcode_key: &str) -> Result<QrPo
         .filter_map(|v| v.to_str().ok().map(ToString::to_string))
         .collect();
 
-    let json: Value = resp.json().await?;
+    let json: Value = resp.json().await.map_err(|e| {
+        BiliError::Auth(format!(
+            "Failed to decode QR poll response: {}",
+            crate::client::sanitize_error_text(&e.to_string())
+        ))
+    })?;
     let data = json
         .get("data")
         .ok_or_else(|| BiliError::Auth("Missing data field in QR poll response".into()))?;
@@ -96,9 +114,14 @@ pub async fn poll_qr_login(client: &BiliClient, qrcode_key: &str) -> Result<QrPo
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             if !set_cookies.is_empty() {
+                let _session_guard = client.lock_session().await;
+                if client.session_epoch() != start_epoch {
+                    return Err(BiliError::Auth("登录会话已变更，请重新发起扫码登录".into()));
+                }
                 client
                     .merge_set_cookies(&set_cookies, refresh_token)
                     .await?;
+                client.bump_session_epoch();
             }
             let user = client.get_user_info().await?.ok_or_else(|| {
                 BiliError::Auth("Login succeeded but failed to load profile".into())
@@ -142,6 +165,7 @@ pub async fn check_and_refresh_cookie(
     force: bool,
 ) -> Result<CookieRefreshResult> {
     let _flight = client.lock_cookie_refresh().await;
+    let start_epoch = client.session_epoch();
     if !client.has_login_cookie().await {
         return Ok(CookieRefreshResult::NotLoggedIn);
     }
@@ -244,9 +268,16 @@ pub async fn check_and_refresh_cookie(
         .and_then(Value::as_str)
         .map(ToString::to_string);
     if !set_cookies.is_empty() {
+        let _session_guard = client.lock_session().await;
+        if client.session_epoch() != start_epoch {
+            return Ok(CookieRefreshResult::Failed {
+                reason: "登录会话已变更，已放弃写入旧账号 Cookie".into(),
+            });
+        }
         client
             .merge_set_cookies(&set_cookies, new_refresh_token)
             .await?;
+        client.bump_session_epoch();
     }
 
     // Step 4: Confirm refresh to invalidate the old refresh_token

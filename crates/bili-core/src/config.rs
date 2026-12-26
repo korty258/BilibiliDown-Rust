@@ -212,8 +212,17 @@ impl AppConfig {
             if !trimmed.is_empty() {
                 reqwest::Proxy::all(trimmed).map_err(|e| {
                     let safe = crate::client::sanitize_url_for_log(trimmed);
-                    BiliError::Config(format!("无效的代理地址 '{safe}': {e}"))
+                    let safe_err = crate::client::sanitize_error_text(&e.to_string());
+                    BiliError::Config(format!("无效的代理地址 '{safe}': {safe_err}"))
                 })?;
+            }
+        }
+        if self.push_enabled {
+            if let Some(ref webhook) = self.push_webhook_url {
+                let trimmed = webhook.trim();
+                if !trimmed.is_empty() {
+                    crate::notifier::validate_webhook_url(trimmed)?;
+                }
             }
         }
         Ok(())

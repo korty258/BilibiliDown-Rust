@@ -480,6 +480,11 @@ where
     for seg in segments {
         let abs = std::fs::canonicalize(seg).unwrap_or_else(|_| seg.clone());
         let raw = abs.to_string_lossy();
+        if raw.contains(['\n', '\r', '\0']) {
+            return Err(BiliError::Config(
+                "FFmpeg concat segment path contains invalid control character".into(),
+            ));
+        }
         let normalized = strip_windows_verbatim_prefix(&raw)
             .replace('\\', "/")
             .replace('\'', "'\\''");

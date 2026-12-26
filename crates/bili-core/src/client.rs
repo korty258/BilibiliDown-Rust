@@ -13,11 +13,13 @@ use reqwest::Client;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 const WBI_KEY_TTL: Duration = Duration::from_secs(6 * 3600);
+const MAX_PUBLIC_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct BiliClient {
@@ -32,6 +34,8 @@ pub struct BiliClient {
     fingerprint_lock: Arc<tokio::sync::Mutex<()>>,
     wbi_lock: Arc<tokio::sync::Mutex<()>>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    session_lock: Arc<tokio::sync::Mutex<()>>,
+    session_epoch: Arc<AtomicU64>,
 }
 
 impl BiliClient {
@@ -52,6 +56,8 @@ impl BiliClient {
             fingerprint_lock: Arc::new(tokio::sync::Mutex::new(())),
             wbi_lock: Arc::new(tokio::sync::Mutex::new(())),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            session_lock: Arc::new(tokio::sync::Mutex::new(())),
+            session_epoch: Arc::new(AtomicU64::new(0)),
         };
         Ok(client)
     }
@@ -71,6 +77,18 @@ impl BiliClient {
 
     pub(crate) async fn lock_cookie_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.refresh_lock.lock().await
+    }
+
+    pub(crate) async fn lock_session(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.session_lock.lock().await
+    }
+
+    pub(crate) fn session_epoch(&self) -> u64 {
+        self.session_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn bump_session_epoch(&self) -> u64 {
+        self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn http(&self) -> Client {
@@ -152,10 +170,13 @@ impl BiliClient {
 
     pub async fn set_cookie_string(&self, raw: &str, refresh_token: Option<String>) -> Result<()> {
         let parsed = parse_cookie_str(raw);
+        let cookie_str = format_cookie_map(&parsed);
+        self.persist_cookies_snapshot(cookie_str, refresh_token.clone())
+            .await?;
         *self.cookies.write().await = parsed;
         *self.refresh_token.write().await = refresh_token;
         *self.wbi_keys.write().await = None;
-        self.save_cookies().await
+        Ok(())
     }
 
     pub async fn merge_set_cookies(
@@ -163,25 +184,55 @@ impl BiliClient {
         set_cookie_values: &[String],
         refresh_token: Option<String>,
     ) -> Result<()> {
-        {
-            let mut guard = self.cookies.write().await;
-            for header_val in set_cookie_values {
-                if let Some(pair) = header_val.split(';').next() {
-                    if let Some((k, v)) = pair.split_once('=') {
-                        let key = k.trim();
-                        let val = v.trim();
-                        if !key.is_empty() {
-                            guard.insert(key.to_string(), val.to_string());
-                        }
+        let mut merged = self.cookies.read().await.clone();
+        for header_val in set_cookie_values {
+            if let Some(pair) = header_val.split(';').next() {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if !key.is_empty() {
+                        merged.insert(key.to_string(), val.to_string());
                     }
                 }
             }
         }
-        if let Some(rt) = refresh_token {
-            *self.refresh_token.write().await = Some(rt);
-        }
+        let next_rt = match refresh_token {
+            Some(rt) => Some(rt),
+            None => self.refresh_token.read().await.clone(),
+        };
+        let cookie_str = format_cookie_map(&merged);
+        self.persist_cookies_snapshot(cookie_str, next_rt.clone())
+            .await?;
+        *self.cookies.write().await = merged;
+        *self.refresh_token.write().await = next_rt;
         *self.wbi_keys.write().await = None;
-        self.save_cookies().await
+        Ok(())
+    }
+
+    // Android owns persistence in the Keystore-backed host. No plaintext fallback.
+    #[cfg(target_os = "android")]
+    async fn persist_cookies_snapshot(
+        &self,
+        _cookie_str: String,
+        _refresh_token: Option<String>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn persist_cookies_snapshot(
+        &self,
+        mut content: String,
+        refresh_token: Option<String>,
+    ) -> Result<()> {
+        let path = self.config.read().await.cookies_file_path();
+        if let Some(token) = refresh_token {
+            content.push('\n');
+            content.push_str(&token);
+        }
+        tokio::task::spawn_blocking(move || write_atomic_private(&path, content.as_bytes()))
+            .await
+            .map_err(|e| BiliError::Other(format!("保存 Cookie 任务异常: {e}")))?
     }
 
     // Android owns persistence in the Keystore-backed host. No plaintext fallback.
@@ -192,16 +243,9 @@ impl BiliClient {
 
     #[cfg(not(target_os = "android"))]
     pub async fn save_cookies(&self) -> Result<()> {
-        let path = self.config.read().await.cookies_file_path();
         let cookie_str = self.raw_cookie_header_user_only().await;
         let rt = self.refresh_token.read().await.clone();
-        let mut content = cookie_str;
-        if let Some(token) = rt {
-            content.push('\n');
-            content.push_str(&token);
-        }
-        write_atomic_private(&path, content.as_bytes())?;
-        Ok(())
+        self.persist_cookies_snapshot(cookie_str, rt).await
     }
 
     pub async fn clear_cookies(&self) -> Result<()> {
@@ -211,9 +255,12 @@ impl BiliClient {
         #[cfg(not(target_os = "android"))]
         {
             let path = self.config.read().await.cookies_file_path();
-            if path.exists() {
-                let _ = fs::remove_file(path);
-            }
+            let _ = tokio::task::spawn_blocking(move || {
+                if path.exists() {
+                    let _ = fs::remove_file(path);
+                }
+            })
+            .await;
         }
         Ok(())
     }
@@ -402,10 +449,34 @@ impl BiliClient {
                     sanitize_error_text(&e.to_string())
                 ))
             })?;
-        resp.text().await.map_err(|e| {
-            let safe_url = sanitize_url_for_log(url);
+        let safe_url = sanitize_url_for_log(url);
+        if let Some(cl) = resp.content_length() {
+            if cl > MAX_PUBLIC_TEXT_BYTES as u64 {
+                return Err(BiliError::Other(format!(
+                    "Response from {safe_url} too large ({cl} > {MAX_PUBLIC_TEXT_BYTES} bytes)"
+                )));
+            }
+        }
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        use futures_util::StreamExt;
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| {
+                BiliError::Other(format!(
+                    "Failed reading text from {safe_url}: {}",
+                    sanitize_error_text(&e.to_string())
+                ))
+            })?;
+            if buf.len().saturating_add(bytes.len()) > MAX_PUBLIC_TEXT_BYTES {
+                return Err(BiliError::Other(format!(
+                    "Response from {safe_url} exceeded {MAX_PUBLIC_TEXT_BYTES} bytes limit"
+                )));
+            }
+            buf.extend_from_slice(&bytes);
+        }
+        String::from_utf8(buf).map_err(|e| {
             BiliError::Other(format!(
-                "Failed reading text from {safe_url}: {}",
+                "Invalid UTF-8 text from {safe_url}: {}",
                 sanitize_error_text(&e.to_string())
             ))
         })
@@ -442,10 +513,34 @@ impl BiliClient {
                 "HTTP {status} fetching resource {safe_url}"
             )));
         }
-        resp.text().await.map_err(|e| {
-            let safe_url = sanitize_url_for_log(url);
+        let safe_url = sanitize_url_for_log(url);
+        if let Some(cl) = resp.content_length() {
+            if cl > MAX_PUBLIC_TEXT_BYTES as u64 {
+                return Err(BiliError::Other(format!(
+                    "Response from {safe_url} too large ({cl} > {MAX_PUBLIC_TEXT_BYTES} bytes)"
+                )));
+            }
+        }
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        use futures_util::StreamExt;
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| {
+                BiliError::Other(format!(
+                    "Failed reading text from {safe_url}: {}",
+                    sanitize_error_text(&e.to_string())
+                ))
+            })?;
+            if buf.len().saturating_add(bytes.len()) > MAX_PUBLIC_TEXT_BYTES {
+                return Err(BiliError::Other(format!(
+                    "Response from {safe_url} exceeded {MAX_PUBLIC_TEXT_BYTES} bytes limit"
+                )));
+            }
+            buf.extend_from_slice(&bytes);
+        }
+        String::from_utf8(buf).map_err(|e| {
             BiliError::Other(format!(
-                "Failed reading text from {safe_url}: {}",
+                "Invalid UTF-8 text from {safe_url}: {}",
                 sanitize_error_text(&e.to_string())
             ))
         })
@@ -627,20 +722,36 @@ impl BiliClient {
 
     /// Log out on Bilibili passport and clear local cookies.
     pub async fn logout(&self) -> Result<()> {
-        if let Some(csrf) = self.csrf().await {
+        let (csrf, exit_headers) = {
+            let _session_guard = self.lock_session().await;
+            self.bump_session_epoch();
+            let csrf = self.csrf().await;
+            let exit_headers = if csrf.is_some() {
+                Some(
+                    self.build_api_headers_for_url(
+                        "https://passport.bilibili.com/login/exit/v2",
+                        "https://www.bilibili.com/",
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            self.clear_cookies().await?;
+            (csrf, exit_headers)
+        };
+        if let (Some(csrf), Some(headers)) = (csrf, exit_headers) {
             let exit_url = "https://passport.bilibili.com/login/exit/v2";
-            let headers = self
-                .build_api_headers_for_url(exit_url, "https://www.bilibili.com/")
-                .await;
             let _ = self
                 .http()
                 .post(exit_url)
                 .headers(headers)
+                .timeout(Duration::from_secs(10))
                 .form(&[("biliCSRF", csrf)])
                 .send()
                 .await;
         }
-        self.clear_cookies().await
+        Ok(())
     }
 }
 
@@ -709,12 +820,12 @@ pub(crate) fn sanitize_error_text(text: &str) -> String {
     static USERINFO_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static QUERY_SECRET_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let step1 = USERINFO_RE
-        .get_or_init(|| regex::Regex::new(r"://[^/\s@]+@").unwrap())
+        .get_or_init(|| regex::Regex::new(r"://[^\s/]+@").unwrap())
         .replace_all(text, "://REDACTED@");
     QUERY_SECRET_RE
         .get_or_init(|| {
             regex::Regex::new(
-                r"(?i)([?&](?:csrf|bili_jct|refresh_csrf|qrcode_key|auth_code|sessdata|dedeuserid|signature|sign|key|secret|password|[^=&\s]*(?:token|csrf))=)[^&\s#)]+",
+                r"(?i)([?&](?:csrf|bili_jct|refresh_csrf|qrcode_key|auth_code|sessdata|dedeuserid|signature|sign|key|secret|password|pass|[^=&\s]*(?:token|csrf))=)[^&\s#)]+",
             )
             .unwrap()
         })
@@ -746,7 +857,8 @@ fn build_reqwest_client(
         if !proxy_url.trim().is_empty() {
             let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| {
                 let safe = sanitize_url_for_log(proxy_url);
-                BiliError::Config(format!("Invalid proxy URL '{safe}': {e}"))
+                let safe_err = sanitize_error_text(&e.to_string());
+                BiliError::Config(format!("Invalid proxy URL '{safe}': {safe_err}"))
             })?;
             builder = builder.proxy(proxy);
         }
@@ -1032,5 +1144,96 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn sanitize_error_text_redacts_pass_and_userinfo_with_at() {
+        let s = "request failed for http://alice:p@ssword@127.0.0.1:8080/api?pass=mysecret&access_token=tok123";
+        let out = sanitize_error_text(s);
+        assert!(!out.contains("p@ssword"), "leaked password: {out}");
+        assert!(!out.contains("mysecret"), "leaked pass param: {out}");
+        assert!(!out.contains("tok123"), "leaked access_token: {out}");
+        assert!(out.contains("://REDACTED@"));
+        assert!(out.contains("pass=REDACTED"));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn cookie_writes_disk_first_before_mutating_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blocker = tmp.path().join("not_a_dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let cfg = AppConfig {
+            config_dir: blocker.to_string_lossy().to_string(),
+            ..AppConfig::default()
+        };
+        let cfg_arc = Arc::new(RwLock::new(cfg.clone()));
+        let client = BiliClient::new(cfg_arc, &cfg).unwrap();
+
+        // Seed initial valid cookies directly in memory
+        client
+            .cookies
+            .write()
+            .await
+            .insert("SESSDATA".into(), "old_sess".into());
+        client.refresh_token.write().await.replace("old_rt".into());
+
+        // set_cookie_string must fail on disk write and leave memory untouched
+        assert!(client
+            .set_cookie_string(
+                "SESSDATA=new_sess; bili_jct=new_csrf",
+                Some("new_rt".into())
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            client
+                .cookies
+                .read()
+                .await
+                .get("SESSDATA")
+                .map(String::as_str),
+            Some("old_sess")
+        );
+        assert_eq!(client.refresh_token().await.as_deref(), Some("old_rt"));
+
+        // merge_set_cookies must fail on disk write and leave memory untouched
+        assert!(client
+            .merge_set_cookies(
+                &["SESSDATA=merged_sess; Path=/".to_string()],
+                Some("merged_rt".into())
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            client
+                .cookies
+                .read()
+                .await
+                .get("SESSDATA")
+                .map(String::as_str),
+            Some("old_sess")
+        );
+        assert_eq!(client.refresh_token().await.as_deref(), Some("old_rt"));
+    }
+
+    #[tokio::test]
+    async fn logout_bumps_session_epoch_and_clears_cookies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = AppConfig {
+            config_dir: tmp.path().to_string_lossy().to_string(),
+            ..AppConfig::default()
+        };
+        let cfg_arc = Arc::new(RwLock::new(cfg.clone()));
+        let client = BiliClient::new(cfg_arc, &cfg).unwrap();
+        let before = client.session_epoch();
+        client
+            .set_cookie_string("SESSDATA=abc", Some("rt".into()))
+            .await
+            .unwrap();
+        assert!(client.has_login_cookie().await);
+        client.logout().await.unwrap();
+        assert!(!client.has_login_cookie().await);
+        assert!(client.session_epoch() > before);
     }
 }

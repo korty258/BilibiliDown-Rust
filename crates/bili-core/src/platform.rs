@@ -254,9 +254,7 @@ impl DownloadPlatform for DesktopPlatform {
     ) -> BoxFuture<'static, Result<PublishedOutput>> {
         Box::pin(async move {
             let ext = crate::naming::validate_extension(&req.extension)?;
-            if req.is_sidecar {
-                validate_sidecar_stem(&req.stem)?;
-            }
+            validate_sidecar_stem(&req.stem)?;
             tokio::task::spawn_blocking(move || {
                 let final_path = if req.is_sidecar {
                     let dst = req.target_base_dir.join(format!("{}{}", req.stem, ext));

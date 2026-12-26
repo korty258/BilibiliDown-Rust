@@ -41,6 +41,7 @@ pub struct BiliEngine {
     pub repo: Arc<RwLock<DownloadRepo>>,
     pub history: Arc<RwLock<DownloadHistory>>,
     pub downloads: DownloadManager,
+    config_update_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl BiliEngine {
@@ -96,6 +97,7 @@ impl BiliEngine {
             repo,
             history,
             downloads,
+            config_update_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -104,38 +106,41 @@ impl BiliEngine {
     }
 
     pub async fn update_config(&self, new_cfg: AppConfig) -> Result<AppConfig> {
+        let _update_guard = self.config_update_lock.lock().await;
         new_cfg.validate()?;
         let prev_cfg = self.config.read().await.clone();
         let need_repo_reload = prev_cfg.repo_file_path() != new_cfg.repo_file_path()
             || prev_cfg.repo_definition_strict_mode != new_cfg.repo_definition_strict_mode;
 
-        // Pre-validate/build HTTP clients and repo BEFORE persisting or mutating memory.
+        // Pre-validate/build HTTP clients BEFORE persisting or mutating memory.
         let prepared_clients = self.client.prepare_http_clients(&new_cfg)?;
-        let maybe_new_repo = if need_repo_reload {
+        if need_repo_reload {
+            // Hold repo write lock across reload + persist + swap so concurrent completed downloads
+            // cannot race against the reloaded repo snapshot.
+            let mut repo_guard = self.repo.write().await;
             let repo_path = new_cfg.repo_file_path();
             let strict = new_cfg.repo_definition_strict_mode;
-            Some(
+            let new_repo =
                 tokio::task::spawn_blocking(move || DownloadRepo::open(repo_path, strict))
                     .await
-                    .map_err(|e| error::BiliError::Other(format!("重载去重库任务异常: {e}")))??,
-            )
-        } else {
-            None
-        };
+                    .map_err(|e| error::BiliError::Other(format!("重载去重库任务异常: {e}")))??;
 
-        // Persist config to disk FIRST so a write failure never leaves memory ahead of disk.
-        let cfg_to_save = new_cfg.clone();
-        tokio::task::spawn_blocking(move || cfg_to_save.save())
-            .await
-            .map_err(|e| error::BiliError::Other(format!("保存配置任务异常: {e}")))??;
+            let cfg_to_save = new_cfg.clone();
+            tokio::task::spawn_blocking(move || cfg_to_save.save())
+                .await
+                .map_err(|e| error::BiliError::Other(format!("保存配置任务异常: {e}")))??;
 
-        // Commit atomically in memory under locks; only swap repo when path/strict mode changed.
-        {
             let mut cfg_guard = self.config.write().await;
-            if let Some(new_repo) = maybe_new_repo {
-                let mut repo_guard = self.repo.write().await;
-                *repo_guard = new_repo;
-            }
+            *repo_guard = new_repo;
+            self.client.install_http_clients(prepared_clients);
+            *cfg_guard = new_cfg.clone();
+        } else {
+            let cfg_to_save = new_cfg.clone();
+            tokio::task::spawn_blocking(move || cfg_to_save.save())
+                .await
+                .map_err(|e| error::BiliError::Other(format!("保存配置任务异常: {e}")))??;
+
+            let mut cfg_guard = self.config.write().await;
             self.client.install_http_clients(prepared_clients);
             *cfg_guard = new_cfg.clone();
         }
@@ -226,13 +231,23 @@ impl BiliEngine {
     }
 
     pub async fn set_cookies(&self, cookie_str: &str) -> Result<Option<UserInfo>> {
+        // Record session epoch before network probe so a concurrent logout/login/refresh
+        // cannot be overwritten by a slow probe response.
+        let start_epoch = self.client.session_epoch();
         // Validate against an isolated ephemeral client FIRST so invalid cookies never
         // overwrite an existing valid session on disk or in memory.
         let cfg = self.config.read().await.clone();
         let probe_client = BiliClient::new_ephemeral_with_cookies(&cfg, cookie_str).await?;
         let user = probe_client.get_user_info().await?;
         if user.is_some() {
+            let _session_guard = self.client.lock_session().await;
+            if self.client.session_epoch() != start_epoch {
+                return Err(error::BiliError::Auth(
+                    "登录会话已变更，请重新提交 Cookie".into(),
+                ));
+            }
             self.client.set_cookie_string(cookie_str, None).await?;
+            self.client.bump_session_epoch();
         }
         Ok(user)
     }

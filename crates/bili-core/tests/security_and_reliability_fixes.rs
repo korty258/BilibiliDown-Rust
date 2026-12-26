@@ -718,3 +718,465 @@ async fn p2_webhook_ssrf_validation_and_strict_client_delivery() {
 fn p2_history_capacity_constant_matches_truncation() {
     assert_eq!(MAX_HISTORY_ENTRIES, 2000);
 }
+
+#[tokio::test]
+async fn p0_single_and_chunked_resume_rollback_succeeds_without_access_denied() {
+    use bili_core::downloader::TaskSignal;
+
+    // 1) Single-stream: probe 200/206 -> short 206 (persists checkpoint at offset 16) ->
+    //    resumed 206 drops mid-body -> MUST roll back cleanly (no Windows AccessDenied) ->
+    //    second call resumes from offset 16 and finishes with exact bytes.
+    let payload = synthetic_bytes(64, 1);
+    let payload_srv = payload.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_srv = phase.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let req = read_http_request(&mut sock).await;
+            let range = parse_range(&req);
+            let step = phase_srv.fetch_add(1, Ordering::SeqCst);
+            if range == Some((0, Some(0))) {
+                write_206(
+                    &mut sock,
+                    &payload_srv[..1],
+                    0,
+                    0,
+                    payload_srv.len() as u64,
+                    Some("\"e1\""),
+                )
+                .await;
+            } else if step == 1 {
+                // Return short legal 206 [0..16) so checkpoint persists at 16
+                write_206(
+                    &mut sock,
+                    &payload_srv[..16],
+                    0,
+                    15,
+                    payload_srv.len() as u64,
+                    Some("\"e1\""),
+                )
+                .await;
+            } else if step == 2 {
+                // Send partial bytes then abruptly close socket (triggers stream read/truncation rollback at offset 16)
+                let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 16-63/64\r\nContent-Length: 48\r\nETag: \"e1\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&payload_srv[16..24]).await;
+                let _ = sock.shutdown().await;
+            } else {
+                // Resume cleanly from offset 16
+                let start = range.map(|r| r.0).unwrap_or(0) as usize;
+                let end = payload_srv.len() - 1;
+                write_206(
+                    &mut sock,
+                    &payload_srv[start..],
+                    start as u64,
+                    end as u64,
+                    payload_srv.len() as u64,
+                    Some("\"e1\""),
+                )
+                .await;
+            }
+        }
+    });
+
+    let dir = temp_dir("p0_single_rollback");
+    seed_synthetic_fingerprint(&dir);
+    let cfg = AppConfig {
+        config_dir: dir.to_string_lossy().to_string(),
+        save_path: dir.join("out").to_string_lossy().to_string(),
+        multi_thread_min_file_size_mb: 100,
+        ..AppConfig::default()
+    };
+    cfg.save().unwrap();
+    let engine = BiliEngine::init(&dir).await.unwrap();
+    let dst = dir.join("out").join("single.bin");
+    let url = format!("http://{addr}/single.bin");
+    let signal = TaskSignal::default();
+
+    let err1 = engine
+        .downloads
+        .download_direct_urls(std::slice::from_ref(&url), "BV1SingleRb", &dst, &signal)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err1.to_ascii_lowercase().contains("access is denied")
+            && !err1.to_ascii_lowercase().contains("accessdenied")
+            && !err1.contains("拒绝访问"),
+        "single-stream rollback hit AccessDenied: {err1}"
+    );
+    let written = engine
+        .downloads
+        .download_direct_urls(&[url], "BV1SingleRb", &dst, &signal)
+        .await
+        .unwrap();
+    assert_eq!(written, payload.len() as u64);
+    assert_eq!(std::fs::read(&dst).unwrap(), payload);
+    srv.abort();
+
+    // 2) Bounded 4 MiB chunked fallback: probe 403 -> chunked 206 writes offset 16 ->
+    //    next 206 drops mid-body -> rollback at offset 16 (no AccessDenied) -> retry succeeds!
+    let c_payload = synthetic_bytes(64, 2);
+    let c_srv_data = c_payload.clone();
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let c_phase = Arc::new(AtomicUsize::new(0));
+    let c_phase_srv = c_phase.clone();
+    let srv2 = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener2.accept().await else {
+                break;
+            };
+            let req = read_http_request(&mut sock).await;
+            let range = parse_range(&req);
+            if range == Some((0, Some(0))) {
+                let resp =
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            let step = c_phase_srv.fetch_add(1, Ordering::SeqCst);
+            if step == 0 {
+                // First chunked 206 covers [0..16) -> persists checkpoint at 16
+                write_206(
+                    &mut sock,
+                    &c_srv_data[..16],
+                    0,
+                    15,
+                    c_srv_data.len() as u64,
+                    Some("\"c1\""),
+                )
+                .await;
+            } else if step == 1 {
+                // Truncated 206 at offset 16 -> triggers rollback at offset 16
+                let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 16-63/64\r\nContent-Length: 48\r\nETag: \"c1\"\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&c_srv_data[16..24]).await;
+                let _ = sock.shutdown().await;
+            } else {
+                let start = range.map(|r| r.0).unwrap_or(0) as usize;
+                write_206(
+                    &mut sock,
+                    &c_srv_data[start..],
+                    start as u64,
+                    (c_srv_data.len() - 1) as u64,
+                    c_srv_data.len() as u64,
+                    Some("\"c1\""),
+                )
+                .await;
+            }
+        }
+    });
+
+    let dst2 = dir.join("out").join("chunked.bin");
+    let url2 = format!("http://{addr2}/chunked.bin");
+    let err2 = engine
+        .downloads
+        .download_direct_urls(std::slice::from_ref(&url2), "BV1ChunkRb", &dst2, &signal)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err2.to_ascii_lowercase().contains("access is denied")
+            && !err2.to_ascii_lowercase().contains("accessdenied")
+            && !err2.contains("拒绝访问"),
+        "chunked rollback hit AccessDenied: {err2}"
+    );
+    let written2 = engine
+        .downloads
+        .download_direct_urls(&[url2], "BV1ChunkRb", &dst2, &signal)
+        .await
+        .unwrap();
+    assert_eq!(written2, c_payload.len() as u64);
+    assert_eq!(std::fs::read(&dst2).unwrap(), c_payload);
+    srv2.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p0_direct_download_blocks_cleanup_without_starving_enqueue() {
+    use bili_core::downloader::TaskSignal;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let mut entered_tx = Some(entered_tx);
+        let mut release_rx = Some(release_rx);
+        let body = b"DIRECT_DATA";
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let req = read_http_request(&mut s).await;
+            if parse_range(&req) == Some((0, Some(0))) {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(body).await;
+                continue;
+            }
+            if let Some(tx) = entered_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.take() {
+                let _ = rx.await;
+            }
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(hdr.as_bytes()).await;
+            let _ = s.write_all(body).await;
+        }
+    });
+
+    let dir = temp_dir("p0_direct_no_starve");
+    seed_synthetic_fingerprint(&dir);
+    let save_root = dir.join("out");
+    std::fs::create_dir_all(&save_root).unwrap();
+    let cfg = AppConfig {
+        config_dir: dir.to_string_lossy().to_string(),
+        save_path: save_root.to_string_lossy().to_string(),
+        ..AppConfig::default()
+    };
+    cfg.save().unwrap();
+    let engine = BiliEngine::init(&dir).await.unwrap();
+
+    let url = format!("http://{addr}/direct.bin");
+    let dst = save_root.join("direct.bin");
+    let dl_engine = engine.clone();
+    let dl_task = tokio::spawn(async move {
+        dl_engine
+            .downloads
+            .download_direct_urls(&[url], "BV1DirectNoStarve", &dst, &TaskSignal::default())
+            .await
+    });
+
+    // Wait until direct download is actively holding its network request open.
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Cleanup on the same save root MUST fail fast immediately.
+    let cleanup_res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        engine.run_exclusive_save_root_cleanup(&save_root, |_| 42usize),
+    )
+    .await
+    .expect("cleanup must not block on direct download");
+    assert!(cleanup_res.is_err());
+
+    // Enqueue on the same save root MUST proceed immediately (no read_owned starvation!).
+    let clip = ClipInfo {
+        av_id: "BV1Starve".into(),
+        cid: 1,
+        av_title: "t".into(),
+        title: "t".into(),
+        page: 1,
+        remark: 1,
+        pic_preview: String::new(),
+        up_name: "u".into(),
+        up_id: "1".into(),
+        list_name: None,
+        list_owner_name: None,
+        list_owner_id: None,
+        fav_time_ms: None,
+        ctime_ms: None,
+        duration_sec: None,
+        available_qualities: Vec::new(),
+        links: BTreeMap::new(),
+    };
+    let snap = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        engine.enqueue_download(DownloadRequest {
+            clip,
+            qn: 80,
+            mode: Some(DownloadMode::All),
+            format: Some(DownloadFormat::Dash),
+            download_danmaku: false,
+            download_subtitle: false,
+            download_cover: false,
+        }),
+    )
+    .await
+    .expect("enqueue must not be starved by active direct download");
+    engine.pause_task(&snap.id).await;
+    engine.cancel_task(&snap.id).await;
+
+    // Release direct download and verify cleanup succeeds once it drops.
+    let _ = release_tx.send(());
+    dl_task.await.unwrap().unwrap();
+    let cleaned = engine
+        .run_exclusive_save_root_cleanup(&save_root, |_| 99usize)
+        .await
+        .unwrap();
+    assert_eq!(cleaned, 99);
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p1_webhook_ssrf_extended_config_validate_body_cap_and_redaction() {
+    for bad in [
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://100.64.0.1/hook",
+        "http://metadata.tencentyun.com/latest/meta-data/",
+        "http://instance-data/latest/meta-data/",
+        "http://[::169.254.169.254]/latest/meta-data/",
+        "http://[::100.100.100.200]/latest/meta-data/",
+    ] {
+        assert!(
+            validate_webhook_url(bad).is_err(),
+            "webhook URL '{bad}' must be rejected"
+        );
+    }
+
+    // Config validation checks webhook when push_enabled is true
+    let bad_cfg = AppConfig {
+        push_enabled: true,
+        push_webhook_url: Some("http://100.100.100.200/hook".into()),
+        ..AppConfig::default()
+    };
+    assert!(bad_cfg.validate().is_err());
+
+    let disabled_cfg = AppConfig {
+        push_enabled: false,
+        push_webhook_url: Some("http://100.100.100.200/hook".into()),
+        ..AppConfig::default()
+    };
+    assert!(disabled_cfg.validate().is_ok());
+
+    // Response body > 64 KiB rejected
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let _ = read_http_request(&mut s).await;
+            let body = vec![b'A'; 128 * 1024];
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(hdr.as_bytes()).await;
+            let _ = s.write_all(&body).await;
+        }
+        // Second connection: return HTTP 500 to test error redaction
+        if let Ok((mut s, _)) = listener.accept().await {
+            let _ = read_http_request(&mut s).await;
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = build_webhook_client(None).unwrap();
+    let big_err = send_webhook(&client, &format!("http://{addr}/big"), "t", "m")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        big_err.contains("65536") || big_err.contains("too large"),
+        "expected 64 KiB limit error, got: {big_err}"
+    );
+
+    let secret_err = send_webhook(
+        &client,
+        &format!("http://{addr}/hook?access_token=SUPERSECRETTOKEN"),
+        "t",
+        "m",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        !secret_err.contains("SUPERSECRETTOKEN"),
+        "webhook error leaked access_token: {secret_err}"
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn p1_update_config_serializes_concurrent_repo_reloads() {
+    let dir = temp_dir("p1_update_cfg_serial");
+    let cfg = AppConfig {
+        config_dir: dir.to_string_lossy().to_string(),
+        save_path: dir.join("out").to_string_lossy().to_string(),
+        ..AppConfig::default()
+    };
+    cfg.save().unwrap();
+    let engine = BiliEngine::init(&dir).await.unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let eng = engine.clone();
+        handles.push(tokio::spawn(async move {
+            let mut next = eng.get_config().await;
+            next.max_concurrent_downloads = (i % 4) + 1;
+            next.repo_definition_strict_mode = i % 2 == 1;
+            eng.update_config(next).await.unwrap();
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let final_cfg = engine.get_config().await;
+    assert!((1..=4).contains(&final_cfg.max_concurrent_downloads));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p2_desktop_platform_rejects_traversal_stem_for_non_sidecar() {
+    let dir = temp_dir("p2_stem_non_sidecar");
+    let base = dir.join("out");
+    std::fs::create_dir_all(&base).unwrap();
+    let staging = dir.join("stage.tmp");
+    std::fs::write(&staging, b"DATA").unwrap();
+    let platform = DesktopPlatform;
+
+    for bad_stem in ["../evil", "a/b", "a\\b", "..", ".", ""] {
+        let res = platform
+            .publish_output(
+                PublishRequest {
+                    staging_path: staging.clone(),
+                    target_base_dir: base.clone(),
+                    stem: bad_stem.to_string(),
+                    extension: ".mp4".to_string(),
+                    auto_number_when_exists: true,
+                    is_sidecar: false,
+                },
+                bili_core::downloader::TaskSignal::default(),
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "non-sidecar stem '{bad_stem}' must be rejected"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p3_ffmpeg_concat_rejects_control_chars_in_segment_path() {
+    let dir = temp_dir("p3_concat_ctrl");
+    let bad_seg = PathBuf::from("foo\nfile '/etc/passwd'");
+    let out = dir.join("out.flv");
+    let err = bili_core::ffmpeg::concat_segments("ffmpeg", &[bad_seg], &out)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("control character"),
+        "expected control character rejection, got: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

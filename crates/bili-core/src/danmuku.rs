@@ -78,29 +78,32 @@ fn danmaku_regex() -> &'static Regex {
 }
 
 fn unescape_xml(s: &str) -> String {
-    static NUM_ENTITY_RE: OnceLock<Regex> = OnceLock::new();
-    let decoded_nums = NUM_ENTITY_RE
-        .get_or_init(|| Regex::new(r"&#(x[0-9A-Fa-f]+|[0-9]+);").unwrap())
-        .replace_all(s, |caps: &regex::Captures<'_>| {
-            let body = &caps[1];
-            let code_opt =
-                if let Some(hex_str) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
+    static ENTITY_RE: OnceLock<Regex> = OnceLock::new();
+    let decoded = ENTITY_RE
+        .get_or_init(|| Regex::new(r"&(#x[0-9A-Fa-f]+|#[0-9]+|lt|gt|quot|apos|amp);").unwrap())
+        .replace_all(s, |caps: &regex::Captures<'_>| match &caps[1] {
+            "lt" => "<".to_string(),
+            "gt" => ">".to_string(),
+            "quot" => "\"".to_string(),
+            "apos" => "'".to_string(),
+            "amp" => "&".to_string(),
+            num => {
+                let code_opt = if let Some(hex_str) =
+                    num.strip_prefix("#x").or_else(|| num.strip_prefix("#X"))
+                {
                     u32::from_str_radix(hex_str, 16).ok()
+                } else if let Some(dec_str) = num.strip_prefix('#') {
+                    dec_str.parse::<u32>().ok()
                 } else {
-                    body.parse::<u32>().ok()
+                    None
                 };
-            code_opt
-                .and_then(char::from_u32)
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| caps[0].to_string())
+                code_opt
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| caps[0].to_string())
+            }
         });
-    decoded_nums
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-        .replace(['\r', '\n'], " ")
+    decoded.replace(['\r', '\n'], " ")
 }
 
 fn escape_ass_text(s: &str) -> String {
@@ -334,6 +337,13 @@ mod tests {
         assert!(ass.contains("[Script Info]"));
         assert!(ass.contains("Hello & Rust"));
         assert!(ass.contains("\\c&H0000FF&")); // RGB FF0000 -> ASS BGR 0000FF
+    }
+
+    #[test]
+    fn unescapes_xml_single_pass() {
+        assert_eq!(unescape_xml("a &lt; b &gt; c"), "a < b > c");
+        assert_eq!(unescape_xml("&amp;lt;script&amp;gt;"), "&lt;script&gt;");
+        assert_eq!(unescape_xml("&#38;lt;x&#38;gt;"), "&lt;x&gt;");
     }
 
     #[test]

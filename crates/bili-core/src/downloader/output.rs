@@ -589,10 +589,27 @@ fn should_fallback_no_overwrite_rename(err: &std::io::Error) -> bool {
                 return true;
             }
         }
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            // EPERM(1), ENOENT excluded, EXDEV(18), EINVAL(22), EMLINK(31), ENOTSUP/EOPNOTSUPP(95/102/45)
-            if matches!(code, 1 | 18 | 22 | 31 | 45 | 95 | 102) {
+            // EPERM(1), EXDEV(18), EINVAL(22), EMLINK(31), ENOTSUP/EOPNOTSUPP(95)
+            // Intentionally excludes EL2NSYNC(45) and ENETRESET(102) on Linux/Android.
+            if matches!(code, 1 | 18 | 22 | 31 | 95) {
+                return true;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // EPERM(1), EXDEV(18), EINVAL(22), EMLINK(31), ENOTSUP(45), EOPNOTSUPP(102)
+            if matches!(code, 1 | 18 | 22 | 31 | 45 | 102) {
+                return true;
+            }
+        }
+        #[cfg(all(
+            unix,
+            not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+        ))]
+        {
+            if matches!(code, 1 | 18 | 22 | 31) {
                 return true;
             }
         }
@@ -601,12 +618,67 @@ fn should_fallback_no_overwrite_rename(err: &std::io::Error) -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn to_windows_extended_wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    const EXTENDED_PREFIX: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const DEVICE_PREFIX: &[u16] = &[b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
+    const UNC_PREFIX: &[u16] = &[b'\\' as u16, b'\\' as u16];
+    const EXTENDED_UNC_PREFIX: &[u16] = &[
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+
+    let orig_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if orig_wide.starts_with(EXTENDED_PREFIX) || orig_wide.starts_with(DEVICE_PREFIX) {
+        let mut out = orig_wide;
+        out.push(0);
+        return out;
+    }
+
+    let Ok(abs) = std::path::absolute(path) else {
+        let mut out = orig_wide;
+        out.push(0);
+        return out;
+    };
+
+    let mut abs_wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    for ch in &mut abs_wide {
+        if *ch == b'/' as u16 {
+            *ch = b'\\' as u16;
+        }
+    }
+
+    if abs_wide.starts_with(EXTENDED_PREFIX) || abs_wide.starts_with(DEVICE_PREFIX) {
+        abs_wide.push(0);
+        abs_wide
+    } else if abs_wide.starts_with(UNC_PREFIX) {
+        let mut out = Vec::with_capacity(EXTENDED_UNC_PREFIX.len() + abs_wide.len());
+        out.extend_from_slice(EXTENDED_UNC_PREFIX);
+        out.extend_from_slice(&abs_wide[2..]);
+        out.push(0);
+        out
+    } else {
+        let mut out = Vec::with_capacity(EXTENDED_PREFIX.len() + abs_wide.len() + 1);
+        out.extend_from_slice(EXTENDED_PREFIX);
+        out.extend_from_slice(&abs_wide);
+        out.push(0);
+        out
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) fn rename_no_overwrite_platform(
     staging_path: &Path,
     candidate: &Path,
     orig_err: &std::io::Error,
 ) -> std::result::Result<(), CommitError> {
-    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(
             lp_existing_file_name: *const u16,
@@ -619,16 +691,8 @@ pub(crate) fn rename_no_overwrite_platform(
     const ERROR_FILE_EXISTS: i32 = 80;
     const ERROR_ALREADY_EXISTS: i32 = 183;
 
-    let src: Vec<u16> = staging_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let dst: Vec<u16> = candidate
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let src = to_windows_extended_wide(staging_path);
+    let dst = to_windows_extended_wide(candidate);
     let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) };
     if ok != 0 {
         Ok(())
@@ -649,50 +713,87 @@ pub(crate) fn rename_no_overwrite_platform(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn rename_no_overwrite_platform(
     staging_path: &Path,
     candidate: &Path,
     orig_err: &std::io::Error,
 ) -> std::result::Result<(), CommitError> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    extern "C" {
-        fn renameat2(
-            olddirfd: i32,
-            oldpath: *const std::ffi::c_char,
-            newdirfd: i32,
-            newpath: *const std::ffi::c_char,
-            flags: u32,
-        ) -> i32;
-    }
-    const AT_FDCWD: i32 = -100;
-    const RENAME_NOREPLACE: u32 = 1;
-
-    let src = CString::new(staging_path.as_os_str().as_bytes())
-        .map_err(|_| CommitError::UnsupportedOrIo("暂存路径包含非法 NUL 字节".into()))?;
-    let dst = CString::new(candidate.as_os_str().as_bytes())
-        .map_err(|_| CommitError::UnsupportedOrIo("目标路径包含非法 NUL 字节".into()))?;
-    let rc = unsafe {
-        renameat2(
-            AT_FDCWD,
-            src.as_ptr(),
-            AT_FDCWD,
-            dst.as_ptr(),
-            RENAME_NOREPLACE,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        let io_err = std::io::Error::last_os_error();
-        if io_err.kind() == std::io::ErrorKind::AlreadyExists || io_err.raw_os_error() == Some(17) {
-            Err(CommitError::TargetExists(candidate.to_path_buf()))
-        } else {
-            Err(CommitError::UnsupportedOrIo(format!(
-                "无覆盖原子提交失败（hard_link: {orig_err}; renameat2: {io_err}），已保留原有文件。"
-            )))
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "x86",
+        target_arch = "riscv64"
+    ))]
+    {
+        use std::ffi::{c_char, c_long, CString};
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn syscall(num: c_long, ...) -> c_long;
         }
+        #[cfg(target_arch = "x86_64")]
+        const SYS_RENAMEAT2: c_long = 316;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_RENAMEAT2: c_long = 276;
+        #[cfg(target_arch = "arm")]
+        const SYS_RENAMEAT2: c_long = 382;
+        #[cfg(target_arch = "x86")]
+        const SYS_RENAMEAT2: c_long = 353;
+        #[cfg(target_arch = "riscv64")]
+        const SYS_RENAMEAT2: c_long = 276;
+
+        const AT_FDCWD: c_long = -100;
+        const RENAME_NOREPLACE: c_long = 1;
+        const EEXIST: i32 = 17;
+        const ENOSYS: i32 = 38;
+
+        let src = CString::new(staging_path.as_os_str().as_bytes())
+            .map_err(|_| CommitError::UnsupportedOrIo("暂存路径包含非法 NUL 字节".into()))?;
+        let dst = CString::new(candidate.as_os_str().as_bytes())
+            .map_err(|_| CommitError::UnsupportedOrIo("目标路径包含非法 NUL 字节".into()))?;
+        let rc = unsafe {
+            syscall(
+                SYS_RENAMEAT2,
+                AT_FDCWD,
+                src.as_ptr() as *const c_char,
+                AT_FDCWD,
+                dst.as_ptr() as *const c_char,
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let io_err = std::io::Error::last_os_error();
+            if io_err.kind() == std::io::ErrorKind::AlreadyExists
+                || io_err.raw_os_error() == Some(EEXIST)
+            {
+                Err(CommitError::TargetExists(candidate.to_path_buf()))
+            } else if io_err.raw_os_error() == Some(ENOSYS) {
+                Err(CommitError::UnsupportedOrIo(format!(
+                    "无覆盖原子提交失败（hard_link: {orig_err}; 内核不支持 renameat2: {io_err}），已保留原有文件。"
+                )))
+            } else {
+                Err(CommitError::UnsupportedOrIo(format!(
+                    "无覆盖原子提交失败（hard_link: {orig_err}; renameat2: {io_err}），已保留原有文件。"
+                )))
+            }
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "x86",
+        target_arch = "riscv64"
+    )))]
+    {
+        Err(CommitError::UnsupportedOrIo(format!(
+            "无覆盖原子提交失败（{} -> {}）: {orig_err}。当前架构不支持 renameat2 回退，已保留原有文件。",
+            staging_path.display(),
+            candidate.display()
+        )))
     }
 }
 
@@ -732,7 +833,12 @@ pub(crate) fn rename_no_overwrite_platform(
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos"
+)))]
 pub(crate) fn rename_no_overwrite_platform(
     staging_path: &Path,
     candidate: &Path,
@@ -845,4 +951,90 @@ pub(crate) fn commit_with_candidates_path(
             .map(|p| p.display().to_string())
             .unwrap_or_default()
     )))
+}
+
+#[cfg(test)]
+mod output_platform_tests {
+    use super::*;
+
+    #[test]
+    fn unix_fallback_errno_matches_platform() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            for code in [1, 18, 22, 31, 95] {
+                let err = std::io::Error::from_raw_os_error(code);
+                assert!(should_fallback_no_overwrite_rename(&err), "code={code}");
+            }
+            for code in [45, 102] {
+                let err = std::io::Error::from_raw_os_error(code);
+                assert!(
+                    !should_fallback_no_overwrite_rename(&err),
+                    "Linux/Android must not fallback on errno={code}"
+                );
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for code in [1, 18, 22, 31, 45, 102] {
+                let err = std::io::Error::from_raw_os_error(code);
+                assert!(should_fallback_no_overwrite_rename(&err), "code={code}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_rename_no_overwrite_supports_long_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let mut long_dir = root.path().to_path_buf();
+        while long_dir.as_os_str().to_string_lossy().len() < 265 {
+            long_dir.push("subdir_segment_0123456789");
+        }
+        let ext_dir = PathBuf::from(format!(
+            r"\\?\{}",
+            long_dir.to_string_lossy().replace('/', r"\")
+        ));
+        fs::create_dir_all(&ext_dir).unwrap();
+        let src = ext_dir.join("staging.tmp");
+        let dst = ext_dir.join("final.mp4");
+        fs::write(&src, b"payload").unwrap();
+
+        let dummy = std::io::Error::from_raw_os_error(1);
+        rename_no_overwrite_platform(&src, &dst, &dummy).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"payload");
+
+        // Second attempt must refuse to overwrite the existing long-path target.
+        fs::write(&src, b"other").unwrap();
+        let err = rename_no_overwrite_platform(&src, &dst, &dummy).unwrap_err();
+        assert!(matches!(err, CommitError::TargetExists(_)));
+        assert_eq!(fs::read(&dst).unwrap(), b"payload");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_rename_no_overwrite_supports_dot_and_dotdot_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let sub_a = root.path().join("a");
+        let sub_b = root.path().join("b");
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+
+        let src_with_dot = sub_a.join(".").join("staging.tmp");
+        let dst_with_dotdot = sub_a.join("..").join("b").join(".").join("final.mp4");
+        fs::write(&src_with_dot, b"dot-payload").unwrap();
+
+        let dummy = std::io::Error::from_raw_os_error(1);
+        rename_no_overwrite_platform(&src_with_dot, &dst_with_dotdot, &dummy).unwrap();
+        assert_eq!(fs::read(sub_b.join("final.mp4")).unwrap(), b"dot-payload");
+
+        // Relative dot path (e.g. `./...` like default `./download`) must collapse `.` cleanly.
+        let wide = to_windows_extended_wide(Path::new("./download/video.mp4"));
+        let decoded = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+        assert!(decoded.starts_with(r"\\?\"), "got: {decoded}");
+        assert!(!decoded.contains(r"\.\"), "uncollapsed dot in: {decoded}");
+        assert!(
+            !decoded.contains(r"\..\"),
+            "uncollapsed dotdot in: {decoded}"
+        );
+    }
 }

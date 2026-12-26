@@ -119,8 +119,9 @@ pub async fn parse_channel_collection(
     let qualities = default_quality_options();
     let mut author = format!("UID {uid}");
 
-    // Resolve UP author name from the first non-empty bvid independently so skipping the first
-    // item due to a missing cid never loses the author name.
+    // Resolve UP author name AND first video cid from /view independently so we avoid a
+    // redundant /pagelist request and keep the author name even if a later clip fails.
+    let mut prefetched_first_cid: Option<(String, u64)> = None;
     if let Some(first_bvid) = archives
         .iter()
         .filter_map(|item| item.get("bvid").and_then(Value::as_str))
@@ -135,6 +136,14 @@ pub async fn parse_channel_collection(
         {
             if let Some(up) = detail.pointer("/data/owner/name").and_then(Value::as_str) {
                 author = up.to_string();
+            }
+            let cid = detail
+                .pointer("/data/cid")
+                .and_then(Value::as_u64)
+                .or_else(|| detail.pointer("/data/pages/0/cid").and_then(Value::as_u64))
+                .unwrap_or(0);
+            if cid > 0 {
+                prefetched_first_cid = Some((first_bvid.to_string(), cid));
             }
         }
     }
@@ -152,28 +161,42 @@ pub async fn parse_channel_collection(
         })
         .collect();
 
-    let cid_jobs: Vec<(usize, String)> = pending
-        .iter()
-        .enumerate()
-        .map(|(pos, (_, bvid, _))| (pos, bvid.clone()))
-        .collect();
-    let resolved_cids: Vec<(usize, u64)> = stream::iter(cid_jobs)
+    let mut cid_by_pos = vec![0u64; pending.len()];
+    let mut cid_jobs: Vec<(usize, String)> = Vec::new();
+    for (pos, (_, bvid, _)) in pending.iter().enumerate() {
+        if let Some((ref first_bv, first_cid)) = prefetched_first_cid {
+            if bvid == first_bv {
+                cid_by_pos[pos] = first_cid;
+                continue;
+            }
+        }
+        cid_jobs.push((pos, bvid.clone()));
+    }
+    let resolved_cids: Vec<(usize, Result<u64>)> = stream::iter(cid_jobs)
         .map(|(pos, bvid)| {
             let client = client.clone();
             async move {
-                let cid = resolve_first_cid(&client, &bvid).await.unwrap_or(0);
-                (pos, cid)
+                let cid_res = resolve_first_cid(&client, &bvid).await;
+                (pos, cid_res)
             }
         })
         .buffer_unordered(4)
         .collect()
         .await;
 
-    let mut cid_by_pos = vec![0u64; pending.len()];
-    for (pos, cid) in resolved_cids {
-        cid_by_pos[pos] = cid;
+    let mut first_cid_err: Option<BiliError> = None;
+    for (pos, cid_res) in resolved_cids {
+        match cid_res {
+            Ok(cid) => cid_by_pos[pos] = cid,
+            Err(e) => {
+                if first_cid_err.is_none() {
+                    first_cid_err = Some(e);
+                }
+            }
+        }
     }
 
+    let pending_len = pending.len();
     let base_offset = page.saturating_sub(1).saturating_mul(ps as u32);
     let mut clips = Vec::new();
     for (pos, (idx, bvid, item)) in pending.into_iter().enumerate() {
@@ -212,6 +235,11 @@ pub async fn parse_channel_collection(
             available_qualities: qualities.clone(),
             links: BTreeMap::new(),
         });
+    }
+    if pending_len > 0 && clips.is_empty() {
+        if let Some(err) = first_cid_err {
+            return Err(err);
+        }
     }
 
     let has_more = (u64::from(page)).saturating_mul(ps as u64) < total;
@@ -298,12 +326,12 @@ pub async fn parse_channel_series(
         .enumerate()
         .map(|(pos, (_, bvid, _))| (pos, bvid.clone()))
         .collect();
-    let resolved_cids: Vec<(usize, u64)> = stream::iter(cid_jobs)
+    let resolved_cids: Vec<(usize, Result<u64>)> = stream::iter(cid_jobs)
         .map(|(pos, bvid)| {
             let client = client.clone();
             async move {
-                let cid = resolve_first_cid(&client, &bvid).await.unwrap_or(0);
-                (pos, cid)
+                let cid_res = resolve_first_cid(&client, &bvid).await;
+                (pos, cid_res)
             }
         })
         .buffer_unordered(4)
@@ -311,10 +339,19 @@ pub async fn parse_channel_series(
         .await;
 
     let mut cid_by_pos = vec![0u64; pending.len()];
-    for (pos, cid) in resolved_cids {
-        cid_by_pos[pos] = cid;
+    let mut first_cid_err: Option<BiliError> = None;
+    for (pos, cid_res) in resolved_cids {
+        match cid_res {
+            Ok(cid) => cid_by_pos[pos] = cid,
+            Err(e) => {
+                if first_cid_err.is_none() {
+                    first_cid_err = Some(e);
+                }
+            }
+        }
     }
 
+    let pending_len = pending.len();
     let base_offset = page.saturating_sub(1).saturating_mul(ps as u32);
     let mut clips = Vec::new();
     for (pos, (idx, bvid, item)) in pending.into_iter().enumerate() {
@@ -352,6 +389,11 @@ pub async fn parse_channel_series(
             available_qualities: qualities.clone(),
             links: BTreeMap::new(),
         });
+    }
+    if pending_len > 0 && clips.is_empty() {
+        if let Some(err) = first_cid_err {
+            return Err(err);
+        }
     }
 
     let has_more = (u64::from(page)).saturating_mul(ps as u64) < total;
