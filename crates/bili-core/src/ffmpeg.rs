@@ -631,6 +631,22 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn concat_entry_and_io_path_normalization_cross_platform() {
+        let p = Path::new("/tmp/bili/seg-0000.part");
+        let norm = normalize_ffmpeg_io_path(p);
+        assert!(
+            norm.to_string_lossy().ends_with("seg-0000.part"),
+            "normalized path must preserve filename: {}",
+            norm.display()
+        );
+        let concat = format_concat_entry_path("/tmp/bili/seg-0000.part");
+        assert!(
+            concat.ends_with("/tmp/bili/seg-0000.part"),
+            "concat entry must preserve forward-slash path: {concat}"
+        );
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_normalize_resolves_relative_and_extends_long_paths() {

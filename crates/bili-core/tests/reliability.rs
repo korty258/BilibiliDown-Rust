@@ -392,8 +392,27 @@ async fn p0_b01_multithread_pause_resume_reuses_verified_offsets() {
 
     let sig1 = TaskSignal::new();
     let sig1_p = sig1.clone();
+    let dl_dir = dir.join("downloads");
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let has_written = find_manifest_dirs(&dl_dir).iter().any(|md| {
+                std::fs::read_dir(md)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| {
+                        e.file_name().to_string_lossy().starts_with("seg-")
+                            && e.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                    })
+            });
+            if has_written || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
         sig1_p.pause();
     });
     let r1 = engine
