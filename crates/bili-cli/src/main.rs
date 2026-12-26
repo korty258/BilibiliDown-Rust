@@ -12,6 +12,8 @@ use std::time::Duration;
 
 const EXIT_CODE_FAILURE: i32 = 1;
 const EXIT_CODE_INTERRUPTED: i32 = 130;
+const MAX_COOKIE_INPUT_BYTES: u64 = 64 * 1024;
+const GRACEFUL_PAUSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 enum CliFormat {
@@ -203,6 +205,26 @@ fn parse_clip_indices(raw: &str) -> Result<Vec<usize>, String> {
     Ok(indices)
 }
 
+fn sanitize_cookie_text(raw: &str, empty_err: &str) -> Result<String, String> {
+    if raw.len() as u64 > MAX_COOKIE_INPUT_BYTES {
+        return Err(format!(
+            "Cookie 内容过大（超过 {} KiB 上限）",
+            MAX_COOKIE_INPUT_BYTES / 1024
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(empty_err.to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c == '\r' || c == '\n' || c.is_control())
+    {
+        return Err("Cookie 内容包含非法控制字符或换行符".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 fn resolve_cookie_input(
     cookie: Option<String>,
     cookie_stdin: bool,
@@ -212,31 +234,28 @@ fn resolve_cookie_input(
         eprintln!(
             "警告: 通过 --cookie 命令行参数传入凭证可能被进程列表或 Shell 历史记录泄露，建议改用 --cookie-stdin 或 --cookie-file。"
         );
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            return Err("Cookie 内容不能为空".to_string());
-        }
-        return Ok(Some(trimmed));
+        return Ok(Some(sanitize_cookie_text(&raw, "Cookie 内容不能为空")?));
     }
     if cookie_stdin {
         let mut buf = String::new();
         std::io::stdin()
+            .take(MAX_COOKIE_INPUT_BYTES + 1)
             .read_to_string(&mut buf)
             .map_err(|e| format!("从标准输入读取 Cookie 失败: {e}"))?;
-        let trimmed = buf.trim().to_string();
-        if trimmed.is_empty() {
-            return Err("从标准输入读取的 Cookie 为空".to_string());
-        }
-        return Ok(Some(trimmed));
+        return Ok(Some(sanitize_cookie_text(
+            &buf,
+            "从标准输入读取的 Cookie 为空",
+        )?));
     }
     if let Some(path) = cookie_file {
-        let content = std::fs::read_to_string(&path)
+        let file = std::fs::File::open(&path)
             .map_err(|e| format!("读取 Cookie 文件失败 ({}): {e}", path.display()))?;
-        let trimmed = content.trim().to_string();
-        if trimmed.is_empty() {
-            return Err(format!("Cookie 文件为空: {}", path.display()));
-        }
-        return Ok(Some(trimmed));
+        let mut content = String::new();
+        file.take(MAX_COOKIE_INPUT_BYTES + 1)
+            .read_to_string(&mut content)
+            .map_err(|e| format!("读取 Cookie 文件失败 ({}): {e}", path.display()))?;
+        let empty_err = format!("Cookie 文件为空: {}", path.display());
+        return Ok(Some(sanitize_cookie_text(&content, &empty_err)?));
     }
     Ok(None)
 }
@@ -249,8 +268,36 @@ fn is_active_status(status: TaskStatus) -> bool {
 }
 
 fn has_batch_rule_error(logs: &[String]) -> bool {
-    logs.iter()
-        .any(|line| line.contains("解析失败:") || line.contains("! 跳过/冲突:"))
+    logs.iter().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("! 跳过/冲突:") {
+            return true;
+        }
+        if let Some(rest) = trimmed.strip_prefix("[第 ") {
+            if let Some((page, tail)) = rest.split_once(" 页] ") {
+                return !page.is_empty()
+                    && page.bytes().all(|b| b.is_ascii_digit())
+                    && tail.starts_with("解析失败:");
+            }
+        }
+        trimmed.starts_with("解析失败:")
+    })
+}
+
+fn drain_emitted_ids(
+    rx: &mut tokio::sync::broadcast::Receiver<bili_core::model::DownloadTaskSnapshot>,
+    emitted_ids: &mut HashSet<String>,
+) {
+    use tokio::sync::broadcast::error::TryRecvError;
+    loop {
+        match rx.try_recv() {
+            Ok(snap) => {
+                emitted_ids.insert(snap.id);
+            }
+            Err(TryRecvError::Lagged(_)) => continue,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
 }
 
 fn collect_batch_task_ids(
@@ -273,22 +320,87 @@ fn collect_batch_task_ids(
     ids
 }
 
-async fn graceful_pause_all(engine: &BiliEngine) {
-    eprintln!("\n收到中断信号，正在暂停所有下载任务并等待落盘（再次按 Ctrl+C 强制退出）...");
-    let pause_fut = async {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GracefulPauseOutcome {
+    Converged,
+    TimedOut {
+        active_count: usize,
+        muxing_count: usize,
+        status_unknown: bool,
+    },
+}
+
+fn format_graceful_pause_message(outcome: GracefulPauseOutcome, timeout: Duration) -> String {
+    match outcome {
+        GracefulPauseOutcome::Converged => "已请求暂停所有任务并完成落盘。".to_string(),
+        GracefulPauseOutcome::TimedOut {
+            status_unknown: true,
+            ..
+        } => format!(
+            "警告: 暂停等待超时（{}s），未能确认任务是否全部停止，可能仍有任务正在落盘或混流。",
+            timeout.as_secs()
+        ),
+        GracefulPauseOutcome::TimedOut {
+            active_count,
+            muxing_count,
+            status_unknown: false,
+        } => {
+            if muxing_count > 0 {
+                format!(
+                    "警告: 暂停等待超时（{}s），仍有 {active_count} 个活跃任务（其中 {muxing_count} 个正在混流）未完全收敛，请检查输出文件。",
+                    timeout.as_secs()
+                )
+            } else {
+                format!(
+                    "警告: 暂停等待超时（{}s），仍有 {active_count} 个活跃任务未完全收敛，请检查任务状态。",
+                    timeout.as_secs()
+                )
+            }
+        }
+    }
+}
+
+async fn wait_for_pause_convergence(
+    engine: &BiliEngine,
+    timeout: Duration,
+) -> GracefulPauseOutcome {
+    let converged = tokio::time::timeout(timeout, async {
         let _ = engine.pause_all_tasks().await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline {
+        loop {
             let tasks = engine.list_tasks().await;
             if !tasks.iter().any(|t| is_active_status(t.status)) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    };
+    })
+    .await;
+    match converged {
+        Ok(()) => GracefulPauseOutcome::Converged,
+        Err(_) => match tokio::time::timeout(Duration::from_millis(200), engine.list_tasks()).await
+        {
+            Ok(tasks) => GracefulPauseOutcome::TimedOut {
+                active_count: tasks.iter().filter(|t| is_active_status(t.status)).count(),
+                muxing_count: tasks
+                    .iter()
+                    .filter(|t| t.status == TaskStatus::Muxing)
+                    .count(),
+                status_unknown: false,
+            },
+            Err(_) => GracefulPauseOutcome::TimedOut {
+                active_count: 0,
+                muxing_count: 0,
+                status_unknown: true,
+            },
+        },
+    }
+}
+
+async fn graceful_pause_all(engine: &BiliEngine) {
+    eprintln!("\n收到中断信号，正在暂停所有下载任务并等待落盘（再次按 Ctrl+C 强制退出）...");
     tokio::select! {
-        _ = pause_fut => {
-            eprintln!("已请求暂停所有任务并完成落盘。");
+        outcome = wait_for_pause_convergence(engine, GRACEFUL_PAUSE_TIMEOUT) => {
+            eprintln!("{}", format_graceful_pause_message(outcome, GRACEFUL_PAUSE_TIMEOUT));
         }
         _ = tokio::signal::ctrl_c() => {
             eprintln!("\n再次收到中断信号，强制退出。");
@@ -463,6 +575,8 @@ async fn run(cli: Cli) -> bili_core::error::Result<CliExit> {
                 let dl_result = tokio::select! {
                     joined = &mut dl_task => joined,
                     _ = tokio::signal::ctrl_c() => {
+                        dl_task.abort();
+                        let _ = tokio::time::timeout(Duration::from_millis(200), &mut dl_task).await;
                         graceful_pause_all(&engine).await;
                         return Ok(CliExit::Interrupted);
                     }
@@ -523,7 +637,7 @@ async fn run(cli: Cli) -> bili_core::error::Result<CliExit> {
                         Ok(CliExit::Ok)
                     }
                     None => Ok(CliExit::Failed(
-                        "Cookie 已保存，但未能验证登录态（请检查 SESSDATA）。".into(),
+                        "Cookie 未能验证登录态，未保存（请检查 SESSDATA）。".into(),
                     )),
                 }
             } else {
@@ -667,15 +781,15 @@ async fn run(cli: Cli) -> bili_core::error::Result<CliExit> {
                         }
                     }
                     _ = tokio::signal::ctrl_c() => {
+                        batch_task.abort();
+                        let _ = tokio::time::timeout(Duration::from_millis(200), &mut batch_task).await;
                         graceful_pause_all(&engine).await;
                         return Ok(CliExit::Interrupted);
                     }
                 }
             };
 
-            while let Ok(snap) = rx.try_recv() {
-                emitted_ids.insert(snap.id);
-            }
+            drain_emitted_ids(&mut rx, &mut emitted_ids);
 
             for line in &report.logs {
                 println!("{line}");
@@ -693,9 +807,7 @@ async fn run(cli: Cli) -> bili_core::error::Result<CliExit> {
                 collect_batch_task_ids(&before_states, &emitted_ids, &engine.list_tasks().await);
 
             let failed_tasks = loop {
-                while let Ok(snap) = rx.try_recv() {
-                    emitted_ids.insert(snap.id);
-                }
+                drain_emitted_ids(&mut rx, &mut emitted_ids);
                 let all_tasks = engine.list_tasks().await;
                 batch_task_ids.extend(collect_batch_task_ids(
                     &before_states,
@@ -895,9 +1007,102 @@ mod tests {
     #[test]
     fn has_batch_rule_error_detects_parse_and_conflict_logs() {
         assert!(!has_batch_rule_error(&["+ 已加入队列: BV1 - a".into()]));
+        assert!(!has_batch_rule_error(&[
+            "+ 已加入队列: BV1 - 教程：解析失败: 常见原因".into()
+        ]));
+        assert!(!has_batch_rule_error(&[
+            "+ 已加入队列: BV1 - ! 跳过/冲突: 标题演示".into()
+        ]));
         assert!(has_batch_rule_error(&["  [第 1 页] 解析失败: boom".into()]));
+        assert!(has_batch_rule_error(&[
+            "  [第 12 页] 解析失败: timeout".into()
+        ]));
         assert!(has_batch_rule_error(&[
             "  ! 跳过/冲突: BV1 - a (dup)".into()
         ]));
+        assert!(has_batch_rule_error(&["解析失败: invalid".into()]));
+    }
+
+    #[test]
+    fn resolve_cookie_input_enforces_size_and_control_char_limits() {
+        let dir = std::env::temp_dir().join(format!(
+            "bili-cli-cookie-limits-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cookie.txt");
+
+        // Trailing CRLF is trimmed and allowed.
+        std::fs::write(&file, "SESSDATA=ok; bili_jct=ok\r\n").unwrap();
+        assert_eq!(
+            resolve_cookie_input(None, false, Some(file.clone()))
+                .unwrap()
+                .as_deref(),
+            Some("SESSDATA=ok; bili_jct=ok")
+        );
+
+        // Embedded CR/LF and control characters must be rejected.
+        for bad in [
+            "SESSDATA=a\nSESSDATA=b",
+            "SESSDATA=a\r\nX-Inject: 1",
+            "SESSDATA=a\0b",
+        ] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(
+                resolve_cookie_input(None, false, Some(file.clone())).is_err(),
+                "expected error for cookie {bad:?}"
+            );
+            assert!(resolve_cookie_input(Some(bad.into()), false, None).is_err());
+        }
+
+        // Oversized (> 64 KiB) cookie file must be rejected.
+        let huge = format!("SESSDATA={}", "a".repeat(MAX_COOKIE_INPUT_BYTES as usize));
+        std::fs::write(&file, huge).unwrap();
+        assert!(resolve_cookie_input(None, false, Some(file.clone())).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drain_emitted_ids_continues_past_lagged() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(2);
+        let _ = tx.send(sample_task("1", TaskStatus::Queued));
+        let _ = tx.send(sample_task("2", TaskStatus::Queued));
+        let _ = tx.send(sample_task("3", TaskStatus::Queued));
+        let _ = tx.send(sample_task("4", TaskStatus::Queued));
+
+        let mut emitted = HashSet::new();
+        drain_emitted_ids(&mut rx, &mut emitted);
+        assert!(emitted.contains("3"));
+        assert!(emitted.contains("4"));
+    }
+
+    #[test]
+    fn graceful_pause_message_never_claims_flushed_on_timeout() {
+        let converged =
+            format_graceful_pause_message(GracefulPauseOutcome::Converged, Duration::from_secs(5));
+        assert!(converged.contains("完成落盘"));
+
+        let timed_out_muxing = format_graceful_pause_message(
+            GracefulPauseOutcome::TimedOut {
+                active_count: 2,
+                muxing_count: 1,
+                status_unknown: false,
+            },
+            Duration::from_secs(5),
+        );
+        assert!(!timed_out_muxing.contains("完成落盘"));
+        assert!(timed_out_muxing.contains("混流"));
+
+        let timed_out_unknown = format_graceful_pause_message(
+            GracefulPauseOutcome::TimedOut {
+                active_count: 0,
+                muxing_count: 0,
+                status_unknown: true,
+            },
+            Duration::from_secs(5),
+        );
+        assert!(!timed_out_unknown.contains("完成落盘"));
+        assert!(timed_out_unknown.contains("超时"));
     }
 }
