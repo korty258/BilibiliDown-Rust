@@ -50,6 +50,7 @@ export function ParseView({
   const submitLockRef = useRef(false);
   const mountedRef = useRef(true);
   const lastParsedQueryRef = useRef<string | null>(null);
+  const inFlightQueryRef = useRef<{ target: string; page: number } | null>(null);
   const pageRef = useRef(1);
   const hasVideoInfoRef = useRef(false);
   const prevUidRef = useRef<number | null>(user?.uid ?? null);
@@ -90,6 +91,7 @@ export function ParseView({
     if (!target) return;
 
     const seq = ++revisionRef.current;
+    inFlightQueryRef.current = { target, page: targetPage };
     if (rawOverride === undefined) {
       setQuery(target);
     }
@@ -98,6 +100,7 @@ export function ParseView({
     try {
       const info = await api.parseInput(target, targetPage);
       if (!mountedRef.current || seq !== revisionRef.current) return;
+      inFlightQueryRef.current = null;
       lastParsedQueryRef.current = target;
       setVideoInfo(info);
       setPage(targetPage);
@@ -116,20 +119,25 @@ export function ParseView({
       }
     } catch (err) {
       if (!mountedRef.current || seq !== revisionRef.current) return;
+      inFlightQueryRef.current = null;
       setError(String(err));
     } finally {
       if (mountedRef.current && seq === revisionRef.current) {
+        inFlightQueryRef.current = null;
         setLoading(false);
       }
     }
   };
 
-  // Re-parse active videoInfo when login state (uid) changes to refresh quality permissions.
+  // Re-parse in-flight or active videoInfo when login state (uid) changes to refresh quality permissions.
   useEffect(() => {
     const nextUid = user?.uid ?? null;
     if (prevUidRef.current === nextUid) return;
     prevUidRef.current = nextUid;
-    if (hasVideoInfoRef.current && lastParsedQueryRef.current) {
+    const inFlight = inFlightQueryRef.current;
+    if (inFlight) {
+      void handleParse(inFlight.page, inFlight.target);
+    } else if (hasVideoInfoRef.current && lastParsedQueryRef.current) {
       void handleParse(pageRef.current, lastParsedQueryRef.current);
     }
   }, [user?.uid]);
@@ -372,7 +380,9 @@ export function ParseView({
                 <button
                   className="btn btn-sm"
                   disabled={loading}
-                  onClick={() => void handleParse(page - 1)}
+                  onClick={() =>
+                    void handleParse(page - 1, lastParsedQueryRef.current ?? undefined)
+                  }
                 >
                   上一页
                 </button>
@@ -381,7 +391,9 @@ export function ParseView({
                 <button
                   className="btn btn-sm"
                   disabled={loading}
-                  onClick={() => void handleParse(page + 1)}
+                  onClick={() =>
+                    void handleParse(page + 1, lastParsedQueryRef.current ?? undefined)
+                  }
                 >
                   下一页
                 </button>

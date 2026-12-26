@@ -10,6 +10,7 @@ export function useMobileSession(enabled: boolean, setUser: (user: UserInfo | nu
   const [ready, setReady] = useState(!enabled);
   const revision = useRef(0);
   const lastCheck = useRef(0);
+  const logoutLockRef = useRef(false);
 
   const signedIn = useCallback((user: UserInfo) => {
     ++revision.current;
@@ -60,6 +61,8 @@ export function useMobileSession(enabled: boolean, setUser: (user: UserInfo | nu
   }, [enabled, check]);
 
   const logout = async () => {
+    if (logoutLockRef.current) return;
+    logoutLockRef.current = true;
     const id = ++revision.current;
     setBusy(true);
     try {
@@ -74,6 +77,7 @@ export function useMobileSession(enabled: boolean, setUser: (user: UserInfo | nu
       setMessage("未能完全清除本机登录信息，请重试。");
       setCanClear(true);
     } finally {
+      logoutLockRef.current = false;
       if (id === revision.current) {
         setBusy(false);
         setReady(true);

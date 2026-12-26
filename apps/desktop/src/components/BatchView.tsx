@@ -20,6 +20,16 @@ export function BatchView({ defaultQn, defaultMode, onGoQueue }: Props) {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<BatchRunReport | null>(null);
+  const mountedRef = useRef(true);
+  const actionLockRef = useRef(false);
+  const editedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!userChangedQn.current) {
@@ -36,39 +46,65 @@ export function BatchView({ defaultQn, defaultMode, onGoQueue }: Props) {
   useEffect(() => {
     void api
       .loadBatchConfig()
-      .then(setContent)
-      .catch((e) => setError(String(e)));
+      .then((text) => {
+        if (mountedRef.current && !editedRef.current) {
+          setContent(text);
+        }
+      })
+      .catch((e) => {
+        if (mountedRef.current) {
+          setError(String(e));
+        }
+      });
   }, []);
 
   const handleSave = async () => {
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
     setSaving(true);
     setError(null);
     setNotice(null);
     try {
       await api.saveBatchConfig(content);
-      setNotice("批量规则已保存至 config/batchDownload.config");
+      if (mountedRef.current) {
+        setNotice("批量规则已保存至 config/batchDownload.config");
+      }
     } catch (err) {
-      setError(String(err));
+      if (mountedRef.current) {
+        setError(String(err));
+      }
     } finally {
-      setSaving(false);
+      actionLockRef.current = false;
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
   const handleRun = async () => {
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
     setLoading(true);
     setError(null);
     setNotice(null);
     try {
       await api.saveBatchConfig(content);
       const res = await api.runBatchConfig(content, qn, mode);
-      setReport(res);
-      setNotice(
-        `批量扫描完成：共 ${res.totalRules} 条规则，扫描 ${res.pagesScanned} 页，已将 ${res.tasksEnqueued} 个任务加入队列`
-      );
+      if (mountedRef.current) {
+        setReport(res);
+        setNotice(
+          `批量扫描完成：共 ${res.totalRules} 条规则，扫描 ${res.pagesScanned} 页，已将 ${res.tasksEnqueued} 个任务加入队列`
+        );
+      }
     } catch (err) {
-      setError(String(err));
+      if (mountedRef.current) {
+        setError(String(err));
+      }
     } finally {
-      setLoading(false);
+      actionLockRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -125,7 +161,7 @@ export function BatchView({ defaultQn, defaultMode, onGoQueue }: Props) {
           <button
             data-testid="batch-run-btn"
             className="btn btn-primary"
-            disabled={loading || !content.trim()}
+            disabled={loading || saving || !content.trim()}
             onClick={() => void handleRun()}
           >
             {loading ? "扫描执行中..." : "立即执行批量规则"}
@@ -167,7 +203,10 @@ export function BatchView({ defaultQn, defaultMode, onGoQueue }: Props) {
           rows={12}
           style={{ fontFamily: "Consolas, monospace", fontSize: 13, lineHeight: 1.5 }}
           value={content}
-          onChange={(e) => setContent(e.target.value)}
+          onChange={(e) => {
+            editedRef.current = true;
+            setContent(e.target.value);
+          }}
         />
       </div>
 

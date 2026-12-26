@@ -56,6 +56,78 @@ export function sanitizeNumericConfig(cfg: AppConfig): AppConfig {
   };
 }
 
+export type NumericConfigKey = keyof typeof CONFIG_INT_LIMITS;
+export type NumericConfigDrafts = Record<NumericConfigKey, string>;
+
+export function createNumericDrafts(cfg: Pick<AppConfig, NumericConfigKey>): NumericConfigDrafts {
+  return {
+    maxConcurrentDownloads: String(cfg.maxConcurrentDownloads),
+    multiThreadCount: String(cfg.multiThreadCount),
+    multiThreadMinFileSizeMb: String(cfg.multiThreadMinFileSizeMb),
+    maxFailRetry: String(cfg.maxFailRetry),
+  };
+}
+
+/**
+ * Parse and clamp a single numeric draft field on blur.
+ * Empty/invalid input reverts to the clamped fallback (previous valid value).
+ */
+export function resolveNumericDraftField(
+  key: NumericConfigKey,
+  raw: string,
+  fallback: number
+): { value: number; text: string } {
+  const spec = CONFIG_INT_LIMITS[key];
+  const safeFallback =
+    Number.isFinite(fallback) && Number.isInteger(fallback)
+      ? Math.min(spec.max, Math.max(spec.min, fallback))
+      : spec.fallback;
+  const value = parseClampedInt(raw, spec.min, spec.max, safeFallback);
+  return { value, text: String(value) };
+}
+
+/**
+ * Merge all string numeric drafts into an AppConfig and clamp every numeric field.
+ */
+export function applyNumericDrafts(
+  cfg: AppConfig,
+  drafts: NumericConfigDrafts
+): { config: AppConfig; drafts: NumericConfigDrafts } {
+  const maxConcurrentDownloads = resolveNumericDraftField(
+    "maxConcurrentDownloads",
+    drafts.maxConcurrentDownloads,
+    cfg.maxConcurrentDownloads
+  );
+  const multiThreadCount = resolveNumericDraftField(
+    "multiThreadCount",
+    drafts.multiThreadCount,
+    cfg.multiThreadCount
+  );
+  const multiThreadMinFileSizeMb = resolveNumericDraftField(
+    "multiThreadMinFileSizeMb",
+    drafts.multiThreadMinFileSizeMb,
+    cfg.multiThreadMinFileSizeMb
+  );
+  const maxFailRetry = resolveNumericDraftField(
+    "maxFailRetry",
+    drafts.maxFailRetry,
+    cfg.maxFailRetry
+  );
+
+  const config = sanitizeNumericConfig({
+    ...cfg,
+    maxConcurrentDownloads: maxConcurrentDownloads.value,
+    multiThreadCount: multiThreadCount.value,
+    multiThreadMinFileSizeMb: multiThreadMinFileSizeMb.value,
+    maxFailRetry: maxFailRetry.value,
+  });
+
+  return {
+    config,
+    drafts: createNumericDrafts(config),
+  };
+}
+
 export function formatBytes(bytes: number): string {
   const value = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
   if (value < 1024) return `${Math.round(value)} B`;

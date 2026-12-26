@@ -5,6 +5,7 @@ import { MobileParse } from "./mobile/MobileParse";
 import { MobileSettings } from "./mobile/MobileSettings";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { normalizeImageUrl } from "./media";
 import { BatchView } from "./components/BatchView";
 import { HistoryView } from "./components/HistoryView";
 import { LoginModal } from "./components/LoginModal";
@@ -35,10 +36,17 @@ export default function App() {
   const [notifBannerDismissed, setNotifBannerDismissed] = useState(false);
   const autoPromptedNotifRef = useRef(false);
   const [incomingShare, setIncomingShare] = useState<{ id: number; text: string } | null>(null);
+  const [avatarFailed, setAvatarFailed] = useState(false);
   const shareSeqRef = useRef(0);
   const liveProgressIdsRef = useRef<Set<string>>(new Set());
+  const taskListSeqRef = useRef(0);
   const themeSavingRef = useRef(false);
   const lastForegroundRefreshRef = useRef(0);
+
+  const desktopAvatarUrl = normalizeImageUrl(user?.face);
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [desktopAvatarUrl]);
 
   const consumePendingShare = useCallback(async () => {
     if (!android) return;
@@ -96,6 +104,7 @@ export default function App() {
     let unlistenShare: (() => void) | undefined;
 
     void (async () => {
+      const bootSeq = ++taskListSeqRef.current;
       try {
         const [cfg, existingTasks, userInfo] = await Promise.all([
           api.getConfig(),
@@ -107,7 +116,9 @@ export default function App() {
         if (cfg.theme === "light" || cfg.theme === "dark" || cfg.theme === "system") {
           setThemeMode(cfg.theme);
         }
-        setTasks((prev) => mergeTaskList(prev, existingTasks));
+        if (bootSeq === taskListSeqRef.current) {
+          setTasks((prev) => mergeTaskList(prev, existingTasks));
+        }
         if (!android) setUser(userInfo);
       } catch (err) {
         if (!disposed) {
@@ -177,15 +188,18 @@ export default function App() {
 
   useEffect(() => {
     if (!android) return;
+    let cancelled = false;
     const refreshOnForeground = () => {
       if (document.visibilityState === "hidden") return;
       const now = Date.now();
       if (now - lastForegroundRefreshRef.current < 300) return;
       lastForegroundRefreshRef.current = now;
       void consumePendingShare();
+      const seq = ++taskListSeqRef.current;
       void api
         .listTasks()
         .then((list) => {
+          if (cancelled || seq !== taskListSeqRef.current) return;
           liveProgressIdsRef.current.clear();
           setTasks(list);
         })
@@ -193,12 +207,15 @@ export default function App() {
       void api.syncBackgroundService().catch(() => {});
       void api
         .getNotificationStatus()
-        .then(setNotifStatus)
+        .then((status) => {
+          if (!cancelled) setNotifStatus(status);
+        })
         .catch(() => {});
     };
     document.addEventListener("visibilitychange", refreshOnForeground);
     window.addEventListener("focus", refreshOnForeground);
     return () => {
+      cancelled = true;
       document.removeEventListener("visibilitychange", refreshOnForeground);
       window.removeEventListener("focus", refreshOnForeground);
     };
@@ -208,21 +225,39 @@ export default function App() {
     ["queued", "resolving", "downloading", "muxing"].includes(t.status)
   ).length;
 
+  const refreshTaskList = useCallback(async () => {
+    const seq = ++taskListSeqRef.current;
+    const list = await api.listTasks();
+    if (seq !== taskListSeqRef.current) return;
+    liveProgressIdsRef.current.clear();
+    setTasks(list);
+  }, []);
+
   useEffect(() => {
     if (tab !== "queue") return;
+    let cancelled = false;
     const refresh = () => {
+      const seq = ++taskListSeqRef.current;
       void api
         .listTasks()
         .then((list) => {
+          if (cancelled || seq !== taskListSeqRef.current) return;
           liveProgressIdsRef.current.clear();
           setTasks(list);
         })
         .catch(() => {});
     };
     refresh();
-    if (activeCount === 0) return;
+    if (activeCount === 0) {
+      return () => {
+        cancelled = true;
+      };
+    }
     const timer = window.setInterval(refresh, 1500);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [tab, activeCount]);
 
   const handleLogout = async () => {
@@ -285,6 +320,7 @@ export default function App() {
           user={user}
           onLogin={() => setShowLogin(true)}
           onLogout={session.logout}
+          logoutBusy={session.busy}
         >
           <div hidden={tab !== "parse"}>
             <MobileParse
@@ -320,11 +356,7 @@ export default function App() {
             <QueueView
               tasks={tasks}
               isAndroid
-              onRefresh={async () => {
-                const list = await api.listTasks();
-                liveProgressIdsRef.current.clear();
-                setTasks(list);
-              }}
+              onRefresh={refreshTaskList}
               notificationStatus={notifStatus}
               showNotificationBanner={
                 !notifBannerDismissed &&
@@ -476,12 +508,13 @@ export default function App() {
           {user ? (
             <>
               <div className="user-row">
-                {user.face ? (
+                {desktopAvatarUrl && !avatarFailed ? (
                   <img
                     className="avatar"
-                    src={user.face}
+                    src={desktopAvatarUrl}
                     alt={user.name}
                     referrerPolicy="no-referrer"
+                    onError={() => setAvatarFailed(true)}
                   />
                 ) : (
                   <div className="avatar">{user.name.slice(0, 1)}</div>
@@ -531,11 +564,7 @@ export default function App() {
         {tab === "queue" && (
           <QueueView
             tasks={tasks}
-            onRefresh={async () => {
-              const list = await api.listTasks();
-              liveProgressIdsRef.current.clear();
-              setTasks(list);
-            }}
+            onRefresh={refreshTaskList}
           />
         )}
         {tab === "history" && <HistoryView />}

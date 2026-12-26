@@ -85,6 +85,7 @@ export function HistoryView({ isAndroid = false }: Props) {
       await api.clearHistory(alsoClearRepo);
       if (!mountedRef.current) return;
       setPendingClearRepo(null);
+      setKeyword("");
       await load("");
       if (!mountedRef.current) return;
       setNotice(
@@ -164,7 +165,7 @@ export function HistoryView({ isAndroid = false }: Props) {
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !loading) void load(keyword);
+              if (e.key === "Enter" && !loading && !e.nativeEvent.isComposing) void load(keyword);
             }}
           />
           <button

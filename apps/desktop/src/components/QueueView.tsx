@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { inferMimeFromPath } from "../media";
 import { formatBytes } from "../settingsUtils";
@@ -24,20 +24,35 @@ export function QueueView({
 }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const runAction = async (fn: () => Promise<unknown>, refresh = true) => {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
       await fn();
-      if (refresh) {
+      if (refresh && mountedRef.current) {
         await onRefresh();
       }
     } catch (err) {
-      setError(`操作失败: ${String(err)}`);
+      if (mountedRef.current) {
+        setError(`操作失败: ${String(err)}`);
+      }
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 

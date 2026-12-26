@@ -98,9 +98,10 @@ export function LoginModal({ onClose, onSuccess }: Props) {
   const hasBiliJct = hasCookieField(cleanedCookie, "bili_jct");
 
   const handleClose = () => {
-    if (cookieSubmittingRef.current) return;
+    aliveRef.current = false;
     qrSeqRef.current += 1;
     cookieSeqRef.current += 1;
+    cookieSubmittingRef.current = false;
     setCookieInput("");
     setShowCookie(false);
     onClose();

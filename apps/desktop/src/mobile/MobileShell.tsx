@@ -14,6 +14,7 @@ export interface MobileShellProps {
   user: UserInfo | null;
   onLogin: () => void;
   onLogout: () => void;
+  logoutBusy?: boolean;
   children: ReactNode;
 }
 
@@ -39,6 +40,7 @@ export function MobileShell({
   user,
   onLogin,
   onLogout,
+  logoutBusy = false,
   children,
 }: MobileShellProps) {
   const mainRef = useRef<HTMLElement | null>(null);
@@ -166,9 +168,10 @@ export function MobileShell({
               <button
                 type="button"
                 className="m-btn m-btn--danger"
+                disabled={logoutBusy}
                 onClick={onLogout}
               >
-                退出本机登录
+                {logoutBusy ? "退出中…" : "退出本机登录"}
               </button>
             ) : (
               <button

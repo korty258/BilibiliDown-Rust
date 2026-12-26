@@ -8,9 +8,12 @@ import {
 } from "../src/loginUtils.ts";
 import { normalizeImageUrl } from "../src/media.ts";
 import {
+  applyNumericDrafts,
   CONFIG_INT_LIMITS,
+  createNumericDrafts,
   formatBytes,
   parseClampedInt,
+  resolveNumericDraftField,
   sanitizeNumericConfig,
 } from "../src/settingsUtils.ts";
 
@@ -266,5 +269,78 @@ test("classifyMobileSessionError handles SESSION_RESET, expired, storage, and ne
     clearUser: false,
     canClear: true,
     message: "暂时无法验证登录状态，请检查网络后重试。",
+  });
+});
+
+test("createNumericDrafts converts all numeric config fields to editable strings", () => {
+  const drafts = createNumericDrafts({
+    maxConcurrentDownloads: 3,
+    multiThreadCount: 6,
+    multiThreadMinFileSizeMb: 10,
+    maxFailRetry: 2,
+  });
+  deepStrictEqual(drafts, {
+    maxConcurrentDownloads: "3",
+    multiThreadCount: "6",
+    multiThreadMinFileSizeMb: "10",
+    maxFailRetry: "2",
+  });
+});
+
+test("resolveNumericDraftField clamps bounds and restores fallback on empty/invalid blur", () => {
+  deepStrictEqual(resolveNumericDraftField("maxConcurrentDownloads", "", 4), {
+    value: 4,
+    text: "4",
+  });
+  deepStrictEqual(resolveNumericDraftField("maxConcurrentDownloads", "   ", 99), {
+    value: 16,
+    text: "16",
+  });
+  deepStrictEqual(resolveNumericDraftField("maxConcurrentDownloads", "25", 2), {
+    value: 16,
+    text: "16",
+  });
+  deepStrictEqual(resolveNumericDraftField("maxConcurrentDownloads", "0", 2), {
+    value: 1,
+    text: "1",
+  });
+  deepStrictEqual(resolveNumericDraftField("multiThreadCount", "0", 4), {
+    value: 0,
+    text: "0",
+  });
+  deepStrictEqual(resolveNumericDraftField("multiThreadMinFileSizeMb", "3.5", 8), {
+    value: 8,
+    text: "8",
+  });
+  deepStrictEqual(resolveNumericDraftField("maxFailRetry", "15", 3), {
+    value: 10,
+    text: "10",
+  });
+});
+
+test("applyNumericDrafts parses multi-digit drafts, reverts cleared fields, and normalizes texts", () => {
+  const base = {
+    maxConcurrentDownloads: 2,
+    multiThreadCount: 4,
+    multiThreadMinFileSizeMb: 5,
+    maxFailRetry: 3,
+  };
+  const { config, drafts } = applyNumericDrafts(base, {
+    maxConcurrentDownloads: "12",
+    multiThreadCount: "",
+    multiThreadMinFileSizeMb: "999",
+    maxFailRetry: "-1",
+  });
+  deepStrictEqual(config, {
+    maxConcurrentDownloads: 12,
+    multiThreadCount: 4,
+    multiThreadMinFileSizeMb: 500,
+    maxFailRetry: 0,
+  });
+  deepStrictEqual(drafts, {
+    maxConcurrentDownloads: "12",
+    multiThreadCount: "4",
+    multiThreadMinFileSizeMb: "500",
+    maxFailRetry: "0",
   });
 });

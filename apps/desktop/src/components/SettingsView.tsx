@@ -2,10 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { EXTRA_QUALITIES } from "../quality";
 import {
+  applyNumericDrafts,
   CONFIG_INT_LIMITS,
+  createNumericDrafts,
   formatBytes,
-  parseClampedInt,
-  sanitizeNumericConfig,
+  resolveNumericDraftField,
+  type NumericConfigDrafts,
+  type NumericConfigKey,
 } from "../settingsUtils";
 import type {
   AppConfig,
@@ -32,6 +35,9 @@ export function SettingsView({
   onUserRefreshed,
 }: Props) {
   const [draft, setDraft] = useState<AppConfig | null>(config);
+  const [numericDrafts, setNumericDrafts] = useState<NumericConfigDrafts | null>(
+    config ? createNumericDrafts(config) : null
+  );
   const [namePreview, setNamePreview] = useState("");
   const [ffmpegStatus, setFfmpegStatus] = useState<string>("检测中...");
   const [repoCount, setRepoCount] = useState<number>(0);
@@ -69,8 +75,16 @@ export function SettingsView({
       initializedRef.current = true;
       savedThemeRef.current = config.theme;
       setDraft(config);
+      setNumericDrafts(createNumericDrafts(config));
     }
   }, [config]);
+
+  // Sync persisted backend theme changes (e.g. sidebar toggle) and cancel stale preview rollback.
+  useEffect(() => {
+    if (!config) return;
+    savedThemeRef.current = config.theme;
+    previewingThemeRef.current = false;
+  }, [config?.theme]);
 
   // Reflect external theme changes (e.g. sidebar toggle) into draft.theme only.
   useEffect(() => {
@@ -124,7 +138,7 @@ export function SettingsView({
     return () => window.clearTimeout(timer);
   }, [draft?.nameFormat]);
 
-  if (!draft) {
+  if (!draft || !numericDrafts) {
     return <div className="card empty-state">正在加载配置...</div>;
   }
 
@@ -132,18 +146,36 @@ export function SettingsView({
     setDraft((prev) => (prev ? updater(prev) : prev));
   };
 
+  const handleNumericDraftChange = (key: NumericConfigKey, raw: string) => {
+    setNumericDrafts((prev) => (prev ? { ...prev, [key]: raw } : prev));
+  };
+
+  const handleNumericDraftBlur = (key: NumericConfigKey) => {
+    const resolved = resolveNumericDraftField(key, numericDrafts[key], draft[key]);
+    updateDraft((prev) => ({ ...prev, [key]: resolved.value }));
+    setNumericDrafts((prev) => (prev ? { ...prev, [key]: resolved.text } : prev));
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setNotice(null);
     setError(null);
     try {
-      const sanitized = sanitizeNumericConfig(draft);
+      const { config: sanitized, drafts: normalizedDrafts } = applyNumericDrafts(
+        draft,
+        numericDrafts
+      );
+      if (mountedRef.current) {
+        setDraft(sanitized);
+        setNumericDrafts(normalizedDrafts);
+      }
       const saved = await api.saveConfig(sanitized);
-      if (!mountedRef.current) return;
       previewingThemeRef.current = false;
       savedThemeRef.current = saved.theme;
-      setDraft(saved);
       onConfigSaved(saved);
+      if (!mountedRef.current) return;
+      setDraft(saved);
+      setNumericDrafts(createNumericDrafts(saved));
       setNotice("设置已保存并立即生效");
       await refreshSystemStatus();
     } catch (err) {
@@ -236,6 +268,9 @@ export function SettingsView({
     setError(null);
     try {
       const res = await api.checkAndRefreshCookie(false);
+      if (res.status === "refreshed") {
+        onUserRefreshed(res.user);
+      }
       if (!mountedRef.current) return;
       switch (res.status) {
         case "not_logged_in":
@@ -248,7 +283,6 @@ export function SettingsView({
           setNotice("Cookie 校验正常，当前凭证仍在有效期内，无需刷新。");
           break;
         case "refreshed":
-          onUserRefreshed(res.user);
           setNotice(`Cookie 自动续期成功！已更新账号 ${res.user.name} 的最新凭证。`);
           break;
         case "failed":
@@ -398,19 +432,11 @@ export function SettingsView({
             max={CONFIG_INT_LIMITS.maxConcurrentDownloads.max}
             step={1}
             className="input"
-            value={draft.maxConcurrentDownloads}
-            onChange={(e) => {
-              const raw = e.target.value;
-              updateDraft((prev) => ({
-                ...prev,
-                maxConcurrentDownloads: parseClampedInt(
-                  raw,
-                  CONFIG_INT_LIMITS.maxConcurrentDownloads.min,
-                  CONFIG_INT_LIMITS.maxConcurrentDownloads.max,
-                  prev.maxConcurrentDownloads
-                ),
-              }));
-            }}
+            value={numericDrafts.maxConcurrentDownloads}
+            onChange={(e) =>
+              handleNumericDraftChange("maxConcurrentDownloads", e.target.value)
+            }
+            onBlur={() => handleNumericDraftBlur("maxConcurrentDownloads")}
           />
         </div>
 
@@ -422,19 +448,11 @@ export function SettingsView({
             max={CONFIG_INT_LIMITS.multiThreadCount.max}
             step={1}
             className="input"
-            value={draft.multiThreadCount}
-            onChange={(e) => {
-              const raw = e.target.value;
-              updateDraft((prev) => ({
-                ...prev,
-                multiThreadCount: parseClampedInt(
-                  raw,
-                  CONFIG_INT_LIMITS.multiThreadCount.min,
-                  CONFIG_INT_LIMITS.multiThreadCount.max,
-                  prev.multiThreadCount
-                ),
-              }));
-            }}
+            value={numericDrafts.multiThreadCount}
+            onChange={(e) =>
+              handleNumericDraftChange("multiThreadCount", e.target.value)
+            }
+            onBlur={() => handleNumericDraftBlur("multiThreadCount")}
           />
         </div>
 
@@ -446,19 +464,11 @@ export function SettingsView({
             max={CONFIG_INT_LIMITS.multiThreadMinFileSizeMb.max}
             step={1}
             className="input"
-            value={draft.multiThreadMinFileSizeMb}
-            onChange={(e) => {
-              const raw = e.target.value;
-              updateDraft((prev) => ({
-                ...prev,
-                multiThreadMinFileSizeMb: parseClampedInt(
-                  raw,
-                  CONFIG_INT_LIMITS.multiThreadMinFileSizeMb.min,
-                  CONFIG_INT_LIMITS.multiThreadMinFileSizeMb.max,
-                  prev.multiThreadMinFileSizeMb
-                ),
-              }));
-            }}
+            value={numericDrafts.multiThreadMinFileSizeMb}
+            onChange={(e) =>
+              handleNumericDraftChange("multiThreadMinFileSizeMb", e.target.value)
+            }
+            onBlur={() => handleNumericDraftBlur("multiThreadMinFileSizeMb")}
           />
         </div>
 
@@ -470,19 +480,11 @@ export function SettingsView({
             max={CONFIG_INT_LIMITS.maxFailRetry.max}
             step={1}
             className="input"
-            value={draft.maxFailRetry}
-            onChange={(e) => {
-              const raw = e.target.value;
-              updateDraft((prev) => ({
-                ...prev,
-                maxFailRetry: parseClampedInt(
-                  raw,
-                  CONFIG_INT_LIMITS.maxFailRetry.min,
-                  CONFIG_INT_LIMITS.maxFailRetry.max,
-                  prev.maxFailRetry
-                ),
-              }));
-            }}
+            value={numericDrafts.maxFailRetry}
+            onChange={(e) =>
+              handleNumericDraftChange("maxFailRetry", e.target.value)
+            }
+            onBlur={() => handleNumericDraftBlur("maxFailRetry")}
           />
         </div>
 
