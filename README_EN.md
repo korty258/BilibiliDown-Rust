@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="apps/desktop/src-tauri/icons/128x128.png" width="88" alt="BilibiliDown-Rust Logo" />
+
 # BilibiliDown-Rust
 
 **A fast, cross-platform Bilibili video downloader built with Rust, Tokio, Tauri 2, and React/TypeScript**
@@ -13,29 +15,78 @@
 
 [简体中文](README.md) | **English**
 
-[Features](#key-features) · [Supported Links](#supported-urls--ids) · [Installation](#download--installation) · [CLI Guide](#cli-usage) · [Config & Portable Mode](#configuration--portable-mode) · [FAQ](#faq)
+[Features](#key-features) · [Screenshots](#screenshots) · [Supported Links](#supported-urls--ids) · [Installation](#download--installation) · [CLI Guide](#cli-usage) · [Config & Portable Mode](#configuration--portable-mode) · [FAQ](#faq)
 
 </div>
 
 ---
 
-**BilibiliDown-Rust** is a modern cross-platform rewrite of the open-source [nICEnnnnnnnLee/BilibiliDown](https://github.com/nICEnnnnnnnLee/BilibiliDown) project in Rust.
+**BilibiliDown-Rust** is a modern cross-platform rewrite of the open-source [nICEnnnnnnnLee/BilibiliDown](https://github.com/nICEnnnnnnnLee/BilibiliDown) project in Rust, covering **Windows, macOS, Linux, and Android 12+**.
 
-Structured as a clean **Cargo Workspace**, it decouples the pure async core engine (`bili-core`) from the CLI (`bili-cli`) and the native desktop app (`bili-desktop`), delivering a compact binary footprint, low memory usage, and zero runtime dependencies.
+Structured as a clean **Cargo Workspace**, it decouples the pure async core engine (`bili-core`) from the CLI (`bili-cli`) and the Tauri 2 desktop & mobile client (`bili-desktop`), delivering a compact binary footprint, low memory usage, and zero runtime dependencies.
 
 ## Key Features
 
-- **Full-Site Parser Coverage**: Videos (`BV`/`AV`), `b23.tv` short links, Bangumi/Anime (`ep`/`ss`/`md`), Cheese courses, Favorites (`ml`/`favlist`), UP space / Collections (`season`) / Series, Watch Later, Audio & Playlists (`au`/`am`), Articles/Opus posts (`cv`/`opus`), and Interactive videos.
-- **Resilient Multi-Threaded Download Engine**:
-  - Multi-threaded HTTP `Range` segmented downloads with `.part` / `.seg*.part` true resume, automatic CDN fallback, and Akamai bounded 4 MiB chunk compatibility.
-  - Strict `HTTP 206` & `Content-Range` start-offset verification, per-segment exponential backoff retry, structured pause/cancel signaling, and clean `.part` removal on cancellation.
-  - Live hot-reload for max concurrent downloads, proxy, and TLS settings — no app restart required.
-- **Complete Media & Sidecar Support**: DASH (separate video/audio M4S streams + lossless FFmpeg muxing), FLV, MP4, FLAC/M4A audio, CC subtitles (`JSON → SRT`), Danmaku (`XML → ASS`), and original cover images.
-- **Real-Time Official Quality Probing**: Inspects server-returned streams to clearly badge `Login Required` / `VIP Required` / `Unavailable`, and reports exact `Requested → Actual` quality downgrade reasons in the queue.
-- **QR Login & Auto Cookie Refresh**: Built-in SVG / terminal QR login, step-by-step Cookie paste guide, and pure-Rust **RSA-OAEP (SHA-256)** automatic Web Cookie refresh.
-- **Crash-Safe Storage & Security**: Atomic file writes (`write + sync_all + rename`) across config, history, dedup repo, and credentials (`0600` permissions on Unix), with automatic `.corrupt.<timestamp>` backup on malformed JSON.
-- **History, Batch Sync & Webhooks**: Structured download history manager, legacy compatibility with `app.config` / `repo.config` / `batchDownload.config`, and Webhook notifications (DingTalk, Feishu/Lark, WeCom, Discord, generic JSON) with business error-code checks.
-- **Polished Desktop Experience**: System (default) / Light / Dark themes, system tray support (close-to-tray & minimize-to-tray), hardened Tauri CSP, native folder/file pickers, and bundled `ffmpeg.exe` in the Windows installer.
+- **Full-Platform Coverage**: Runs natively across **Windows / macOS / Linux** desktops and **Android 12+ (API 31+)** devices, powered by a single shared Rust async engine.
+- **Full-Site Parser & Media Support**: Videos (`BV`/`AV`), `b23.tv` short links, Bangumi/Anime (`ep`/`ss`/`md`), Cheese courses, Favorites (`ml`/`favlist`), UP space / Collections (`season`) / Series, Watch Later, Audio & Playlists (`au`/`am`), Articles/Opus posts (`cv`/`opus`), and Interactive videos; supports DASH lossless muxing, FLV, MP4, FLAC/M4A audio, CC subtitles (`JSON → SRT`), Danmaku (`XML → ASS`), and original covers.
+- **Resilient Engine & Cross-FS Atomic Commits**:
+  - Multi-threaded HTTP `Range` segmented downloads with `.part` / `.seg*.part` resume, automatic CDN fallback, Akamai bounded 4 MiB chunk compatibility, and live hot-reload for concurrency, proxy, and TLS settings.
+  - Strict `HTTP 206` & `Content-Range` offset verification plus non-overwriting atomic commits across filesystems (hard-link first, falling back to native atomic rename on exFAT/FAT32/NAS via `MoveFileExW` / `SYS_RENAMEAT2` / `renamex_np`).
+- **Real-Time Official Quality Probing**: Inspects server-returned streams to clearly badge `Login Required` / `VIP Required` / `Unavailable`, and reports exact `Requested → Actual` downgrade reasons in the queue.
+- **Native Android Export & Keystore Vault**: Two-phase `IS_PENDING` atomic export via `MediaMuxer` + `MediaStore` to `Download/BilibiliDown` (no FFmpeg required), `dataSync` foreground service with progress notifications, system share intents (`ACTION_SEND`), and Android **Keystore AES-GCM** (v2 AAD-bound) session encryption.
+- **Security Hardening & Safe CLI**:
+  - Atomic writes across config, history, dedup repo, and credentials (`0600` permissions on Unix) with `.corrupt.<timestamp>` backup on malformed JSON, plus pure-Rust **RSA-OAEP (SHA-256)** QR-login cookie auto-refresh.
+  - Webhook notifications (DingTalk, Feishu/Lark, WeCom, Discord, generic JSON) use a dedicated strict-TLS client with custom DNS IP checks against cloud-metadata and DNS-rebinding SSRF, a 64 KiB response cap, and credential redaction.
+  - CLI supports safe `--cookie-stdin` / `--cookie-file` import and **graceful `Ctrl+C` pause convergence** to avoid leaking secrets into shell history or corrupting paused state.
+- **Polished Experience**: Desktop supports System (default) / Light / Dark themes, system tray, batch queue controls, download history, and bundled `ffmpeg.exe` in the Windows installer; legacy-compatible with `app.config` / `repo.config` / `batchDownload.config`.
+
+---
+
+## Screenshots
+
+### Desktop (Windows / macOS / Linux)
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/desktop-parse-light.png" alt="Desktop Light Theme Multi-Part Parsing and Quality Permission Hint" /><br />
+      <sub><b>Light Theme · Multi-Part Parsing &amp; Quality Hint</b><br />Original cover, batch clip selection, stream mode &amp; Login/VIP permission notices</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/desktop-home-dark.png" alt="Desktop Dark Theme Appearance" /><br />
+      <sub><b>Dark Theme Appearance</b><br />Live System / Light / Dark theme switching</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/desktop-queue.png" alt="Desktop Download Queue and Batch Controls" /><br />
+      <sub><b>Download Queue · Batch Controls &amp; Live Progress</b><br />One-click pause/restart/cancel, multi-threaded speed &amp; folder reveal</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/desktop-history.png" alt="Desktop Download History Manager" /><br />
+      <sub><b>Download History Manager</b><br />Keyword search, locate file, allow redownload &amp; dedup repo cleanup</sub>
+    </td>
+  </tr>
+</table>
+
+### Android (Android 12+ / API 31+)
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/android-home.png" width="250" alt="Android Video Parser Home Screen" /><br />
+      <sub><b>Parser Home Screen</b><br />Clipboard paste &amp; system share intent launch</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/android-parse.png" width="250" alt="Android Multi-Part Parse Result Screen" /><br />
+      <sub><b>Multi-Part Results &amp; Sidecars</b><br />Quality/mode pickers with danmaku, subtitle &amp; cover toggles</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/android-settings.png" width="250" alt="Android Account Preferences and Settings Screen" /><br />
+      <sub><b>Account &amp; Download Preferences</b><br />Keystore-encrypted session, theme &amp; concurrency controls</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -73,9 +124,10 @@ Structured as a clean **Cargo Workspace**, it decouples the pure async core engi
 
 ## Download & Installation
 
-> **Platform support for v1.0.0-rc.1**
+> **Platform verification status for v1.0.0**
 >
-> Core functionality has been verified on Windows 11 (NTFS) and **Android 12+ (API 31+)**. **macOS and Linux are unverified on native hardware.** Try a small download first to check pause, resume, and audio/video merging.
+> - **Windows 11 VM (21/21)** and **Android API 37 AVD (8/8 + 15/15 instrumented tests)** have passed simulated real-device acceptance.
+> - **macOS and Linux** pass full GitHub Actions build and unit test gates, but **have not yet been verified on native GUI hardware**. Try a small download first to check pause, resume, and audio/video merging.
 
 ### Option 1: Prebuilt Releases (Recommended)
 
@@ -86,7 +138,15 @@ Download the latest release from [GitHub Releases](https://github.com/korty258/B
 | **Windows (x64)** | `*_x64-setup.exe` | `bili-windows-x86_64.exe` | `ffmpeg.exe` bundled in installer — zero setup |
 | **macOS (Apple Silicon)** | `*.dmg` | `bili-macos-aarch64` | Install FFmpeg via `brew install ffmpeg` |
 | **Linux (x64)** | `*.AppImage` / `*.deb` | `bili-linux-x86_64` | Install FFmpeg via `sudo apt install ffmpeg` |
-| **Android (12+ / API 31+)** | `*-arm64-v8a.apk` / `*-universal.apk` | - | Native `MediaMuxer` + `MediaStore` export to `Download/BilibiliDown` — no FFmpeg required (Android Keystore AES-GCM credentials, share intents, foreground service; if release signing secrets are not configured, `*-unsigned.apk` is published) |
+| **Android (12+ / API 31+)** | `BilibiliDown-v*-arm64-v8a*.apk` / `BilibiliDown-v*-universal*.apk` | - | Native `MediaMuxer` + `MediaStore` export to `Download/BilibiliDown` — no FFmpeg required (Keystore AES-GCM session, share intents, foreground service; if release signing secrets are not configured, `-unsigned.apk` assets are published) |
+
+> **Integrity Checksums (SHA-256)**: Every release ships `SHA256SUMS.txt` covering all 9 build artifacts. Verify downloaded files before installing:
+> ```bash
+> # macOS / Linux
+> sha256sum -c SHA256SUMS.txt --ignore-missing
+> # Windows PowerShell
+> Get-FileHash .\downloaded-file -Algorithm SHA256
+> ```
 
 ### Option 2: Build from Source
 
@@ -137,7 +197,7 @@ bili refresh-cookie
 bili parse "https://space.bilibili.com/525210770/lists/2576611?type=season"
 bili parse "ml123456" --page 2 --json
 
-# Download videos with quality, clip selection, format/mode, and sidecars
+# Download videos with quality, clip selection, format/mode, and sidecars (Ctrl+C pauses gracefully and preserves resume state)
 bili download BV1Yx411w777 -q 80 --danmaku --subtitle --cover
 bili download BV1Yx411w777 -q 80 --clips 1,3,5 --format dash --mode all
 
@@ -192,6 +252,8 @@ stop.bv.bounds = exclude
 .
 ├── Cargo.toml                  # Cargo Workspace root manifest
 ├── CHANGELOG.md                # Release history
+├── docs/
+│   └── screenshots/            # Real Desktop & Android UI screenshots
 ├── crates/
 │   ├── bili-core/              # Pure Rust async engine (parsers, downloader, WBI, danmaku, history, batch, webhooks)
 │   │   └── tests/              # Offline Mock HTTP robustness integration tests
