@@ -153,7 +153,7 @@ function serveMediaWithRange(req, res, buf, etag, contentType, throttle) {
   let offset = 0;
   const chunkSize = Math.max(1024, state.slowChunkBytes);
   let closed = false;
-  req.on("close", () => {
+  res.on("close", () => {
     closed = true;
   });
 

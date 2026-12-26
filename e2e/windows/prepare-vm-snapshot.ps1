@@ -229,6 +229,7 @@ if (-not $active) {
     Wait-ToolsRunning
 
     Write-Host 'Copying and executing setup_guest.ps1 inside guest...'
+    [void](Invoke-VmRun @('-T', 'ws', '-gu', $GuestUser, '-gp', $GuestPass, 'runProgramInGuest', $VmxPath, 'C:\Windows\System32\cmd.exe', '/c', 'if not exist C:\vm-setup mkdir C:\vm-setup'))
     $cp = Invoke-VmRun @('-T', 'ws', '-gu', $GuestUser, '-gp', $GuestPass, 'copyFileFromHostToGuest', $VmxPath, $guestSetupHost, 'C:\vm-setup\setup_guest.ps1')
     if ($cp.ExitCode -ne 0) { throw "copyFileFromHostToGuest failed: $($cp.Output)" }
 
@@ -247,6 +248,7 @@ if (-not $active) {
     if ($st2.ExitCode -ne 0) { throw "second start failed: $($st2.Output)" }
     Wait-ToolsRunning
 
+    [void](Invoke-VmRun @('-T', 'ws', '-gu', $GuestUser, '-gp', $GuestPass, 'runProgramInGuest', $VmxPath, 'C:\Windows\System32\cmd.exe', '/c', 'if not exist C:\vm-setup mkdir C:\vm-setup'))
     $cp2 = Invoke-VmRun @('-T', 'ws', '-gu', $GuestUser, '-gp', $GuestPass, 'copyFileFromHostToGuest', $VmxPath, $verifyLoginHost, 'C:\vm-setup\verify_login.ps1')
     if ($cp2.ExitCode -ne 0) { throw "copy verify_login.ps1 failed: $($cp2.Output)" }
 
@@ -259,9 +261,13 @@ if (-not $active) {
     $loginVerify = Get-Content (Join-Path $stageHost 'login_verify.txt') -Encoding UTF8 -Raw
     Write-Host "AutoLogon verification passed:`n$loginVerify"
 
-    # Capture verification screenshot
-    $shotPath = Join-Path $reportDir 'auto-test-gui-desktop.png'
-    & $vmcli $VmxPath MKS captureScreenshot $shotPath | Out-Null
+    # Capture verification screenshot when vmcli is available
+    if (Test-Path $vmcli) {
+        $shotPath = Join-Path $reportDir 'auto-test-gui-desktop.png'
+        & $vmcli $VmxPath MKS captureScreenshot $shotPath | Out-Null
+    } else {
+        Write-Warning "vmcli not found at '$vmcli'; skipping verification screenshot."
+    }
 
     Write-Host 'Shutting down VM cleanly before taking snapshot...'
     [void](Invoke-VmRun @('-T', 'ws', 'stop', $VmxPath, 'soft'))

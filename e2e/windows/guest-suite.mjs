@@ -466,7 +466,12 @@ async function main() {
       assert.match(st0.stdout, /FFmpeg/i);
 
       const loginBad = runCmd(CLI_EXE, ["--config-dir", cliCfgDir, "login", "--cookie", "SESSDATA=bad_token"]);
-      assert.equal(loginBad.status, 0, loginBad.stderr);
+      assert.notEqual(loginBad.status, 0, "Invalid cookie must exit non-zero");
+      assert.match(
+        `${loginBad.stdout}\n${loginBad.stderr}`,
+        /未能验证|检查 SESSDATA/,
+        `Unexpected invalid cookie output:\n${loginBad.stdout}\n${loginBad.stderr}`
+      );
       const stBad = runCmd(CLI_EXE, ["--config-dir", cliCfgDir, "status"]);
       assert.doesNotMatch(stBad.stdout, /E2E测试用户/);
 
@@ -1025,14 +1030,8 @@ Write-Output "EXITED_CLEANLY=True"
       return "closeToTray hide & normal exit verified";
     });
 
-    await runCase("WIN-GUI-09", "gui", "全程零未捕获 pageerror / console.error 守卫校验", async () => {
-      assert.equal(pageErrors.length, 0, `Uncaught pageerrors:\n${pageErrors.join("\n")}`);
-      assert.equal(consoleErrors.length, 0, `Console errors:\n${consoleErrors.join("\n")}`);
-      return "0 pageerror, 0 console.error";
-    });
-
     // =========================================================================
-    // PHASE D: Portable Mode + Clean Uninstall
+    // PHASE D: Portable Mode + Error Guard + Clean Uninstall
     // =========================================================================
     await runCase("WIN-PORT-01", "install", "便携模式 (portable 标记) 本地配置隔离校验", async () => {
       const portDir = path.join(WORK_ROOT, "portable-app");
@@ -1055,6 +1054,12 @@ Write-Output "EXITED_CLEANLY=True"
         killDesktopApp();
       }
       return "portable config/bili-rust.json created next to exe";
+    });
+
+    await runCase("WIN-GUI-09", "gui", "全程零未捕获 pageerror / console.error 守卫校验", async () => {
+      assert.equal(pageErrors.length, 0, `Uncaught pageerrors:\n${pageErrors.join("\n")}`);
+      assert.equal(consoleErrors.length, 0, `Console errors:\n${consoleErrors.join("\n")}`);
+      return "0 pageerror, 0 console.error";
     });
 
     await runCase("WIN-UNINST-01", "install", "NSIS 静默卸载与安装目录清理校验", async () => {

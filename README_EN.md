@@ -120,8 +120,14 @@ npm run tauri -- android build --apk --ci --target aarch64 x86_64
 # Check login session, FFmpeg detection, and config summary
 bili status
 
-# Sign in via terminal QR code or paste browser cookies
+# Sign in via terminal QR code (recommended)
 bili login
+
+# Import cookies safely via stdin or a file (recommended; avoids leaking via shell history or process list)
+echo "SESSDATA=...; bili_jct=...; DedeUserID=..." | bili login --cookie-stdin
+bili login --cookie-file path/to/cookies.txt
+
+# (Not recommended) Pass cookies directly on the command line
 bili login --cookie "SESSDATA=...; bili_jct=...; DedeUserID=..."
 
 # Check & auto-refresh cookies (requires QR login refresh_token; add --force to force refresh)
@@ -195,6 +201,10 @@ stop.bv.bounds = exclude
 │       ├── src/                # Shared desktop & mobile frontend
 │       ├── src-tauri/          # Rust Tauri bridge & native Android Kotlin layer
 │       └── tests/              # Frontend Node unit tests
+├── e2e/                        # Windows VM & Android AVD end-to-end regression suites & offline mock proxy
+│   ├── windows/                # Win11 VM snapshot provisioning & full E2E guest suite
+│   ├── android/                # Android AVD automated regression & build verification runner
+│   └── mock/                   # Offline Bilibili HTTPS mock proxy & media fixtures
 └── .github/workflows/          # Desktop & Android CI gates and automated release pipelines
 ```
 

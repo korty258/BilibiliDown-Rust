@@ -251,7 +251,12 @@ try {
     Copy-Item -Force (Join-Path $PSScriptRoot 'guest-suite.mjs') (Join-Path $shareRunHost 'guest-suite.mjs')
     Copy-Item -Force (Join-Path $PSScriptRoot '..\mock\*.mjs') (Join-Path $shareRunHost 'mock\')
 
-    $liveFlag = if ($enableLive) { "'--live-canary', '--live-bv', '$LiveBv'" } else { '' }
+    $escapedLiveBv = $LiveBv -replace "'", "''"
+    $liveAppendBlock = if ($enableLive) {
+        "`$nodeArgs += @('--live-canary', '--live-bv', '$escapedLiveBv')"
+    } else {
+        ''
+    }
     $waitDesktopCode = @'
 param(
     [Parameter(Mandatory = $true)][string]$GuestUser
@@ -294,8 +299,8 @@ Copy-Item -Force (Join-Path `$share 'mock\*.mjs') (Join-Path `$binDir 'mock\')
     '--cli', (Join-Path `$binDir 'bili.exe'),
     '--mock-script', (Join-Path `$binDir 'mock\bili-mock-proxy.mjs'),
     '--report-dir', `$reportLocal
-    $(if ($liveFlag) { ", $liveFlag" } else { '' })
 )
+$liveAppendBlock
 
 `$exitCode = 1
 try {
@@ -385,6 +390,9 @@ exit $exitCode
     if ($st.ExitCode -ne 0) { throw "vm start failed: $($st.Output)" }
     Wait-GuestReady
 
+    # Ensure target directory exists in guest before copying setup scripts
+    [void](Invoke-VmRun @('-T', 'ws', '-gu', $GuestUser, '-gp', $GuestPass, 'runProgramInGuest', $VmxPath, 'C:\Windows\System32\cmd.exe', '/c', 'if not exist C:\vm-setup mkdir C:\vm-setup'))
+
     # Wait until guest interactive desktop is fully loaded
     Write-Host "Waiting for guest user '$GuestUser' interactive desktop session..."
     $cpW = Invoke-VmRun @('-T', 'ws', '-gu', $GuestUser, '-gp', $GuestPass, 'copyFileFromHostToGuest', $VmxPath, $waitDesktopHost, 'C:\vm-setup\wait-desktop.ps1')
@@ -403,8 +411,12 @@ exit $exitCode
     $guestExitCode = $runL.ExitCode
     if ($runL.Output) { Write-Host $runL.Output }
 
-    # Always capture final VM screen
-    & $vmcli $VmxPath MKS captureScreenshot (Join-Path $reportRoot 'vm-final-screen.png') 2>$null | Out-Null
+    # Capture final VM screen when vmcli is available
+    if (Test-Path $vmcli) {
+        & $vmcli $VmxPath MKS captureScreenshot (Join-Path $reportRoot 'vm-final-screen.png') 2>$null | Out-Null
+    } else {
+        Write-Warning "vmcli not found at '$vmcli'; skipping final VM screenshot."
+    }
 }
 finally {
     # Copy guest reports to host reportRoot

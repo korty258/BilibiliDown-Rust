@@ -65,8 +65,27 @@ $sdk = $AndroidSdk
 $env:JAVA_HOME = $JavaHome
 $env:ANDROID_HOME = $sdk
 $env:ANDROID_SDK_ROOT = $sdk
-$ndkDirs = Get-ChildItem -Path (Join-Path $sdk 'ndk') -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
-if (-not $ndkDirs) { throw "Android NDK not found under $sdk\ndk" }
+function Sort-BySemanticVersionDesc {
+    param([System.IO.DirectoryInfo[]]$Dirs)
+    if (-not $Dirs) { return }
+    return ($Dirs | Sort-Object -Descending -Property @{
+        Expression = {
+            $parsed = $null
+            if ([version]::TryParse(($_.Name -replace '[-+].*$', ''), [ref]$parsed)) {
+                $parsed
+            } else {
+                [version]'0.0.0'
+            }
+        }
+    }, @{
+        Expression = {
+            if ($_.Name -match '[-+]') { 0 } else { 1 }
+        }
+    }, Name)
+}
+
+$ndkDirs = @(Sort-BySemanticVersionDesc (Get-ChildItem -Path (Join-Path $sdk 'ndk') -Directory -ErrorAction SilentlyContinue))
+if ($ndkDirs.Count -eq 0) { throw "Android NDK not found under $sdk\ndk" }
 $env:NDK_HOME = $ndkDirs[0].FullName
 $env:ANDROID_NDK_HOME = $env:NDK_HOME
 $llvm = Join-Path $env:NDK_HOME 'toolchains\llvm\prebuilt\windows-x86_64\bin'
@@ -136,6 +155,7 @@ function Run-Step {
 $startedEmulatorSerial = $null
 $emulatorProc = $null
 $overallFailed = $false
+$fatalError = ''
 
 try {
     Run-Step 'AND-L0-FE' 'Frontend unit tests & build' {
@@ -167,7 +187,7 @@ try {
             Run-Step 'AND-L0-JVM' 'Gradle JVM unit tests (testDebugUnitTest)' {
                 Push-Location $androidDir
                 try {
-                    & .\gradlew.bat :app:testUniversalDebugUnitTest --no-daemon | Out-Host
+                    & .\gradlew.bat :app:testUniversalDebugUnitTest -x rustBuildArm64Debug -x rustBuildArmDebug -x rustBuildX86Debug -x rustBuildX86_64Debug --no-daemon | Out-Host
                     if ($LASTEXITCODE -ne 0) { throw "testDebugUnitTest failed ($LASTEXITCODE)" }
                 } finally { Pop-Location }
                 return 'JVM unit tests ok'
@@ -203,7 +223,7 @@ try {
         Run-Step 'AND-L0-JVM' 'Gradle JVM unit tests (testDebugUnitTest)' {
             Push-Location $androidDir
             try {
-                & .\gradlew.bat :app:testUniversalDebugUnitTest --no-daemon | Out-Host
+                & .\gradlew.bat :app:testUniversalDebugUnitTest -x rustBuildArm64Debug -x rustBuildArmDebug -x rustBuildX86Debug -x rustBuildX86_64Debug --no-daemon | Out-Host
                 if ($LASTEXITCODE -ne 0) { throw "testDebugUnitTest failed ($LASTEXITCODE)" }
             } finally { Pop-Location }
             return 'JVM unit tests ok'
@@ -234,6 +254,9 @@ try {
             $booted = $false
             for ($i = 0; $i -lt 90; $i++) {
                 Start-Sleep -Seconds 2
+                if ($emulatorProc.HasExited) {
+                    throw "Android emulator '$AvdName' exited prematurely with code $($emulatorProc.ExitCode). Check $emuErrLog"
+                }
                 $devs = (& adb devices) -join "`n"
                 if ($devs -match '(emulator-\d+)\s+device') {
                     $cand = $Matches[1]
@@ -292,21 +315,49 @@ try {
         }
 
         if ($Profile -eq 'release') {
-            Run-Step 'AND-L2-ALIGN' 'Verify APK signature & 16 KB ZIP alignment' {
-                $buildTools = Get-ChildItem -Path (Join-Path $sdk 'build-tools') -Directory | Sort-Object Name -Descending | Select-Object -First 1
-                if (-not $buildTools) { throw 'Android build-tools not found' }
+            $releaseApkDir = Join-Path $androidDir 'app\build\outputs\apk\universal\release'
+            if (-not $SkipBuild) {
+                Run-Step 'AND-L2-RELEASE-APK' 'Build Universal Release APK (x86_64 + aarch64)' {
+                    Push-Location $desktopDir
+                    try {
+                        & npm.cmd run tauri -- android build --apk --ci --target x86_64 aarch64 | Out-Host
+                        if ($LASTEXITCODE -ne 0) { throw "tauri android release build failed ($LASTEXITCODE)" }
+                    } finally { Pop-Location }
+                    return 'universal release apk built'
+                }
+            }
+
+            Run-Step 'AND-L2-ALIGN' 'Verify Release APK signature & 16 KB ZIP alignment' {
+                $releaseApks = @(Get-ChildItem -Path $releaseApkDir -Filter 'app-universal-release*.apk' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+                if ($releaseApks.Count -eq 0) {
+                    throw "Release APK not found under $releaseApkDir"
+                }
+                $releaseApkPath = $releaseApks[0].FullName
+                $isUnsigned = $releaseApks[0].Name -like '*-unsigned.apk'
+
+                $buildToolsDirs = @(Sort-BySemanticVersionDesc (Get-ChildItem -Path (Join-Path $sdk 'build-tools') -Directory -ErrorAction SilentlyContinue))
+                if ($buildToolsDirs.Count -eq 0) { throw 'Android build-tools not found' }
+                $buildTools = $buildToolsDirs[0]
                 $zipalign = Join-Path $buildTools.FullName 'zipalign.exe'
                 $apksigner = Join-Path $buildTools.FullName 'apksigner.bat'
-                & $zipalign -c -P 16 -v 4 $apkPath | Out-Null
+                if (-not (Test-Path $zipalign)) { throw "zipalign not found: $zipalign" }
+                & $zipalign -c -P 16 -v 4 $releaseApkPath | Out-Null
                 if ($LASTEXITCODE -ne 0) { throw "zipalign 16KB check failed ($LASTEXITCODE)" }
-                & $apksigner verify $apkPath | Out-Host
+                if ($isUnsigned) {
+                    Write-Warning "Release APK is unsigned ($releaseApkPath); skipped apksigner verify."
+                    return 'release apk 16KB aligned (unsigned; apksigner skipped)'
+                }
+                if (-not (Test-Path $apksigner)) { throw "apksigner not found: $apksigner" }
+                & $apksigner verify $releaseApkPath | Out-Host
                 if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed ($LASTEXITCODE)" }
-                return '16KB aligned + signature valid'
+                return 'release apk 16KB aligned + signature valid'
             }
         }
     }
 } catch {
     $overallFailed = $true
+    $fatalError = $_.Exception.ToString()
+    Write-Host "FATAL ERROR: $($_.Exception.Message)" -ForegroundColor Red
 } finally {
     if ($startedEmulatorSerial -and (-not $KeepEmulatorRunning)) {
         Write-Host "Stopping emulator $startedEmulatorSerial..."
@@ -320,12 +371,13 @@ try {
     $passed = @($results | Where-Object { $_.status -eq 'PASS' }).Count
     $failed = @($results | Where-Object { $_.status -eq 'FAIL' }).Count
     $summaryObj = [pscustomobject]@{
-        timestamp = (Get-Date).ToString('o')
-        profile   = $Profile
-        total     = $results.Count
-        passed    = $passed
-        failed    = $failed
-        results   = $results
+        timestamp  = (Get-Date).ToString('o')
+        profile    = $Profile
+        total      = $results.Count
+        passed     = $passed
+        failed     = $failed
+        fatalError = $fatalError
+        results    = $results
     }
     Write-Utf8NoBom -Path (Join-Path $reportRoot 'results.json') -Content ($summaryObj | ConvertTo-Json -Depth 5)
 
@@ -334,7 +386,13 @@ try {
         '',
         "- **Time**: $($summaryObj.timestamp)",
         "- **Profile**: $Profile",
-        "- **Summary**: **$passed/$($results.Count) PASS**, **$failed FAIL**",
+        "- **Summary**: **$passed/$($results.Count) PASS**, **$failed FAIL**"
+    )
+    if ($fatalError) {
+        $fatalLine = ($fatalError -split '\r?\n' | Select-Object -First 1) -replace '\|', '\|'
+        $md += "- **Fatal Error**: $fatalLine"
+    }
+    $md += @(
         '',
         '| ID | Step | Status | Duration | Notes |',
         '| --- | --- | --- | --- | --- |'

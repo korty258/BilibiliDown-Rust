@@ -11,7 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   prepare-notes:
@@ -23,12 +23,19 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       android_signed: ${{ steps.meta.outputs.android_signed }}
     steps:
-      - name: Resolve target tag
+      - name: Resolve and validate target tag
         id: tag_ref
         shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release tag format: '${TAG}'. Expected vX.Y.Z or vX.Y.Z-prerelease."
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
@@ -38,9 +45,10 @@ jobs:
 
       - name: Validate version consistency across manifests
         shell: bash
+        env:
+          TAG: ${{ steps.tag_ref.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.tag_ref.outputs.tag }}"
           EXPECTED="${TAG#v}"
           CARGO_VER=$(awk -F'"' '
             /^\[workspace\.package\]/ { in_ws=1; next }
@@ -64,13 +72,13 @@ jobs:
         id: meta
         shell: bash
         env:
+          TAG: ${{ steps.tag_ref.outputs.tag }}
           HAS_KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
           HAS_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
           HAS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
           HAS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.tag_ref.outputs.tag }}"
           REPO="${GITHUB_REPOSITORY}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           if [[ "$TAG" == *-* ]]; then
@@ -90,9 +98,9 @@ jobs:
           fi
           echo "android_signed=${ANDROID_SIGNED}" >> "$GITHUB_OUTPUT"
 
-          # Extract exact section for TAG from CHANGELOG.md, trimming leading/trailing blank lines and divider
+          # Extract exact section for TAG from CHANGELOG.md using literal match
           SECTION=$(awk -v tag="$TAG" '
-            $0 ~ "^## \\[" tag "\\]" { found=1; next }
+            index($0, "## [" tag "]") == 1 { found=1; next }
             found && ($0 ~ "^## \\[" || $0 ~ "^\\[[^]]+\\]:[[:space:]]*http") { exit }
             found { lines[++n] = $0 }
             END {
@@ -146,10 +154,13 @@ jobs:
       matrix:
         include:
           - platform: windows-latest
+            artifact_name: desktop-windows
             args: "--bundles nsis"
           - platform: macos-latest
+            artifact_name: desktop-macos
             args: "--bundles dmg"
           - platform: ubuntu-22.04
+            artifact_name: desktop-linux
             args: "--bundles deb,appimage"
     runs-on: ${{ matrix.platform }}
     steps:
@@ -177,22 +188,79 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
-      - name: Build & Upload Tauri Desktop Release (Draft)
-        uses: tauri-apps/tauri-action@v0
+      - name: Build Tauri Desktop bundles
+        working-directory: apps/desktop
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_ARGS: ${{ matrix.args }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          npm run tauri -- build --ci $BUILD_ARGS
+
+      - name: Stage desktop installers
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="desktop-release-assets"
+          mkdir -p "$OUT_DIR"
+          BUNDLE_DIR="target/release/bundle"
+
+          if [ ! -d "$BUNDLE_DIR" ]; then
+            echo "::error::Bundle directory not found: ${BUNDLE_DIR}"
+            exit 1
+          fi
+
+          case "$PLATFORM" in
+            windows-latest)
+              find "$BUNDLE_DIR" -type f -name "*_x64-setup.exe" -exec cp {} "$OUT_DIR/" \;
+              if ! find "$OUT_DIR" -maxdepth 1 -type f -name "*_x64-setup.exe" | grep -q .; then
+                echo "::error::Expected Windows NSIS installer (*_x64-setup.exe) not found."
+                find "$BUNDLE_DIR" -maxdepth 4 || true
+                exit 1
+              fi
+              ;;
+            macos-latest)
+              find "$BUNDLE_DIR" -type f -name "*.dmg" -exec cp {} "$OUT_DIR/" \;
+              if ! find "$OUT_DIR" -maxdepth 1 -type f -name "*.dmg" | grep -q .; then
+                echo "::error::Expected macOS DMG (*.dmg) not found."
+                find "$BUNDLE_DIR" -maxdepth 4 || true
+                exit 1
+              fi
+              ;;
+            ubuntu-22.04)
+              find "$BUNDLE_DIR" -type f \( -name "*.AppImage" -o -name "*.deb" \) -exec cp {} "$OUT_DIR/" \;
+              if ! find "$OUT_DIR" -maxdepth 1 -type f -name "*.AppImage" | grep -q .; then
+                echo "::error::Expected Linux AppImage (*.AppImage) not found."
+                find "$BUNDLE_DIR" -maxdepth 4 || true
+                exit 1
+              fi
+              if ! find "$OUT_DIR" -maxdepth 1 -type f -name "*.deb" | grep -q .; then
+                echo "::error::Expected Linux deb (*.deb) not found."
+                find "$BUNDLE_DIR" -maxdepth 4 || true
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Unknown platform: ${PLATFORM}"
+              exit 1
+              ;;
+          esac
+          ls -lh "$OUT_DIR"
+
+      - name: Upload desktop installers artifact
+        uses: actions/upload-artifact@v4
         with:
-          projectPath: apps/desktop
-          tagName: ${{ needs.prepare-notes.outputs.tag }}
-          releaseName: "BilibiliDown Rust ${{ needs.prepare-notes.outputs.tag }}"
-          releaseBody: ${{ needs.prepare-notes.outputs.notes }}
-          releaseDraft: true
-          prerelease: ${{ needs.prepare-notes.outputs.prerelease == 'true' }}
-          args: ${{ matrix.args }}
+          name: ${{ matrix.artifact_name }}
+          path: desktop-release-assets/*
+          if-no-files-found: error
+          retention-days: 1
 
   publish-cli:
     name: Build CLI (${{ matrix.artifact }})
-    needs: [prepare-notes, publish-desktop]
+    needs: prepare-notes
     strategy:
       fail-fast: false
       matrix:
@@ -200,12 +268,15 @@ jobs:
           - os: windows-latest
             bin: target/release/bili.exe
             artifact: bili-windows-x86_64.exe
+            artifact_name: cli-windows
           - os: macos-latest
             bin: target/release/bili
             artifact: bili-macos-aarch64
+            artifact_name: cli-macos
           - os: ubuntu-22.04
             bin: target/release/bili
             artifact: bili-linux-x86_64
+            artifact_name: cli-linux
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -218,19 +289,17 @@ jobs:
       - name: Prepare artifact
         shell: bash
         run: cp "${{ matrix.bin }}" "${{ matrix.artifact }}"
-      - name: Upload CLI binary to Draft Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload CLI binary artifact
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ needs.prepare-notes.outputs.tag }}
-          draft: true
-          prerelease: ${{ needs.prepare-notes.outputs.prerelease == 'true' }}
-          files: ${{ matrix.artifact }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 1
 
   publish-android:
     name: Build Android Release APKs
-    needs: [prepare-notes, publish-desktop]
+    needs: prepare-notes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -250,13 +319,13 @@ jobs:
 
       - uses: android-actions/setup-android@v3
 
-      - name: Install Android NDK & Build-Tools
+      - name: Install Android NDK, Platform & Build-Tools
         shell: bash
         run: |
           set -euo pipefail
           NDK_VERSION="27.2.12479018"
-          sdkmanager --install "ndk;${NDK_VERSION}" "platform-tools" "platforms;android-37" "build-tools;35.0.0" || \
-            sdkmanager --install "ndk;${NDK_VERSION}" "platform-tools"
+          { yes || true; } | sdkmanager --licenses >/dev/null
+          sdkmanager --install "ndk;${NDK_VERSION}" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
           NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VERSION}"
           echo "NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
@@ -269,7 +338,7 @@ jobs:
         with:
           shared-key: android-release
 
-      - name: Install frontend dependencies & build dist
+      - name: Install frontend dependencies
         working-directory: apps/desktop
         run: npm ci
 
@@ -286,15 +355,20 @@ jobs:
           echo "keystore_path=${KS_PATH}" >> "$GITHUB_OUTPUT"
           echo "ANDROID_KEYSTORE_PATH=${KS_PATH}" >> "$GITHUB_ENV"
 
-      - name: Build Android Release APKs (arm64-v8a & universal)
+      - name: Build Android Release APKs (universal & split arm64)
         working-directory: apps/desktop
+        shell: bash
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          npm run tauri -- android build --apk --ci --target aarch64 --split-per-abi
+          set -euo pipefail
+          # Compile Rust .so for aarch64 & x86_64 once and build universal APK
           npm run tauri -- android build --apk --ci --target aarch64 x86_64
+          # Reuse prebuilt arm64-v8a .so to assemble split arm64 release APK
+          cd src-tauri/gen/android
+          ./gradlew :app:assembleArm64Release -x rustBuildArm64Release --no-daemon
 
       - name: Stage & verify Android APKs
         id: android_artifacts
@@ -308,9 +382,14 @@ jobs:
           mkdir -p "$OUT_DIR"
           APK_ROOT="apps/desktop/src-tauri/gen/android/app/build/outputs/apk"
 
-          ARM64_SRC=$(find "$APK_ROOT" -type f -path "*release*" -name "*arm64-v8a*.apk" | head -n 1 || true)
-          UNIV_SRC=$(find "$APK_ROOT" -type f -path "*release*" -name "*universal*.apk" | head -n 1 || true)
+          ARM64_SRC=$(find "$APK_ROOT" -type f -path "*/arm64/release/*" -name "*.apk" | head -n 1 || true)
+          UNIV_SRC=$(find "$APK_ROOT" -type f -path "*/universal/release/*" -name "*.apk" | head -n 1 || true)
 
+          if [ -z "$ARM64_SRC" ]; then
+            echo "::error::arm64 Android release APK not found under ${APK_ROOT}"
+            find "$APK_ROOT" -maxdepth 5 || true
+            exit 1
+          fi
           if [ -z "$UNIV_SRC" ]; then
             echo "::error::Universal Android release APK not found under ${APK_ROOT}"
             find "$APK_ROOT" -maxdepth 5 || true
@@ -324,33 +403,36 @@ jobs:
             echo "::warning::Android signing secrets are not configured; uploading unsigned APKs matching build.gradle.kts conditional signing."
           fi
 
-          if [ -n "$ARM64_SRC" ]; then
-            cp "$ARM64_SRC" "${OUT_DIR}/BilibiliDown-${TAG}-arm64-v8a${SUFFIX}.apk"
-          fi
+          cp "$ARM64_SRC" "${OUT_DIR}/BilibiliDown-${TAG}-arm64-v8a${SUFFIX}.apk"
           cp "$UNIV_SRC" "${OUT_DIR}/BilibiliDown-${TAG}-universal${SUFFIX}.apk"
 
-          # Verify non-empty APKs and alignment/signature when build-tools are present
+          # Strictly verify non-empty APKs, 16KB alignment, and signature when signed
           BT_DIR=$(ls -1d "${ANDROID_HOME}"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$BT_DIR" ] || [ ! -x "${BT_DIR}/zipalign" ]; then
+            echo "::error::zipalign not found under ${ANDROID_HOME}/build-tools"
+            exit 1
+          fi
+          if [ "$SIGNED" = "true" ] && [ ! -x "${BT_DIR}/apksigner" ]; then
+            echo "::error::apksigner not found under ${BT_DIR}"
+            exit 1
+          fi
+
           for apk in "${OUT_DIR}"/*.apk; do
             test -s "$apk"
-            if [ -n "$BT_DIR" ] && [ -x "${BT_DIR}/zipalign" ]; then
-              "${BT_DIR}/zipalign" -c -P 16 4 "$apk"
-            fi
-            if [ "$SIGNED" = "true" ] && [ -n "$BT_DIR" ] && [ -x "${BT_DIR}/apksigner" ]; then
+            "${BT_DIR}/zipalign" -c -P 16 4 "$apk"
+            if [ "$SIGNED" = "true" ]; then
               "${BT_DIR}/apksigner" verify "$apk"
             fi
           done
           ls -lh "$OUT_DIR"
 
-      - name: Upload Android APKs to Draft Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload Android APKs artifact
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ needs.prepare-notes.outputs.tag }}
-          draft: true
-          prerelease: ${{ needs.prepare-notes.outputs.prerelease == 'true' }}
-          files: android-release-apks/*.apk
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: android-apks
+          path: android-release-apks/*.apk
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Clean up temporary keystore
         if: always() && steps.signing.outputs.keystore_path != ''
@@ -358,24 +440,72 @@ jobs:
         run: rm -f "${{ steps.signing.outputs.keystore_path }}"
 
   finalize-release:
-    name: Generate SHA256SUMS & Publish Release
+    name: Verify Assets, Generate SHA256SUMS & Publish Release
     needs: [prepare-notes, publish-desktop, publish-cli, publish-android]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Generate SHA256SUMS.txt and publish completed release
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify expected release assets & generate SHA256SUMS.txt
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare-notes.outputs.tag }}
+          SIGNED: ${{ needs.prepare-notes.outputs.android_signed }}
+          NOTES: ${{ needs.prepare-notes.outputs.notes }}
         run: |
           set -euo pipefail
-          mkdir -p release-assets
-          gh release download "$TAG" --dir release-assets --clobber
+          ls -lh release-assets
+
+          SUFFIX="-unsigned"
+          if [ "$SIGNED" = "true" ]; then
+            SUFFIX=""
+          fi
+
+          MISSING=0
+          require_pattern() {
+            local label="$1"
+            local pattern="$2"
+            if ! find release-assets -maxdepth 1 -type f -name "$pattern" -size +0c | grep -q .; then
+              echo "::error::Missing or empty release asset (${label}): ${pattern}"
+              MISSING=1
+            fi
+          }
+
+          require_pattern "Windows Desktop NSIS" "*_x64-setup.exe"
+          require_pattern "macOS Desktop DMG" "*.dmg"
+          require_pattern "Linux Desktop AppImage" "*.AppImage"
+          require_pattern "Linux Desktop DEB" "*.deb"
+          require_pattern "Windows CLI" "bili-windows-x86_64.exe"
+          require_pattern "macOS CLI" "bili-macos-aarch64"
+          require_pattern "Linux CLI" "bili-linux-x86_64"
+          require_pattern "Android arm64 APK" "BilibiliDown-${TAG}-arm64-v8a${SUFFIX}.apk"
+          require_pattern "Android universal APK" "BilibiliDown-${TAG}-universal${SUFFIX}.apk"
+
+          if [ "$MISSING" -ne 0 ]; then
+            exit 1
+          fi
+
           (
             cd release-assets
-            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%P\0' | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt
           )
           cat release-assets/SHA256SUMS.txt
-          gh release upload "$TAG" release-assets/SHA256SUMS.txt --clobber
-          gh release edit "$TAG" --draft=false
+          printf '%s\n' "$NOTES" > release-notes.md
+
+      - name: Publish GitHub Release atomically
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-notes.outputs.tag }}
+          name: "BilibiliDown Rust ${{ needs.prepare-notes.outputs.tag }}"
+          body_path: release-notes.md
+          draft: false
+          prerelease: ${{ needs.prepare-notes.outputs.prerelease == 'true' }}
+          files: release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

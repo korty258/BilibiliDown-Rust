@@ -120,8 +120,14 @@ npm run tauri -- android build --apk --ci --target aarch64 x86_64
 # 查看登录态、FFmpeg 状态与当前配置摘要
 bili status
 
-# 手机终端扫码登录 / 直接粘贴 Cookie 登录
+# 手机终端扫码登录（推荐）
 bili login
+
+# 安全导入 Cookie：通过标准输入或本地文件传入（推荐，避免泄露到 Shell 历史与进程列表）
+echo "SESSDATA=...; bili_jct=...; DedeUserID=..." | bili login --cookie-stdin
+bili login --cookie-file path/to/cookies.txt
+
+# （不推荐）直接通过命令行参数传入 Cookie
 bili login --cookie "SESSDATA=...; bili_jct=...; DedeUserID=..."
 
 # 检查并自动刷新 Cookie（仅扫码登录保存了 refresh_token 时可用，加 --force 强制刷新）
@@ -195,6 +201,10 @@ stop.bv.bounds = exclude
 │       ├── src/                # 桌面端与移动端共享前端
 │       ├── src-tauri/          # Rust Tauri 桥接与 Android 原生 Kotlin 代码
 │       └── tests/              # 前端 Node 原生单元测试
+├── e2e/                        # Windows VM 与 Android AVD 端到端回归脚本及离线 Mock 代理
+│   ├── windows/                # Win11 VM 快照准备与全链路 E2E 测试套件
+│   ├── android/                # Android AVD 自动化回归与构建验证脚本
+│   └── mock/                   # 离线 B 站 HTTPS Mock 代理与媒体夹具
 └── .github/workflows/          # 桌面端 / Android CI 门禁与自动打包发版流水线
 ```
 
